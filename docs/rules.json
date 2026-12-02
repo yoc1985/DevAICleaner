@@ -1,0 +1,37 @@
+{
+  "schemaVersion": 1,
+  "catalogVersion": "1.0.0",
+  "modes": {
+    "aiDev": {
+      "rules": [
+        {
+          "id": "dotnet_obj",
+          "category": "dotnet",
+          "riskLevel": "Low",
+          "scope": "UserSelectedProjectRoots",
+          "match": { "kind": "DirectoryName", "value": "obj" },
+          "context": {
+            "markerFileGlobs": ["*.csproj", "*.vbproj", "*.fsproj"],
+            "markerDirectory": "DirectParent"
+          },
+          "eligibilityPolicy": "RecognizedDotnetIntermediates",
+          "maxAction": "RecycleVerifiedFilesOnly"
+        }
+      ]
+    },
+    "general": {
+      "rules": [
+        {
+          "id": "user_temp_files",
+          "category": "userTemp",
+          "riskLevel": "Low",
+          "scope": "CurrentUserLocalTemp",
+          "match": { "kind": "RegularFile" },
+          "minLastWriteAgeHoursExclusive": 24,
+          "eligibilityPolicy": "VerifiedStaleUserTempFile",
+          "maxAction": "RecycleVerifiedFilesOnly"
+        }
+      ]
+    }
+  }
+}
