@@ -60,7 +60,10 @@ internal sealed class PermanentCleanupOperation(WindowsScanner scanner) : IManua
             ManualPermanentReason.CommitRefused => "La confirmación ya no está vigente. Revise el alcance, la selección y las preferencias.",
             _ => "No se pudo verificar el motivo."
         };
-        if (result.Detail is { } detail && result.Reason != ManualPermanentReason.Cancelled)
+        // A sharing violation can carry the scanner's coarse AccessDenied detail.
+        // Prefer the more specific "in use" reason for that combination only.
+        if (result.Detail is { } detail && result.Reason != ManualPermanentReason.Cancelled &&
+            !(result.Reason == ManualPermanentReason.Contended && detail == SkipReason.AccessDenied))
             reason += $" Detalle: {InspectionText.For(detail)}.";
         return new(state, reason, result.StopsBatch);
     }

@@ -101,6 +101,7 @@ public sealed class PermanentCleanupCompositionTests
                 case "locked":
                     Assert.Equal(new[] { "Eliminado", "Fallido", "Eliminado" }, report.Entries.Select(row => row.Status));
                     Assert.Contains("en uso", report.Entries[1].Reason);
+                    Assert.DoesNotContain("Acceso denegado", report.Entries[1].Reason, StringComparison.OrdinalIgnoreCase);
                     fixture.AssertRemoved(guard.Paths[0]);
                     fixture.AssertIntact(guard.Paths[1]);
                     fixture.AssertRemoved(guard.Paths[2]);
