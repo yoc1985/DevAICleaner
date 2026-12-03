@@ -584,13 +584,7 @@ internal sealed partial class ScanOperation(ScanRequest request, ScanProtectionC
 
     private void ConsiderTemporary(WindowsNode node)
     {
-        var stamp = node.Initial;
-        if (stamp.Links != 1 || (stamp.Attributes & WindowsNode.UnsafeFileAttributes) != 0)
-        {
-            Record(SkipReason.UnsafeFile);
-            return;
-        }
-        if (ScanPolicy.TemporaryFile(node.Name, stamp.LastWriteUtc, clock.GetUtcNow(), catalog) is { } reason)
+        if (TemporaryFileOmission(node, clock, catalog) is { } reason)
         {
             Record(reason);
             return;
@@ -603,7 +597,7 @@ internal sealed partial class ScanOperation(ScanRequest request, ScanProtectionC
         ScopedCheckpoint();
         node.RequireUnnamedStream();
         VerifyObservation(node);
-        Publish(node, CandidateKind.StaleUserTemporaryFile, SnapshotOf(node, extra: null), null);
+        Publish(node, CandidateKind.StaleUserTemporaryFile, TemporarySnapshotOf(node, catalog), null);
     }
 
     private bool Excluded(WindowsNode directory, DirectoryEntry entry)
