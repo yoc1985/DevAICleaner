@@ -50,7 +50,8 @@ internal sealed partial class InspectionViewModel
             sessionSettings, source.Snapshot!, generation,
             [.. marked.Select(row => new CleanupReviewEntry(row.Observation.Original!, !visible.Contains(row),
                 GetReviewRefusal(row)))]);
-        var run = cleanupRun = new CleanupRun(new CleanupReviewBinding(review));
+        using var run = new CleanupRun(new CleanupReviewBinding(review));
+        cleanupRun = run;
         NotifyCleanupState();
         try
         {
@@ -120,7 +121,7 @@ internal sealed partial class InspectionViewModel
 
         async Task<bool> CheckCurrentAsync()
         {
-            if (IsCurrent() && await CheckPreferencesAsync(CancellationToken.None) && IsCurrent())
+            if (IsCurrent() && await CheckPreferencesAsync(run.Token) && IsCurrent())
                 return true;
             run.Stop(InvalidContext);
             return false;
@@ -130,10 +131,10 @@ internal sealed partial class InspectionViewModel
         {
             var open = true;
             var requested = false;
-            Task<CleanupFileResult>? settlement = null;
-            var admission = new CleanupItemAdmission(beginCommit =>
-                cleanupDispatcher!.InvokeAsync(() => CommitOnDispatcherAsync(beginCommit), DispatcherPriority.Background)
-                    .Task.Unwrap());
+            var invoked = false;
+            var token = run.Token;
+            var dispatcher = cleanupDispatcher!;
+            var admission = new CleanupItemAdmission(token, TryCommit);
             CleanupFileResult reported;
             try
             {
@@ -147,36 +148,38 @@ internal sealed partial class InspectionViewModel
             }
             finally { open = false; }
 
-            if (settlement is not null)
-            {
-                try
-                {
-                    if (reported != await settlement || reported.State == CleanupFileState.NotProcessed)
-                        return new(CleanupFileState.Uncertain, UncertainOutcome);
-                }
-                catch (Exception) { return new(CleanupFileState.Uncertain, UncertainOutcome); }
-            }
-            else if (reported.State == CleanupFileState.Completed)
+            if (!invoked && reported.State == CleanupFileState.Completed)
                 return new(CleanupFileState.Uncertain, UncertainOutcome);
 
             return Enum.IsDefined(reported.State) && !string.IsNullOrWhiteSpace(reported.Reason)
                 ? reported : new(CleanupFileState.Uncertain, UncertainOutcome);
 
-            async Task<CleanupFileResult> CommitOnDispatcherAsync(Func<Task<CleanupFileResult>> beginCommit)
+            bool TryCommit(Action disposition)
             {
-                cleanupDispatcher!.VerifyAccess();
-                if (!open || requested)
-                    return new(CleanupFileState.NotProcessed, "La autorización de este archivo ya no está disponible.");
-                requested = true;
-                if (!await CheckCurrentAsync() || !open)
-                    return new(CleanupFileState.NotProcessed, run.StopReason ?? InvalidContext);
-                var completion = new TaskCompletionSource<CleanupFileResult>(TaskCreationOptions.RunContinuationsAsynchronously);
-                settlement = completion.Task;
-                CleanupFileResult actual;
-                try { actual = await beginCommit(); }
-                catch (Exception) { actual = new(CleanupFileState.Uncertain, UncertainOutcome); }
-                completion.SetResult(actual);
-                return actual;
+                if (dispatcher.CheckAccess())
+                    return CommitOnDispatcher();
+                try { return dispatcher.Invoke(CommitOnDispatcher, DispatcherPriority.Background, token); }
+                catch (OperationCanceledException) when (token.IsCancellationRequested || dispatcher.HasShutdownStarted)
+                {
+                    return false;
+                }
+
+                bool CommitOnDispatcher()
+                {
+                    dispatcher.VerifyAccess();
+                    if (!open || requested)
+                        return false;
+                    requested = true;
+                    // The worker has just revalidated external state. Recheck the local
+                    // policy snapshot and selection on the same turn as disposition.
+                    if (token.IsCancellationRequested || dispatcher.HasShutdownStarted ||
+                        !run.Executing || !IsCurrent() || !run.Binding.CanConfirm)
+                        return false;
+                    invoked = true;
+                    using (dispatcher.DisableProcessing())
+                        disposition();
+                    return true;
+                }
             }
         }
     }
@@ -239,9 +242,11 @@ internal sealed partial class InspectionViewModel
         OpenFolderCommand.NotifyCanExecuteChanged();
     }
 
-    private sealed class CleanupRun(CleanupReviewBinding binding)
+    private sealed class CleanupRun(CleanupReviewBinding binding) : IDisposable
     {
+        private readonly CancellationTokenSource cancellation = new();
         internal CleanupReviewBinding Binding { get; } = binding;
+        internal CancellationToken Token => cancellation.Token;
         internal bool Executing { get; set; }
         internal string? StopReason { get; private set; }
 
@@ -250,8 +255,11 @@ internal sealed partial class InspectionViewModel
             if (StopReason is not null)
                 return false;
             StopReason = reason;
+            cancellation.Cancel();
             Binding.Invalidate();
             return true;
         }
+
+        public void Dispose() => cancellation.Dispose();
     }
 }

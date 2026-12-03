@@ -2,6 +2,7 @@ using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
 using DevAICleaner.Desktop.AgentAccess;
+using DevAICleaner.Desktop.Cleanup;
 using DevAICleaner.Desktop.RuleEditor;
 using DevAICleaner.Desktop.Workflow;
 using DevAICleaner.Windows.RuleEditing;
@@ -11,12 +12,25 @@ namespace DevAICleaner.Desktop;
 
 public partial class MainWindow : Window
 {
-    public MainWindow() : this(new WindowsScanner(), DetectionCatalogStore.ForCurrentUser) { }
+    public MainWindow() : this(new WindowsScanner(), DetectionCatalogStore.ForCurrentUser, testPresenter: null) { }
+
+    internal static MainWindow CreateForPermanentCleanupFixture(ScanProtectionContext fixture,
+        Func<DetectionCatalogStore> createStore, Func<CleanupReviewBinding, bool> testPresenter) =>
+        new(WindowsScanner.CreateIsolatedPermanentScanner(fixture, TimeProvider.System), createStore, testPresenter);
+
+    private MainWindow(WindowsScanner scanner, Func<DetectionCatalogStore> createStore,
+        Func<CleanupReviewBinding, bool>? testPresenter)
+        : this(scanner, createStore, source => new InspectionView(source, recycle: null,
+            permanentDelete: new PermanentCleanupOperation(source), testPresenter)) { }
 
     internal MainWindow(WindowsScanner scanner, Func<DetectionCatalogStore> createStore)
+        : this(scanner, createStore, source => new InspectionView(source)) { }
+
+    private MainWindow(WindowsScanner scanner, Func<DetectionCatalogStore> createStore,
+        Func<WindowsScanner, InspectionView> createInspection)
     {
         InitializeComponent();
-        var inspection = new InspectionView(scanner);
+        var inspection = createInspection(scanner);
 
         if (inspection.DataContext is not InspectionViewModel model)
         {

@@ -217,14 +217,20 @@ public sealed class ManualCleanupWorkflowTests
         var dispatcher = Dispatcher.CurrentDispatcher;
         var began = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource<CleanupFileResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        CancellationToken workerToken = default;
         var recycle = new Operation
         {
-            Execute = (_, _, _, admission) => Task.Run(() => admission.TryCommitAsync(() =>
+            Execute = (_, _, _, admission) => Task.Run(async () =>
             {
-                dispatcher.VerifyAccess();
-                began.SetResult();
-                return release.Task;
-            }))
+                workerToken = admission.CancellationToken;
+                Assert.False(dispatcher.CheckAccess());
+                Assert.True(admission.TryCommit(() =>
+                {
+                    dispatcher.VerifyAccess();
+                    began.SetResult();
+                }));
+                return await release.Task;
+            })
         };
         var delete = new Operation();
         using var view = fixture.CreateView(recycle, delete, _ => true);
@@ -247,6 +253,7 @@ public sealed class ManualCleanupWorkflowTests
             }
             else
                 model.StopCleanupCommand.Execute(null);
+            Assert.True(workerToken.IsCancellationRequested);
             Assert.False(model.PermanentDeleteCommand!.CanExecute(null));
             await model.PermanentDeleteCommand.ExecuteAsync(null);
             Assert.False(model.AnalyzeCommand.CanExecute(null));
@@ -289,11 +296,12 @@ public sealed class ManualCleanupWorkflowTests
             {
                 preparing.SetResult();
                 await proceed.Task;
-                return await admission.TryCommitAsync(() =>
-                {
-                    ++attempts;
-                    return Task.FromResult(new CleanupFileResult(CleanupFileState.Completed, "No se debería ejecutar."));
-                });
+                // This fake models the production adapter's separate external-policy recheck.
+                if (changeSettingsOnDisk)
+                    Assert.False(await fixture.Preferences.CheckAsync(admission.CancellationToken));
+                Assert.True(admission.CancellationToken.IsCancellationRequested);
+                return ResultAfterCommit(admission, new(CleanupFileState.Completed, "No se debería ejecutar."),
+                    () => ++attempts);
             }
         };
         using var view = fixture.CreateView(op, presenter: _ => true);
@@ -343,16 +351,20 @@ public sealed class ManualCleanupWorkflowTests
     });
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public Task UncertainResultStopsBatchAndCannotBeRetriedOnSameScan(bool unsupportedSuccess) => OnSta(async () =>
+    [InlineData("uncertain", "Fallido · resultado indeterminado")]
+    [InlineData("unsupported success", "Fallido · resultado indeterminado")]
+    [InlineData("policy stopped batch", "Omitido")]
+    public Task SystemicOrUncertainResultStopsBatchAndCannotBeRetriedOnSameScan(string scenario, string firstStatus) => OnSta(async () =>
     {
         using var fixture = new Fixture("a.tmp", "b.tmp");
         var op = new Operation
         {
-            Execute = (_, _, _, admission) => unsupportedSuccess
-                ? Task.FromResult(new CleanupFileResult(CleanupFileState.Completed, "Sin pasar por la admisión."))
-                : admission.TryCommitAsync(() => Task.FromResult(new CleanupFileResult(CleanupFileState.Uncertain, "Sin recibo.")))
+            Execute = (_, _, _, admission) => Task.FromResult(scenario switch
+            {
+                "unsupported success" => new(CleanupFileState.Completed, "Sin pasar por la admisión."),
+                "policy stopped batch" => new(CleanupFileState.Skipped, "Las reglas cambiaron.", StopBatch: true),
+                _ => ResultAfterCommit(admission, new(CleanupFileState.Uncertain, "Sin recibo."))
+            })
         };
         using var view = fixture.CreateView(op, presenter: _ => true);
         var model = Assert.IsType<InspectionViewModel>(view.DataContext);
@@ -360,8 +372,11 @@ public sealed class ManualCleanupWorkflowTests
         model.SelectVisibleCommand.Execute(null);
         await ClickAsync(Find<Button>(view, "InspectionRecycle"));
         var report = Assert.IsType<CleanupBatchReport>(model.LastCleanup);
-        Assert.Equal(new[] { "Fallido · resultado indeterminado", "No procesado" }, report.Entries.Select(entry => entry.Status));
-        Assert.Contains("No se reintentó.", report.Guidance);
+        Assert.Equal(new[] { firstStatus, "No procesado" }, report.Entries.Select(entry => entry.Status));
+        if (scenario == "policy stopped batch")
+            Assert.Contains("reglas cambiaron", report.Entries[1].Reason);
+        else
+            Assert.Contains("No se reintentó.", report.Guidance);
         Assert.Equal(2, model.SelectionCount);
         Assert.False(model.RecycleCommand!.CanExecute(null));
         await model.RecycleCommand.ExecuteAsync(null);
@@ -370,7 +385,11 @@ public sealed class ManualCleanupWorkflowTests
     });
 
     private static Task<CleanupFileResult> Complete(CleanupItemAdmission admission) =>
-        admission.TryCommitAsync(() => Task.FromResult(new CleanupFileResult(CleanupFileState.Completed, "Confirmado por la prueba.")));
+        Task.FromResult(ResultAfterCommit(admission, new(CleanupFileState.Completed, "Confirmado por la prueba.")));
+
+    private static CleanupFileResult ResultAfterCommit(CleanupItemAdmission admission, CleanupFileResult result, Action? commit = null) =>
+        admission.TryCommit(commit ?? (static () => { })) ? result
+            : new(CleanupFileState.NotProcessed, "La autorización de este archivo ya no está disponible.");
 
     private static Task ClickAsync(Button button)
     {

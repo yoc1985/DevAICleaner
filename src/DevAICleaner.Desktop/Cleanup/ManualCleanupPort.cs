@@ -20,9 +20,11 @@ internal enum CleanupFileState { NotProcessed, Skipped, Failed, Uncertain, Compl
 
 internal readonly record struct CleanupFileResult(CleanupFileState State, string Reason, bool StopBatch = false);
 
-internal sealed class CleanupItemAdmission(Func<Func<Task<CleanupFileResult>>, Task<CleanupFileResult>> commit)
+internal sealed class CleanupItemAdmission(CancellationToken cancellationToken, Func<Action, bool> commit)
 {
-    // The delegate starts the irreversible handoff synchronously on the inspection
-    // dispatcher, then returns its settlement task. It must not queue a future commit.
-    internal Task<CleanupFileResult> TryCommitAsync(Func<Task<CleanupFileResult>> beginCommit) => commit(beginCommit);
+    internal CancellationToken CancellationToken { get; } = cancellationToken;
+
+    // Invoke only the actual synchronous disposition on the inspection dispatcher.
+    // This is not a reservation. Validation and settlement stay in ExecuteAsync.
+    internal bool TryCommit(Action disposition) => commit(disposition);
 }
