@@ -79,6 +79,9 @@ public sealed class ScanCatalog
 
 public sealed class ScanSettings
 {
+    internal const int MaxJsonBytes = 65_536;
+    internal const int MaxProtectedPaths = 256;
+
     public static ScanSettings Default { get; } = new([], []);
 
     private ScanSettings(ImmutableArray<string> disabled, ImmutableArray<string> protections) =>
@@ -90,7 +93,7 @@ public sealed class ScanSettings
     public static ScanSettings Parse(string json)
     {
         ArgumentNullException.ThrowIfNull(json);
-        if (System.Text.Encoding.UTF8.GetByteCount(json) > 65_536)
+        if (System.Text.Encoding.UTF8.GetByteCount(json) > MaxJsonBytes)
             throw new JsonException("Settings exceed the size limit.");
         return Validate(JsonSerializer.Deserialize<SettingsV1>(json, StrictJson.Options));
     }
@@ -98,9 +101,12 @@ public sealed class ScanSettings
     internal static ScanSettings Parse(ReadOnlySpan<byte> json) =>
         Validate(JsonSerializer.Deserialize<SettingsV1>(json, StrictJson.Options));
 
+    internal static ScanSettings FromRestrictions(string[] disabled, string[] protections) =>
+        Validate(new(1, disabled, protections));
+
     private static ScanSettings Validate(SettingsV1? data)
     {
-        if (data is not { SchemaVersion: 1, DisabledRuleIds: { Length: <= 2 }, ProtectedPaths: { Length: <= 256 } }
+        if (data is not { SchemaVersion: 1, DisabledRuleIds: { Length: <= 2 }, ProtectedPaths: { Length: <= MaxProtectedPaths } }
             || data.DisabledRuleIds.Any(id => id is not ("dotnet_obj" or "user_temp_files"))
             || data.DisabledRuleIds.Distinct(StringComparer.Ordinal).Count() != data.DisabledRuleIds.Length)
             throw new JsonException("Unsupported settings.");

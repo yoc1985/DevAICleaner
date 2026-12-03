@@ -6,10 +6,13 @@ namespace DevAICleaner.Core;
 
 internal static class ScanPolicy
 {
+    internal const string TemporaryExtension = ".tmp";
+
     internal static SkipReason? TemporaryFile(string name, DateTimeOffset lastWriteUtc, DateTimeOffset now,
         ScanCatalog catalog)
     {
-        if (!Path.GetExtension(name).Equals(".tmp", StringComparison.OrdinalIgnoreCase) || name.Length == 4)
+        if (!Path.GetExtension(name).Equals(TemporaryExtension, StringComparison.OrdinalIgnoreCase)
+            || name.Length == TemporaryExtension.Length)
             return SkipReason.UnsupportedTemporaryName;
         if (now - lastWriteUtc <= catalog.MinimumTempAge)
             return SkipReason.NotOldEnough;
