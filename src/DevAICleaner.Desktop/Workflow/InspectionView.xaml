@@ -231,18 +231,33 @@
         </DataGrid>
 
         <StackPanel Grid.Row="5" Margin="0,8,0,4">
-            <WrapPanel>
-                <Button Content="_Simular" Command="{Binding SimulateCommand}"
-                        AutomationProperties.AutomationId="InspectionSimulate" />
-                <Button Content="Mover a Papelera" IsEnabled="False"
-                        AutomationProperties.AutomationId="InspectionRecycleUnavailable"
-                        AutomationProperties.HelpText="No se ha verificado un traslado seguro." />
-                <Button Content="Eliminar permanentemente" IsEnabled="False"
-                        AutomationProperties.AutomationId="InspectionPermanentDeleteUnavailable"
-                        AutomationProperties.HelpText="No se ha verificado un borrado seguro." />
-                <TextBlock Margin="0,0,0,4" VerticalAlignment="Center" FontWeight="SemiBold"
-                           Text="Solo simulación. No se moverán ni se borrarán archivos." />
-            </WrapPanel>
+            <Grid Margin="0,0,0,4">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="3*" />
+                    <ColumnDefinition Width="4*" />
+                    <ColumnDefinition Width="4*" />
+                </Grid.ColumnDefinitions>
+                <StackPanel Margin="0,0,12,0">
+                    <Button Content="_Simular" Command="{Binding SimulateCommand}" HorizontalAlignment="Left"
+                            AutomationProperties.AutomationId="InspectionSimulate" />
+                    <TextBlock TextWrapping="Wrap" AutomationProperties.AutomationId="InspectionSimulateDescription"
+                               Text="Simular muestra una vista previa, no una confirmación. No cambia archivos." />
+                </StackPanel>
+                <StackPanel Grid.Column="1" Margin="0,0,12,0">
+                    <Button Content="Mover a Papelera" IsEnabled="False" HorizontalAlignment="Left"
+                            AutomationProperties.AutomationId="InspectionRecycleUnavailable"
+                            AutomationProperties.HelpText="No se ha verificado un traslado seguro." />
+                    <TextBlock TextWrapping="Wrap" AutomationProperties.AutomationId="InspectionRecycleDescription"
+                               Text="Papelera no disponible: falta garantizar que se mueva el archivo exacto verificado y que el original quede intacto si no se puede reciclar." />
+                </StackPanel>
+                <StackPanel Grid.Column="2">
+                    <Button Content="Eliminar permanentemente" IsEnabled="False" HorizontalAlignment="Left"
+                            AutomationProperties.AutomationId="InspectionPermanentDeleteUnavailable"
+                            AutomationProperties.HelpText="No se ha verificado un borrado seguro." />
+                    <TextBlock TextWrapping="Wrap" AutomationProperties.AutomationId="InspectionPermanentDeleteDescription"
+                               Text="Borrado permanente no disponible: falta verificar que el archivo siga en la ubicación autorizada antes de eliminarlo." />
+                </StackPanel>
+            </Grid>
             <TextBlock Text="{Binding SimulationText}" TextWrapping="Wrap"
                        AutomationProperties.AutomationId="InspectionPreviewSummary" />
         </StackPanel>
