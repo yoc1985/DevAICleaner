@@ -22,16 +22,18 @@ internal partial class AgentAccessView : UserControl, IDisposable
     private bool checkingReview;
     private bool disposed;
 
-    internal AgentAccessView(WindowsScanner sharedScanner, Func<ScanSettings> currentSessionSettings)
+    internal AgentAccessView(WindowsScanner sharedScanner, Func<ScanSettings> currentSessionSettings,
+        Func<CancellationToken, Task<bool>>? checkPreferences = null)
     {
         InitializeComponent();
-        service = AgentAccessService.Create(Dispatcher, sharedScanner, currentSessionSettings);
+        service = AgentAccessService.Create(Dispatcher, sharedScanner, currentSessionSettings, checkPreferences);
         service.Changed += Render;
         Unloaded += OnUnloaded;
         Render();
     }
 
     internal void InvalidateProtections() => service.InvalidateProtections();
+    internal void SetPreferencesAvailable(bool available) => service.SetPreferencesAvailable(available);
 
     public void Dispose()
     {
@@ -179,7 +181,7 @@ internal partial class AgentAccessView : UserControl, IDisposable
     {
         Dispatcher.VerifyAccess();
         var phase = service.Phase;
-        Setup.IsEnabled = phase == AccessPhase.Off && !disposed;
+        Setup.IsEnabled = phase == AccessPhase.Off && !disposed && service.PreferencesAvailable;
         Setup.Visibility = Show(phase is AccessPhase.Off or AccessPhase.Binding);
         ActiveScope.Visibility = Show(service.IsEnabled || phase == AccessPhase.Binding);
         var remaining = (int)Math.Ceiling(service.Remaining.TotalSeconds);
@@ -193,7 +195,9 @@ internal partial class AgentAccessView : UserControl, IDisposable
             AccessPhase.Connected => $"Agente conectado. Permiso restante: {time}.",
             _ => "Acceso deshabilitado."
         };
-        EventText.Text = service.LastEvent switch
+        EventText.Text = !service.PreferencesAvailable && !disposed
+            ? "Cargue las preferencias en Rutas y reglas de búsqueda antes de compartir."
+            : service.LastEvent switch
         {
             AccessEvent.BindingRefused => "No se compartió ninguna carpeta. Verifique la selección, las protecciones y que no haya un análisis activo.",
             AccessEvent.EndpointUnavailable => "No se pudo abrir el acceso local. No se reemplazó ninguna conexión existente.",

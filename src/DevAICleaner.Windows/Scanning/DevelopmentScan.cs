@@ -5,7 +5,7 @@ namespace DevAICleaner.Windows.Scanning;
 
 internal sealed partial class ScanOperation
 {
-    private void WalkDevelopment(WindowsNode directory, LocalGitIndex? git)
+    private void WalkDevelopment(WindowsNode directory, LocalGitIndex? git, int depth = 0)
     {
         try
         {
@@ -27,16 +27,40 @@ internal sealed partial class ScanOperation
                 if (isObj)
                 {
                     if (entry.Directory)
+                    {
                         obj = entry;
+                        if (MayMatchCustom(depth + 1, directory: true))
+                        {
+                            try
+                            {
+                                using var child = OpenObserved(directory, entry);
+                                if (git?.IsGitlink(child) == true)
+                                    Record(SkipReason.NestedRepository);
+                                else
+                                    ConsiderCustom(child, depth + 1, git);
+                            }
+                            catch (ScanIoException ex) { Record(ex.Reason); }
+                        }
+                    }
                     continue;
                 }
                 if (isMarker && !entry.Directory)
                 {
                     marker = entry;
-                    continue;
                 }
                 if (!entry.Directory)
+                {
+                    if (MayMatchCustom(depth + 1, directory: false))
+                    {
+                        try
+                        {
+                            using var file = OpenObserved(directory, entry);
+                            ConsiderCustom(file, depth + 1, git);
+                        }
+                        catch (ScanIoException ex) { Record(ex.Reason); }
+                    }
                     continue;
+                }
 
                 try
                 {
@@ -47,12 +71,15 @@ internal sealed partial class ScanOperation
                         continue;
                     }
                     if (!HasUnexpectedGit(child))
-                        WalkDevelopment(child, git);
+                    {
+                        ConsiderCustom(child, depth + 1, git);
+                        WalkDevelopment(child, git, depth + 1);
+                    }
                 }
                 catch (ScanIoException ex) { Record(ex.Reason); }
             }
 
-            if (obj is not { } intermediate)
+            if (!factoryEnabled || obj is not { } intermediate)
                 return;
             if (objCount != 1 || markerCount != 1 || marker is not { } project)
             {

@@ -22,10 +22,12 @@ internal readonly record struct AgentAuditEntry(DateTimeOffset Utc, AccessEvent 
 
 /// <summary>One dispatcher owns the grant, permission transitions, scan and proposal publication.</summary>
 internal sealed partial class AgentAccessService(Dispatcher dispatcher, IAgentScopeScanner scanner,
-    Func<ScanSettings> currentSettings, Func<IAgentEndpoint> openEndpoint, TimeProvider clock) : IDisposable
+    Func<ScanSettings> currentSettings, Func<IAgentEndpoint> openEndpoint, TimeProvider clock,
+    Func<CancellationToken, Task<bool>>? checkPreferences = null) : IDisposable
 {
     private Attempt? active;
     private bool closed;
+    private bool preferencesAvailable = checkPreferences is null;
     private readonly Queue<AgentAuditEntry> audit = new(128);
     internal event Action? Changed;
     internal AccessEvent LastEvent { get; private set; }
@@ -51,13 +53,29 @@ internal sealed partial class AgentAccessService(Dispatcher dispatcher, IAgentSc
         return [.. audit];
     }
 
-    internal static AgentAccessService Create(Dispatcher dispatcher, WindowsScanner scanner, Func<ScanSettings> settings) =>
-        new(dispatcher, new AgentScopeScanner(scanner), settings, WindowsAgentEndpoint.Open, TimeProvider.System);
+    internal bool PreferencesAvailable => preferencesAvailable;
+
+    internal void SetPreferencesAvailable(bool available)
+    {
+        dispatcher.VerifyAccess();
+        if (closed)
+            return;
+        preferencesAvailable = available;
+        if (!available && active is { } a)
+            Retire(a, AccessEvent.ProtectionChanged);
+        else
+            Notify();
+    }
+
+    internal static AgentAccessService Create(Dispatcher dispatcher, WindowsScanner scanner, Func<ScanSettings> settings,
+        Func<CancellationToken, Task<bool>>? checkPreferences = null) =>
+        new(dispatcher, new AgentScopeScanner(scanner), settings, WindowsAgentEndpoint.Open, TimeProvider.System,
+            checkPreferences);
 
     internal async Task<bool> EnableAsync(IReadOnlyList<AgentRootSelection> selections)
     {
         dispatcher.VerifyAccess();
-        if (closed || active is not null)
+        if (closed || !preferencesAvailable || active is not null)
             return false;
         if (selections.Count is < 1 or > Limits.SharedRoots)
         {
@@ -85,9 +103,31 @@ internal sealed partial class AgentAccessService(Dispatcher dispatcher, IAgentSc
         var transferred = false;
         try
         {
+            if (checkPreferences is not null)
+            {
+                var ready = await checkPreferences(attempt.Token);
+                if (!ReferenceEquals(active, attempt))
+                    return false;
+                if (!ready || !IsLive(attempt))
+                {
+                    Retire(attempt, AccessEvent.BindingRefused);
+                    return false;
+                }
+            }
             var settings = GetSettings();
             binding = await scanner.BindAsync([.. choices.Select(c => new ScanScopeSelection(c.Path, c.Modes))],
                 settings, attempt.Token).ConfigureAwait(false);
+            if (checkPreferences is not null && binding.Status == ScanScopeStatus.Success)
+            {
+                var freshness = await OnLive<Task<bool>?>(attempt, null, () => checkPreferences(attempt.Token),
+                    attempt.Token).ConfigureAwait(false);
+                if (freshness is null || !await freshness.ConfigureAwait(false))
+                {
+                    await OnOwner(() => { Retire(attempt, AccessEvent.ProtectionChanged); return false; },
+                        CancellationToken.None).ConfigureAwait(false);
+                    return false;
+                }
+            }
             return await OnLive(attempt, false, () =>
             {
                 if (binding is not { Status: ScanScopeStatus.Success, Scope: { } scope })

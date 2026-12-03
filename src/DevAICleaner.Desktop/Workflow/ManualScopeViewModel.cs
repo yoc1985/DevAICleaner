@@ -61,7 +61,7 @@ internal sealed partial class InspectionViewModel
                 ? root.Selection : $"{root.Selection} → {root.SearchPath}")];
 
     private string[] VolumeSelections() => VolumeInput.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-    private bool CanPrepareScope() => !disposed && CanChooseScope && !IsScanning && !preparing &&
+    private bool CanPrepareScope() => !disposed && PreferencesReady && CanChooseScope && !IsScanning && !preparing &&
         (IsFolderScope ? !Roots.IsEmpty : !IsVolumeScope || VolumeSelections().Length is > 0 and <= 128);
 
     private async Task PrepareScopeAsync(CancellationToken token)
@@ -78,8 +78,13 @@ internal sealed partial class InspectionViewModel
         StatusText = "Verificando el alcance, sin buscar archivos…";
         try
         {
-            var preview = await manualScanner.PrepareManualAsync(request, token);
-            if (current != generation || token.IsCancellationRequested)
+            if (!await CheckPreferencesAsync(token) || current != generation)
+                return;
+            var preview = preferences?.Snapshot is { } snapshot
+                ? await manualScanner.PrepareCatalogManualAsync(request, snapshot.Catalog, token)
+                : await manualScanner.PrepareManualAsync(request, token);
+            if (current != generation || token.IsCancellationRequested ||
+                !await CheckPreferencesAsync(token) || current != generation)
                 return;
             prepared = preview;
             StatusText = preview.Status switch

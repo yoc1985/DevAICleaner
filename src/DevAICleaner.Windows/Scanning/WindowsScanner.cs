@@ -2,6 +2,7 @@ using System.Collections.Immutable;
 using System.Diagnostics;
 using System.Runtime.ExceptionServices;
 using DevAICleaner.Core;
+using DevAICleaner.Core.RuleEditing;
 
 namespace DevAICleaner.Windows.Scanning;
 
@@ -231,6 +232,8 @@ internal sealed partial class ScanOperation(ScanRequest request, ScanProtectionC
     private ProtectionPolicy protection = null!;
     private ManualSearchRoot? activeManualRoot;
     private int manualRootIndex;
+    private ImmutableArray<DetectionRule> customRules = [];
+    private bool factoryEnabled = true;
 
     internal ScanResult Run()
     {
@@ -238,10 +241,20 @@ internal sealed partial class ScanOperation(ScanRequest request, ScanProtectionC
         {
             Checkpoint();
             environment = new(context, Checkpoint);
-            var policy = scoped?.Policy ?? environment.LoadPolicy(request.Settings, request.Mode);
+            var policy = scoped?.Policy ?? environment.LoadPolicy(request.Settings,
+                manual?.Catalog is null ? request.Mode : null);
             catalog = policy.Catalog;
             rule = catalog.For(request.Mode);
             protection = policy.Protection;
+            if (manual?.Catalog is { } detection)
+            {
+                var enabled = detection.ForMode(request.Mode);
+                customRules = [.. enabled.Where(entry => !entry.IsFactory)];
+                factoryEnabled = !policy.IsDisabled(request.Mode) && enabled.Any(entry =>
+                    ReferenceEquals(entry.FactoryRuleForVerification, rule));
+                if (!factoryEnabled && customRules.IsEmpty)
+                    throw new ScanPolicyException(SkipReason.RuleDisabled);
+            }
             if (manual is not null)
                 RunManualRoots(manual, policy);
             else
@@ -536,7 +549,7 @@ internal sealed partial class ScanOperation(ScanRequest request, ScanProtectionC
         error.Reason is SkipReason.TraversalCapacity or SkipReason.OplockUnavailable
             ? error.Reason : SkipReason.GitUnverified;
 
-    private void WalkTemporary(WindowsNode directory)
+    private void WalkTemporary(WindowsNode directory, int depth = 0)
     {
         try
         {
@@ -551,11 +564,16 @@ internal sealed partial class ScanOperation(ScanRequest request, ScanProtectionC
                     if (node.Directory)
                     {
                         if (!HasUnexpectedGit(node))
-                            WalkTemporary(node);
+                        {
+                            ConsiderCustom(node, depth + 1, null);
+                            WalkTemporary(node, depth + 1);
+                        }
                     }
                     else
                     {
-                        ConsiderTemporary(node);
+                        if (factoryEnabled)
+                            ConsiderTemporary(node);
+                        ConsiderCustom(node, depth + 1, null);
                     }
                 }
                 catch (ScanIoException ex) { Record(ex.Reason); }
@@ -601,7 +619,7 @@ internal sealed partial class ScanOperation(ScanRequest request, ScanProtectionC
         ScopedCheckpoint();
         scoped?.BeforeEntryOpen();
         var node = directory.Open(entry.Name, entry.Id, exactName: true);
-        if (node.Directory == entry.Directory)
+        if (node.Directory == entry.Directory && (manual?.Catalog is null || node.Initial.Attributes == entry.Attributes))
             return node;
         node.Dispose();
         throw new ScanIoException(SkipReason.ObjectChanged);
@@ -653,7 +671,8 @@ internal sealed partial class ScanOperation(ScanRequest request, ScanProtectionC
             ReportProgress(ProgressSnapshot());
     }
 
-    private void Publish(WindowsNode node, CandidateKind kind, string snapshot, SkipReason? inspectionReason)
+    private void Publish(WindowsNode node, CandidateKind kind, string snapshot, SkipReason? inspectionReason,
+        ScanRule? observedRule = null)
     {
         Checkpoint();
         if (published.Contains(node.Identity))
@@ -665,9 +684,10 @@ internal sealed partial class ScanOperation(ScanRequest request, ScanProtectionC
             throw new StopScan(SkipReason.CandidateLimit);
         candidatesAccepted++;
         published.Add(node.Identity);
-        items.Add(new(node.FullPath, rule, kind, node.Identity, node.Initial.Size,
-            node.Initial.LastWriteUtc, snapshot, inspectionReason));
-        bytes = node.Initial.Size > long.MaxValue - bytes ? long.MaxValue : bytes + node.Initial.Size;
+        var size = node.Directory ? 0 : node.Initial.Size;
+        items.Add(new(node.FullPath, observedRule ?? rule, kind, node.Identity, size,
+            node.Initial.LastWriteUtc, snapshot, inspectionReason, node.Directory));
+        bytes = size > long.MaxValue - bytes ? long.MaxValue : bytes + size;
         if (scoped is null)
             ReportProgress(ProgressSnapshot());
     }
