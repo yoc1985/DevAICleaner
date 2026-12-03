@@ -261,6 +261,23 @@ public sealed class ManualPermanentTests : Fixture
     }
 
     [Fact]
+    public async Task InternalDispatcherRefusalReturnsNoPermissionToCommitLater()
+    {
+        var (scanner, plan, item) = await Observe(target);
+        Action? late = null;
+
+        var outcome = await scanner.DeletePermanentManualAsync(plan, item, commit => late = commit,
+            CancellationToken.None);
+
+        Assert.Equal(ManualPermanentStatus.NotProcessed, outcome.Status);
+        Assert.Equal(ManualPermanentReason.CommitRefused, outcome.Reason);
+        Assert.True(outcome.StopsBatch);
+        Assert.IsType<Action>(late)();
+        Assert.Equal(TargetBytes, File.ReadAllBytes(target));
+        Assert.Equal(NeighborBytes, File.ReadAllBytes(neighbor));
+    }
+
+    [Fact]
     public async Task ReadOnlyRenewalDoesNotReplaceTheOriginalObservation()
     {
         var (scanner, plan, item) = await Observe(target);

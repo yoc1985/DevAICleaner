@@ -12,7 +12,7 @@ public enum ManualPermanentStatus { NotProcessed, Deleted, Rejected, Failed, Ind
 public enum ManualPermanentReason
 {
     None, InvalidObservation, Ineligible, Cancelled, Busy, Missing, Contended, AccessDenied, Protected, Changed,
-    PolicyChanged, PolicyUnavailable, UnsupportedVolume, Unavailable, NativeFailure, CompletionUnverified
+    PolicyChanged, PolicyUnavailable, UnsupportedVolume, Unavailable, NativeFailure, CompletionUnverified, CommitRefused
 }
 
 /// <summary>One row's outcome. If <paramref name="StopsBatch"/> is true, the caller must not admit another row.</summary>
@@ -33,10 +33,15 @@ public sealed partial class WindowsScanner
     /// The caller owns explicit local confirmation, its revocation token, and all batch policy.
     /// </summary>
     public Task<ManualPermanentResult> DeletePermanentManualAsync(ManualScanPlan plan, CleanItem item,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        DeletePermanentManualAsync(plan, item, static commit => commit(), cancellationToken);
+
+    internal Task<ManualPermanentResult> DeletePermanentManualAsync(ManualScanPlan plan, CleanItem item,
+        ManualPermanentCommitGate commitGate, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(plan);
         ArgumentNullException.ThrowIfNull(item);
+        ArgumentNullException.ThrowIfNull(commitGate);
         ManualPermanentResult Stop(ManualPermanentReason reason) =>
             new(item.FullPath, ManualPermanentStatus.NotProcessed, reason, StopsBatch: true);
 
@@ -66,12 +71,13 @@ public sealed partial class WindowsScanner
         // timeout/cancellation can detach a native call that has already been admitted.
         return Task.Run(() =>
         {
-            try { return DeletePermanent(observation, item, cancellationToken); }
+            try { return DeletePermanent(observation, item, commitGate, cancellationToken); }
             finally { Volatile.Write(ref activePermanentOperation, 0); }
         });
     }
 
-    private ManualPermanentResult DeletePermanent(ManualObservation observation, CleanItem item, CancellationToken token)
+    private ManualPermanentResult DeletePermanent(ManualObservation observation, CleanItem item,
+        ManualPermanentCommitGate commitGate, CancellationToken token)
     {
         var plan = observation.Plan;
         const CleanMode mode = CleanMode.General;
@@ -134,13 +140,14 @@ public sealed partial class WindowsScanner
                 root.Target.Match(selected, Check);
                 RequireSameTemporary(action, latest.Policy.Catalog, item);
                 Native.RequireManualDrive(file.Drive, item.Identity.VolumeId);
-                lock (ownerLock)
-                {
-                    if (!ReferenceEquals(observation, manualObservation))
-                        return Rejected(ManualPermanentReason.InvalidObservation, stop: true);
-                    Check(); // Admission: no cancellation/timeout can leave a late worker after this.
-                }
-            action.SetPermanentDisposition();
+                var commit = PermanentCommit.Run(ownerLock, () => ReferenceEquals(observation, manualObservation),
+                    token, commitGate, action.SetPermanentDisposition);
+                if (commit == ManualPermanentReason.InvalidObservation)
+                    return Rejected(commit, stop: true);
+                if (commit != ManualPermanentReason.None)
+                    return new(item.FullPath, ManualPermanentStatus.NotProcessed, commit,
+                        commit == ManualPermanentReason.Cancelled ? SkipReason.Cancelled : null, StopsBatch: true);
+
                 accepted = true;
             }
 
