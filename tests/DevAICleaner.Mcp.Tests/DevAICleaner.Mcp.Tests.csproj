@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <GenerateProgramFile>false</GenerateProgramFile>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <LangVersion>14.0</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
+    <PackageReference Include="xunit" Version="2.9.3" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="3.1.4" PrivateAssets="all" />
+    <Using Include="Xunit" />
+    <ProjectReference Include="../../src/DevAICleaner.Mcp/DevAICleaner.Mcp.csproj" />
+  </ItemGroup>
+  <Target Name="CopyMcpAppHost" AfterTargets="Build">
+    <MSBuild Projects="../../src/DevAICleaner.Mcp/DevAICleaner.Mcp.csproj" Targets="GetTargetPath"
+             Properties="Configuration=$(Configuration)">
+      <Output TaskParameter="TargetOutputs" ItemName="_McpTarget" />
+    </MSBuild>
+    <Copy SourceFiles="@(_McpTarget->'%(RootDir)%(Directory)%(Filename).exe')" DestinationFolder="$(OutDir)" />
+  </Target>
+</Project>
