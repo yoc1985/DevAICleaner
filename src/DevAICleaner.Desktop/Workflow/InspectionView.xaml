@@ -43,172 +43,177 @@
 
     <Grid Margin="12" KeyboardNavigation.TabNavigation="Continue">
         <Grid.RowDefinitions>
-            <RowDefinition Height="Auto" />
-            <RowDefinition Height="Auto" />
-            <RowDefinition Height="Auto" />
-            <RowDefinition Height="Auto" />
+            <RowDefinition Height="6*" />
             <RowDefinition Height="3*" MinHeight="90" />
             <RowDefinition Height="Auto" />
             <RowDefinition Height="2*" MinHeight="75" />
         </Grid.RowDefinitions>
 
-        <Grid Grid.Row="0">
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="*" />
-                <ColumnDefinition Width="*" />
-            </Grid.ColumnDefinitions>
-            <GroupBox Header="Alcance del análisis" Padding="6" Margin="0,0,8,4">
-                <StackPanel>
-                    <WrapPanel>
-                        <Label Content="_Modo:" Target="{Binding ElementName=ModePicker}" />
-                        <ComboBox x:Name="ModePicker" MinWidth="165" VerticalAlignment="Center"
-                                  AutomationProperties.AutomationId="InspectionMode"
-                                  AutomationProperties.Name="Modo de análisis"
-                                   ItemsSource="{Binding ModeChoices}" DisplayMemberPath="Label"
-                                   SelectedValuePath="Value" SelectedValue="{Binding Mode, Mode=TwoWay}" />
-                        <Label Content="_Buscar en:" Target="{Binding ElementName=ScopePicker}"
-                               Visibility="{Binding CanChooseScope, Converter={StaticResource BooleanToVisibility}}" />
-                        <ComboBox x:Name="ScopePicker" MinWidth="115" VerticalAlignment="Center"
-                                  AutomationProperties.AutomationId="InspectionScopeKind"
-                                  AutomationProperties.Name="Alcance de búsqueda"
-                                  Visibility="{Binding CanChooseScope, Converter={StaticResource BooleanToVisibility}}"
-                                  ItemsSource="{Binding ScopeChoices}" DisplayMemberPath="Label"
-                                  SelectedValuePath="Value" SelectedValue="{Binding ScopeKind, Mode=TwoWay}" />
-                    </WrapPanel>
-                    <TextBlock Text="{Binding ModeGuide}" TextWrapping="Wrap" />
-                    <StackPanel Visibility="{Binding IsFolderScope, Converter={StaticResource BooleanToVisibility}}">
-                        <ListBox x:Name="RootList" Height="56" Margin="0,4"
-                                 AutomationProperties.AutomationId="InspectionRoots"
-                                 AutomationProperties.Name="Carpetas elegidas"
-                                 ScrollViewer.HorizontalScrollBarVisibility="Auto" ItemsSource="{Binding Roots}" />
-                        <WrapPanel>
-                            <Button Content="Agregar _carpetas…" Click="AddRoots_Click"
-                                    AutomationProperties.AutomationId="InspectionAddRoots" />
-                            <Button Content="Quitar raíz activa" Click="RemoveRoot_Click"
-                                    AutomationProperties.AutomationId="InspectionRemoveRoot">
-                                <Button.Style>
-                                    <Style TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
-                                        <Style.Triggers>
-                                            <DataTrigger Binding="{Binding SelectedItem, ElementName=RootList}" Value="{x:Null}">
-                                                <Setter Property="IsEnabled" Value="False" />
-                                            </DataTrigger>
-                                        </Style.Triggers>
-                                    </Style>
-                                </Button.Style>
-                            </Button>
-                        </WrapPanel>
-                    </StackPanel>
-                    <StackPanel Visibility="{Binding IsVolumeScope, Converter={StaticResource BooleanToVisibility}}">
-                        <Label Content="_Unidades (por ejemplo: C:\; D:\)" Target="{Binding ElementName=VolumeInput}" />
-                        <TextBox x:Name="VolumeInput" MaxLength="512"
-                                 AutomationProperties.AutomationId="InspectionVolumeInput"
-                                 AutomationProperties.Name="Letras de unidad separadas por punto y coma"
-                                 Text="{Binding VolumeInput, UpdateSourceTrigger=PropertyChanged}" />
-                    </StackPanel>
-                    <StackPanel Visibility="{Binding CanChooseScope, Converter={StaticResource BooleanToVisibility}}">
-                        <Button Content="_Revisar alcance" HorizontalAlignment="Left"
-                                Command="{Binding PrepareScopeCommand}" AutomationProperties.AutomationId="InspectionPreviewScope" />
-                        <ListBox MaxHeight="66" ItemsSource="{Binding EffectiveScope}"
-                                 AutomationProperties.AutomationId="InspectionEffectiveScope"
-                                 AutomationProperties.Name="Alcance verificado y omisiones"
-                                 ScrollViewer.HorizontalScrollBarVisibility="Auto" />
-                    </StackPanel>
-                </StackPanel>
-            </GroupBox>
-            <GroupBox Grid.Column="1" Header="Protecciones adicionales (esta sesión)" Padding="6" Margin="0,0,0,4">
+        <ScrollViewer Grid.Row="0" Margin="0,0,0,4" Focusable="True" IsTabStop="True"
+                      FocusVisualStyle="{StaticResource KeyboardFocus}"
+                      VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+                      AutomationProperties.AutomationId="InspectionControls"
+                      AutomationProperties.Name="Controles de análisis y selección">
+            <StackPanel>
                 <Grid>
-                    <Grid.RowDefinitions>
-                        <RowDefinition Height="Auto" />
-                        <RowDefinition Height="Auto" />
-                        <RowDefinition Height="Auto" />
-                    </Grid.RowDefinitions>
-                    <TextBlock Margin="0,4" TextWrapping="Wrap"
-                               Text="Se suman a las restricciones existentes y requieren volver a analizar." />
-                    <ListBox Grid.Row="1" Height="56" Margin="0,4" ItemsSource="{Binding ProtectedPaths}"
-                             ScrollViewer.HorizontalScrollBarVisibility="Auto"
-                             AutomationProperties.AutomationId="InspectionProtections"
-                             AutomationProperties.Name="Rutas protegidas para esta sesión" />
-                    <WrapPanel Grid.Row="2">
-                        <Button Content="_Proteger carpeta…" Click="ProtectFolder_Click"
-                                AutomationProperties.AutomationId="InspectionProtectFolder" />
-                        <Button Content="Proteger ruta del elemento activo" Command="{Binding ProtectFocusedCommand}"
-                                AutomationProperties.AutomationId="InspectionProtectItem" />
-                    </WrapPanel>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <GroupBox Header="Alcance del análisis" Padding="6" Margin="0,0,8,4">
+                        <StackPanel>
+                            <WrapPanel>
+                                <Label Content="_Modo:" Target="{Binding ElementName=ModePicker}" />
+                                <ComboBox x:Name="ModePicker" MinWidth="165" VerticalAlignment="Center"
+                                          AutomationProperties.AutomationId="InspectionMode"
+                                          AutomationProperties.Name="Modo de análisis"
+                                          ItemsSource="{Binding ModeChoices}" DisplayMemberPath="Label"
+                                          SelectedValuePath="Value" SelectedValue="{Binding Mode, Mode=TwoWay}" />
+                                <Label Content="_Buscar en:" Target="{Binding ElementName=ScopePicker}"
+                                       Visibility="{Binding CanChooseScope, Converter={StaticResource BooleanToVisibility}}" />
+                                <ComboBox x:Name="ScopePicker" MinWidth="115" VerticalAlignment="Center"
+                                          AutomationProperties.AutomationId="InspectionScopeKind"
+                                          AutomationProperties.Name="Alcance de búsqueda"
+                                          Visibility="{Binding CanChooseScope, Converter={StaticResource BooleanToVisibility}}"
+                                          ItemsSource="{Binding ScopeChoices}" DisplayMemberPath="Label"
+                                          SelectedValuePath="Value" SelectedValue="{Binding ScopeKind, Mode=TwoWay}" />
+                            </WrapPanel>
+                            <TextBlock Text="{Binding ModeGuide}" TextWrapping="Wrap" />
+                            <StackPanel Visibility="{Binding IsFolderScope, Converter={StaticResource BooleanToVisibility}}">
+                                <ListBox x:Name="RootList" Height="56" Margin="0,4"
+                                         AutomationProperties.AutomationId="InspectionRoots"
+                                         AutomationProperties.Name="Carpetas elegidas"
+                                         ScrollViewer.HorizontalScrollBarVisibility="Auto" ItemsSource="{Binding Roots}" />
+                                <WrapPanel>
+                                    <Button Content="Agregar _carpetas…" Click="AddRoots_Click"
+                                            AutomationProperties.AutomationId="InspectionAddRoots" />
+                                    <Button Content="Quitar raíz activa" Click="RemoveRoot_Click"
+                                            AutomationProperties.AutomationId="InspectionRemoveRoot">
+                                        <Button.Style>
+                                            <Style TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+                                                <Style.Triggers>
+                                                    <DataTrigger Binding="{Binding SelectedItem, ElementName=RootList}" Value="{x:Null}">
+                                                        <Setter Property="IsEnabled" Value="False" />
+                                                    </DataTrigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </Button.Style>
+                                    </Button>
+                                </WrapPanel>
+                            </StackPanel>
+                            <StackPanel Visibility="{Binding IsVolumeScope, Converter={StaticResource BooleanToVisibility}}">
+                                <Label Content="_Unidades (por ejemplo: C:\; D:\)" Target="{Binding ElementName=VolumeInput}" />
+                                <TextBox x:Name="VolumeInput" MaxLength="512"
+                                         AutomationProperties.AutomationId="InspectionVolumeInput"
+                                         AutomationProperties.Name="Letras de unidad separadas por punto y coma"
+                                         Text="{Binding VolumeInput, UpdateSourceTrigger=PropertyChanged}" />
+                            </StackPanel>
+                            <StackPanel Visibility="{Binding CanChooseScope, Converter={StaticResource BooleanToVisibility}}">
+                                <Button Content="_Revisar alcance" HorizontalAlignment="Left"
+                                        Command="{Binding PrepareScopeCommand}" AutomationProperties.AutomationId="InspectionPreviewScope" />
+                                <ListBox MaxHeight="66" ItemsSource="{Binding EffectiveScope}"
+                                         AutomationProperties.AutomationId="InspectionEffectiveScope"
+                                         AutomationProperties.Name="Alcance verificado y omisiones"
+                                         ScrollViewer.HorizontalScrollBarVisibility="Auto" />
+                            </StackPanel>
+                        </StackPanel>
+                    </GroupBox>
+                    <GroupBox Grid.Column="1" Header="Protecciones adicionales (esta sesión)" Padding="6" Margin="0,0,0,4">
+                        <Grid>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
+                            </Grid.RowDefinitions>
+                            <TextBlock Margin="0,4" TextWrapping="Wrap"
+                                       Text="Se suman a las restricciones existentes y requieren volver a analizar." />
+                            <ListBox Grid.Row="1" Height="56" Margin="0,4" ItemsSource="{Binding ProtectedPaths}"
+                                     ScrollViewer.HorizontalScrollBarVisibility="Auto"
+                                     AutomationProperties.AutomationId="InspectionProtections"
+                                     AutomationProperties.Name="Rutas protegidas para esta sesión" />
+                            <WrapPanel Grid.Row="2">
+                                <Button Content="_Proteger carpeta…" Click="ProtectFolder_Click"
+                                        AutomationProperties.AutomationId="InspectionProtectFolder" />
+                                <Button Content="Proteger ruta del elemento activo" Command="{Binding ProtectFocusedCommand}"
+                                        AutomationProperties.AutomationId="InspectionProtectItem" />
+                            </WrapPanel>
+                        </Grid>
+                    </GroupBox>
                 </Grid>
-            </GroupBox>
-        </Grid>
 
-        <StackPanel Grid.Row="1" Margin="0,2,0,4">
-            <WrapPanel>
-                <Button Content="_Analizar" Command="{Binding AnalyzeCommand}" FontWeight="SemiBold"
-                        AutomationProperties.AutomationId="InspectionAnalyze" />
-                <Button Content="Cance_lar análisis" Command="{Binding CancelScanCommand}"
-                        AutomationProperties.AutomationId="InspectionCancel" />
-                <ProgressBar Width="100" Height="9" Margin="2,0,8,4" VerticalAlignment="Center" IsIndeterminate="True"
-                             AutomationProperties.AutomationId="InspectionProgressBar"
-                             AutomationProperties.Name="Análisis en curso"
-                             Visibility="{Binding IsScanning, Converter={StaticResource BooleanToVisibility}}" />
-                <TextBlock Margin="0,0,0,4" VerticalAlignment="Center" Text="{Binding ProgressText}"
-                           AutomationProperties.AutomationId="InspectionProgress"
-                           Visibility="{Binding IsScanning, Converter={StaticResource BooleanToVisibility}}" />
-            </WrapPanel>
-            <TextBlock Margin="0,0,0,2" Text="{Binding StatusText}" TextWrapping="Wrap" FontWeight="SemiBold"
-                       AutomationProperties.AutomationId="InspectionStatus" />
-            <Expander Header="{Binding OmissionsText}" AutomationProperties.AutomationId="InspectionOmissions">
-                <ListBox MaxHeight="86" ItemsSource="{Binding Omissions}" DisplayMemberPath="Text"
-                         AutomationProperties.AutomationId="InspectionOmissionDetails"
-                         AutomationProperties.Name="Motivos y conteos de omisiones" />
-            </Expander>
-        </StackPanel>
+                <StackPanel Margin="0,2,0,4">
+                    <WrapPanel>
+                        <Button Content="_Analizar" Command="{Binding AnalyzeCommand}" FontWeight="SemiBold"
+                                AutomationProperties.AutomationId="InspectionAnalyze" />
+                        <Button Content="Cance_lar análisis" Command="{Binding CancelScanCommand}"
+                                AutomationProperties.AutomationId="InspectionCancel" />
+                        <ProgressBar Width="100" Height="9" Margin="2,0,8,4" VerticalAlignment="Center" IsIndeterminate="True"
+                                     AutomationProperties.AutomationId="InspectionProgressBar"
+                                     AutomationProperties.Name="Análisis en curso"
+                                     Visibility="{Binding IsScanning, Converter={StaticResource BooleanToVisibility}}" />
+                        <TextBlock Margin="0,0,0,4" VerticalAlignment="Center" Text="{Binding ProgressText}"
+                                   AutomationProperties.AutomationId="InspectionProgress"
+                                   Visibility="{Binding IsScanning, Converter={StaticResource BooleanToVisibility}}" />
+                    </WrapPanel>
+                    <TextBlock Margin="0,0,0,2" Text="{Binding StatusText}" TextWrapping="Wrap" FontWeight="SemiBold"
+                               AutomationProperties.AutomationId="InspectionStatus" />
+                    <Expander Header="{Binding OmissionsText}" AutomationProperties.AutomationId="InspectionOmissions">
+                        <ListBox MaxHeight="86" ItemsSource="{Binding Omissions}" DisplayMemberPath="Text"
+                                 AutomationProperties.AutomationId="InspectionOmissionDetails"
+                                 AutomationProperties.Name="Motivos y conteos de omisiones" />
+                    </Expander>
+                </StackPanel>
 
-        <WrapPanel Grid.Row="2" Margin="0,2,0,4">
-            <Label Content="_Buscar:" Target="{Binding ElementName=SearchBox}" />
-            <TextBox x:Name="SearchBox" Width="140" Margin="0,0,8,0" VerticalAlignment="Center"
-                     AutomationProperties.AutomationId="InspectionSearch" AutomationProperties.Name="Buscar por ruta o regla"
-                     Text="{Binding Search, UpdateSourceTrigger=PropertyChanged}" />
-            <Label Content="Cate_goría:" Target="{Binding ElementName=CategoryPicker}" />
-            <ComboBox x:Name="CategoryPicker" MinWidth="120" Margin="0,0,8,0" VerticalAlignment="Center"
-                      AutomationProperties.AutomationId="InspectionCategory" AutomationProperties.Name="Filtrar por categoría"
-                      ItemsSource="{Binding CategoryChoices}" DisplayMemberPath="Label" SelectedValuePath="Value"
-                      SelectedValue="{Binding Category, Mode=TwoWay}" />
-            <Label Content="R_iesgo:" Target="{Binding ElementName=RiskPicker}" />
-            <ComboBox x:Name="RiskPicker" MinWidth="105" Margin="0,0,8,0" VerticalAlignment="Center"
-                      AutomationProperties.AutomationId="InspectionRisk" AutomationProperties.Name="Filtrar por riesgo"
-                      ItemsSource="{Binding RiskChoices}" DisplayMemberPath="Label" SelectedItem="{Binding RiskChoice}" />
-            <Label Content="Antigüe_dad:" Target="{Binding ElementName=AgePicker}" />
-            <ComboBox x:Name="AgePicker" MinWidth="110" Margin="0,0,8,0" VerticalAlignment="Center"
-                      AutomationProperties.AutomationId="InspectionAge" AutomationProperties.Name="Filtrar por antigüedad de modificación"
-                      ItemsSource="{Binding AgeChoices}" DisplayMemberPath="Label" SelectedValuePath="Value"
-                      SelectedValue="{Binding MinimumAgeDays, Mode=TwoWay}" />
-            <Button x:Name="SortSize" Margin="0,0,8,0" Content="Ordenar por _bytes" Click="SortBytes_Click"
-                    AutomationProperties.AutomationId="InspectionSortBytes" />
-        </WrapPanel>
+                <WrapPanel Margin="0,2,0,4">
+                    <Label Content="_Buscar:" Target="{Binding ElementName=SearchBox}" />
+                    <TextBox x:Name="SearchBox" Width="140" Margin="0,0,8,0" VerticalAlignment="Center"
+                             AutomationProperties.AutomationId="InspectionSearch" AutomationProperties.Name="Buscar por ruta o regla"
+                             Text="{Binding Search, UpdateSourceTrigger=PropertyChanged}" />
+                    <Label Content="Cate_goría:" Target="{Binding ElementName=CategoryPicker}" />
+                    <ComboBox x:Name="CategoryPicker" MinWidth="120" Margin="0,0,8,0" VerticalAlignment="Center"
+                              AutomationProperties.AutomationId="InspectionCategory" AutomationProperties.Name="Filtrar por categoría"
+                              ItemsSource="{Binding CategoryChoices}" DisplayMemberPath="Label" SelectedValuePath="Value"
+                              SelectedValue="{Binding Category, Mode=TwoWay}" />
+                    <Label Content="R_iesgo:" Target="{Binding ElementName=RiskPicker}" />
+                    <ComboBox x:Name="RiskPicker" MinWidth="105" Margin="0,0,8,0" VerticalAlignment="Center"
+                              AutomationProperties.AutomationId="InspectionRisk" AutomationProperties.Name="Filtrar por riesgo"
+                              ItemsSource="{Binding RiskChoices}" DisplayMemberPath="Label" SelectedItem="{Binding RiskChoice}" />
+                    <Label Content="Antigüe_dad:" Target="{Binding ElementName=AgePicker}" />
+                    <ComboBox x:Name="AgePicker" MinWidth="110" Margin="0,0,8,0" VerticalAlignment="Center"
+                              AutomationProperties.AutomationId="InspectionAge" AutomationProperties.Name="Filtrar por antigüedad de modificación"
+                              ItemsSource="{Binding AgeChoices}" DisplayMemberPath="Label" SelectedValuePath="Value"
+                              SelectedValue="{Binding MinimumAgeDays, Mode=TwoWay}" />
+                    <Button x:Name="SortSize" Margin="0,0,8,0" Content="Ordenar por _bytes" Click="SortBytes_Click"
+                            AutomationProperties.AutomationId="InspectionSortBytes" />
+                </WrapPanel>
 
-        <StackPanel Grid.Row="3" Margin="0,0,0,4">
-            <WrapPanel>
-                <Button Content="{Binding FocusedMarkText}" Command="{Binding ToggleFocusedCommand}"
-                        AutomationProperties.AutomationId="InspectionToggleItem" />
-                <Button Content="Marcar visibles de riesgo bajo" Command="{Binding SelectVisibleCommand}"
-                        AutomationProperties.AutomationId="InspectionSelectVisible" />
-                <Button Content="Quitar todas las marcas" Command="{Binding ClearSelectionCommand}"
-                        AutomationProperties.AutomationId="InspectionClearSelection" />
-                <Button Content="Copiar _ruta" Command="{Binding CopyFocusedCommand}"
-                        AutomationProperties.AutomationId="InspectionCopyPath" />
-                <Button Content="Abrir carpeta contenedora" Command="{Binding OpenFolderCommand}"
-                        AutomationProperties.AutomationId="InspectionOpenFolder"
-                        AutomationProperties.HelpText="Requiere que el escáner pueda volver a comprobar el elemento." />
-            </WrapPanel>
-            <TextBlock Text="{Binding SelectionText}" AutomationProperties.AutomationId="InspectionSelection" />
-            <TextBlock TextWrapping="Wrap"
-                       Text="Riesgo medio: marque individualmente. La fecha indica modificación, no uso. Los bytes lógicos no estiman el espacio que se liberaría." />
-            <DockPanel Margin="0,3,0,0">
-                <Label DockPanel.Dock="Left" Content="Ruta acti_va:" Target="{Binding ElementName=ActivePath}" Padding="0,2,6,2" />
-                <TextBox x:Name="ActivePath" IsReadOnly="True" Text="{Binding FocusedRow.FullPath, Mode=OneWay, FallbackValue=''}"
-                         AutomationProperties.AutomationId="InspectionActivePath" AutomationProperties.Name="Ruta completa del elemento activo" />
-            </DockPanel>
-        </StackPanel>
+                <StackPanel Margin="0,0,0,4">
+                    <WrapPanel>
+                        <Button Content="{Binding FocusedMarkText}" Command="{Binding ToggleFocusedCommand}"
+                                AutomationProperties.AutomationId="InspectionToggleItem" />
+                        <Button Content="Marcar visibles de riesgo bajo" Command="{Binding SelectVisibleCommand}"
+                                AutomationProperties.AutomationId="InspectionSelectVisible" />
+                        <Button Content="Quitar todas las marcas" Command="{Binding ClearSelectionCommand}"
+                                AutomationProperties.AutomationId="InspectionClearSelection" />
+                        <Button Content="Copiar _ruta" Command="{Binding CopyFocusedCommand}"
+                                AutomationProperties.AutomationId="InspectionCopyPath" />
+                        <Button Content="Abrir carpeta contenedora" Command="{Binding OpenFolderCommand}"
+                                AutomationProperties.AutomationId="InspectionOpenFolder"
+                                AutomationProperties.HelpText="Requiere que el escáner pueda volver a comprobar el elemento." />
+                    </WrapPanel>
+                    <TextBlock Text="{Binding SelectionText}" AutomationProperties.AutomationId="InspectionSelection" />
+                    <TextBlock TextWrapping="Wrap"
+                               Text="Riesgo medio: marque individualmente. La fecha indica modificación, no uso. Los bytes lógicos no estiman el espacio que se liberaría." />
+                    <DockPanel Margin="0,3,0,0">
+                        <Label DockPanel.Dock="Left" Content="Ruta acti_va:" Target="{Binding ElementName=ActivePath}" Padding="0,2,6,2" />
+                        <TextBox x:Name="ActivePath" IsReadOnly="True" Text="{Binding FocusedRow.FullPath, Mode=OneWay, FallbackValue=''}"
+                                 AutomationProperties.AutomationId="InspectionActivePath" AutomationProperties.Name="Ruta completa del elemento activo" />
+                    </DockPanel>
+                </StackPanel>
+            </StackPanel>
+        </ScrollViewer>
 
-        <DataGrid x:Name="ResultsGrid" Grid.Row="4" ItemsSource="{Binding VisibleRows}"
+        <DataGrid x:Name="ResultsGrid" Grid.Row="1" ItemsSource="{Binding VisibleRows}"
                   SelectedItem="{Binding FocusedRow, Mode=TwoWay}" Sorting="ResultsGrid_Sorting"
                   AutomationProperties.AutomationId="InspectionResults"
                   AutomationProperties.Name="Resultados del análisis">
@@ -230,7 +235,7 @@
             </DataGrid.Columns>
         </DataGrid>
 
-        <StackPanel Grid.Row="5" Margin="0,8,0,4">
+        <StackPanel Grid.Row="2" Margin="0,8,0,4">
             <Grid Margin="0,0,0,4">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="3*" />
@@ -261,7 +266,7 @@
             <TextBlock Text="{Binding SimulationText}" TextWrapping="Wrap"
                        AutomationProperties.AutomationId="InspectionPreviewSummary" />
         </StackPanel>
-        <TabControl Grid.Row="6">
+        <TabControl Grid.Row="3">
             <TabItem Header="Selección marcada">
                 <DataGrid ItemsSource="{Binding ActionRows}" CanUserSortColumns="False"
                           AutomationProperties.Name="Disponibilidad de acciones para toda la selección marcada, incluidas las filas ocultas">
