@@ -1,0 +1,738 @@
+using System.Collections.Immutable;
+using System.IO;
+using System.Text.Json;
+using CommunityToolkit.Mvvm.ComponentModel;
+using CommunityToolkit.Mvvm.Input;
+using DevAICleaner.Core;
+
+namespace DevAICleaner.Desktop.Workflow;
+
+// Dispatcher-owned. Only the progress mailbox can be called from a scanner thread.
+internal sealed class InspectionViewModel : ObservableObject, IDisposable
+{
+    private readonly IInspectionScanner scanner;
+    private readonly IInspectionPathActions paths;
+    private readonly TimeProvider clock;
+    private ImmutableArray<InspectionRow> rows = [];
+    private readonly HashSet<InspectionRow> marks = [];
+    private HashSet<InspectionRow> visible = [];
+    private ImmutableArray<string> roots = [];
+    private ScanSettings sessionSettings = ScanSettings.Default;
+    private ScanRequest? completeRequest;
+    private long generation;
+    private object? simulationRun;
+    private object? folderRun;
+    private bool disposed;
+    private bool isScanning;
+    private bool cancelRequested;
+    private CleanMode mode;
+    private ScanProgress progress;
+    private string statusText = "Agregue una carpeta para empezar. No se realizará ninguna limpieza.";
+    private string simulationText = "Marque elementos y pulse Simular para revalidar la selección.";
+    private SimulationPreview? preview;
+    private ImmutableArray<ScanOmission> omissions = [];
+    private ImmutableArray<InspectionRow> visibleRows = [];
+    private InspectionRow? focusedRow;
+    private string search = "";
+    private string? category = "";
+    private RiskLevel? riskFilter;
+    private int minimumAgeDays;
+    private bool? bytesAscending;
+
+    internal InspectionViewModel(IInspectionScanner scanner, IInspectionPathActions paths, TimeProvider? clock = null)
+    {
+        this.scanner = scanner;
+        this.paths = paths;
+        this.clock = clock ?? TimeProvider.System;
+        // A superseded caller can finish after the current operation has started. The VM's
+        // generation/owner checks, not the command's last Task, govern publication.
+        const AsyncRelayCommandOptions supersedable = AsyncRelayCommandOptions.AllowConcurrentExecutions;
+        AnalyzeCommand = new(AnalyzeAsync, CanAnalyze, supersedable);
+        SimulateCommand = new(SimulateAsync, CanSimulate, supersedable);
+        OpenFolderCommand = new(OpenFolderAsync, CanOpenFolder, supersedable);
+        CancelScanCommand = new(CancelScan, () => IsScanning && !cancelRequested);
+        SelectVisibleCommand = new(SelectVisible, CanSelectVisible);
+        ToggleFocusedCommand = new(ToggleFocused, CanToggleFocused);
+        ClearSelectionCommand = new(ClearSelection, () => marks.Count != 0);
+        CopyFocusedCommand = new(CopyFocused, () => FocusedRow is not null);
+        ProtectFocusedCommand = new(ProtectFocused, () => FocusedRow is not null);
+    }
+
+    public AsyncRelayCommand AnalyzeCommand { get; }
+    public RelayCommand CancelScanCommand { get; }
+    public AsyncRelayCommand SimulateCommand { get; }
+    public RelayCommand SelectVisibleCommand { get; }
+    public RelayCommand ToggleFocusedCommand { get; }
+    public RelayCommand ClearSelectionCommand { get; }
+    public RelayCommand CopyFocusedCommand { get; }
+    public AsyncRelayCommand OpenFolderCommand { get; }
+    public RelayCommand ProtectFocusedCommand { get; }
+
+    public IReadOnlyList<InspectionOption<CleanMode>> ModeChoices { get; } =
+        [new(CleanMode.AiDev, "IA y desarrollo"), new(CleanMode.General, "Limpieza general")];
+
+    public IReadOnlyList<InspectionOption<string>> CategoryChoices { get; } =
+        [new("", "Todas"), .. new[] { "dotnet", "userTemp", "unknown" }
+            .Select(key => new InspectionOption<string>(key, InspectionText.Category(key)))];
+
+    public IReadOnlyList<InspectionOption<RiskLevel?>> RiskChoices { get; } =
+        [new(null, "Todos"), new(RiskLevel.Low, "Bajo"), new(RiskLevel.Medium, "Medio"),
+            new(RiskLevel.High, "Alto"), new((RiskLevel)(-1), "Desconocido")];
+
+    public IReadOnlyList<InspectionOption<int>> AgeChoices { get; } =
+        [new(0, "Cualquiera"), new(1, "1 día o más"), new(7, "7 días o más"), new(30, "30 días o más"), new(90, "90 días o más")];
+
+    public CleanMode Mode
+    {
+        get => mode;
+        set
+        {
+            if (disposed || !Enum.IsDefined(value) || mode == value)
+                return;
+            mode = value;
+            ResetScope("Modo cambiado. Revise las raíces y vuelva a analizar.");
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(ModeGuide));
+        }
+    }
+
+    public string ModeGuide => Mode == CleanMode.General
+        ? @"Seleccione carpetas concretas dentro de LocalAppData\Temp."
+        : "Seleccione carpetas de proyectos. Los artefactos .NET son solo para inspección.";
+
+    public ImmutableArray<string> Roots => roots;
+    public ImmutableArray<string> ProtectedPaths => sessionSettings.ProtectedPaths;
+
+    public string Search
+    {
+        get => search;
+        set { if (SetProperty(ref search, value ?? "")) RefreshFilters(); }
+    }
+
+    public string? Category
+    {
+        get => category;
+        set { if (SetProperty(ref category, value)) RefreshFilters(); }
+    }
+
+    public RiskLevel? RiskFilter
+    {
+        get => riskFilter;
+        set
+        {
+            if (!SetProperty(ref riskFilter, value))
+                return;
+            RefreshFilters();
+            OnPropertyChanged(nameof(RiskChoice));
+        }
+    }
+
+    public InspectionOption<RiskLevel?> RiskChoice
+    {
+        get => RiskChoices.First(option => option.Value == (riskFilter is { } level && !Enum.IsDefined(level)
+            ? (RiskLevel)(-1) : riskFilter));
+        set { if (value is not null) RiskFilter = value.Value; }
+    }
+
+    public int MinimumAgeDays
+    {
+        get => minimumAgeDays;
+        set { if (value is >= 0 and <= 3650 && SetProperty(ref minimumAgeDays, value)) RefreshFilters(); }
+    }
+
+    public ImmutableArray<InspectionRow> VisibleRows
+    {
+        get => visibleRows;
+        private set => SetProperty(ref visibleRows, value);
+    }
+
+    public InspectionRow? FocusedRow
+    {
+        get => focusedRow;
+        set
+        {
+            var next = !disposed && value is not null && visible.Contains(value) ? value : null;
+            if (!SetProperty(ref focusedRow, next))
+                return;
+            InvalidateFolder();
+            NotifyRowActions();
+        }
+    }
+
+    public string FocusedMarkText => FocusedRow?.IsMarked == true ? "Quitar marca del elemento" : "Marcar elemento activo";
+    public int SelectionCount => marks.Count;
+    public int HiddenSelectionCount => marks.Count(row => !visible.Contains(row));
+    public string SelectionText => $"Visibles: {VisibleRows.Length:N0} de {rows.Length:N0} · "
+        + $"Marcados: {SelectionCount:N0} ({HiddenSelectionCount:N0} fuera del filtro)";
+    public bool IsScanning
+    {
+        get => isScanning;
+        private set => SetProperty(ref isScanning, value);
+    }
+
+    public ScanProgress Progress
+    {
+        get => progress;
+        private set
+        {
+            if (SetProperty(ref progress, value))
+                OnPropertyChanged(nameof(ProgressText));
+        }
+    }
+
+    public string ProgressText => $"Entradas: {Progress.EntriesVisited:N0} · "
+        + $"Resultados: {Progress.CandidatesFound:N0} · Tiempo: {Progress.Elapsed:hh\\:mm\\:ss}";
+    public string StatusText
+    {
+        get => statusText;
+        private set => SetProperty(ref statusText, value);
+    }
+
+    public ImmutableArray<ScanOmission> Omissions
+    {
+        get => omissions;
+        private set
+        {
+            if (SetProperty(ref omissions, value))
+                OnPropertyChanged(nameof(OmissionsText));
+        }
+    }
+
+    public string OmissionsText => Omissions.IsEmpty ? "Omisiones: ninguna registrada"
+        : $"Omisiones: {Omissions.Sum(omission => (long)omission.Count):N0} ({Omissions.Length:N0} motivos)";
+
+    public SimulationPreview? Preview
+    {
+        get => preview;
+        private set
+        {
+            if (SetProperty(ref preview, value))
+                OnPropertyChanged(nameof(SimulationText));
+        }
+    }
+
+    public string SimulationText => Preview?.Summary ?? simulationText;
+
+    internal bool AddRoots(IEnumerable<string> selected)
+    {
+        if (disposed)
+            return false;
+        try
+        {
+            var next = roots.ToBuilder();
+            foreach (var path in selected.Take(129))
+            {
+                var canonical = ValidatePath(path, allowVolume: false);
+                if (!next.Contains(canonical, StringComparer.OrdinalIgnoreCase))
+                    next.Add(canonical);
+            }
+            if (next.Count > 128)
+                throw new JsonException();
+            if (next.Count == roots.Length)
+                return false;
+            roots = next.ToImmutable();
+        }
+        catch (JsonException)
+        {
+            StatusText = "Raíces sin cambios. Elija hasta 128 carpetas locales, no unidades completas.";
+            return false;
+        }
+        ResetScope("Raíces actualizadas. Vuelva a analizar.");
+        OnPropertyChanged(nameof(Roots));
+        return true;
+    }
+
+    internal void RemoveRoot(string path)
+    {
+        if (disposed || !roots.Contains(path))
+            return;
+        roots = roots.Remove(path);
+        ResetScope("Raíz retirada. Vuelva a analizar con las carpetas restantes.");
+        OnPropertyChanged(nameof(Roots));
+    }
+
+    internal bool ProtectPath(string path)
+    {
+        if (disposed)
+            return false;
+        try
+        {
+            var canonical = ValidatePath(path, allowVolume: true);
+            if (ProtectedPaths.Contains(canonical, StringComparer.OrdinalIgnoreCase))
+            {
+                StatusText = "La ruta ya está protegida para esta sesión.";
+                return false;
+            }
+            sessionSettings = Restrict(ProtectedPaths.Add(canonical));
+        }
+        catch (JsonException)
+        {
+            StatusText = "No se agregó la protección. La ruta o la lista de protecciones no es válida.";
+            return false;
+        }
+        ResetScope("Ruta protegida para esta sesión. Resultados descartados; vuelva a analizar.");
+        OnPropertyChanged(nameof(ProtectedPaths));
+        return true;
+    }
+
+    internal void ReportPickerFailure() => StatusText = "No se pudo abrir el selector de carpetas. No se aplicaron cambios.";
+
+    private static ScanSettings Restrict(IEnumerable<string> paths) =>
+        ScanSettings.Parse(JsonSerializer.Serialize(new { schemaVersion = 1, disabledRuleIds = Array.Empty<string>(), protectedPaths = paths }));
+
+    private static string ValidatePath(string path, bool allowVolume)
+    {
+        var canonical = Restrict([path]).ProtectedPaths.Single();
+        if (!allowVolume && canonical.Length == 3)
+            throw new JsonException();
+        return canonical;
+    }
+
+    internal void SortBytes(bool ascending)
+    {
+        bytesAscending = ascending;
+        RefreshFilters();
+    }
+
+    private void RefreshFilters()
+    {
+        var now = clock.GetUtcNow();
+        var age = TimeSpan.FromDays(MinimumAgeDays);
+        var term = Search.Trim();
+        var filtered = rows.Where(row => (term.Length == 0
+                || row.FullPath.Contains(term, StringComparison.OrdinalIgnoreCase)
+                || row.RuleId.Contains(term, StringComparison.OrdinalIgnoreCase))
+            && (string.IsNullOrEmpty(Category) || row.CategoryKey == Category)
+            && (RiskFilter is not { } risk || (Enum.IsDefined(risk) ? row.Risk == risk : !Enum.IsDefined(row.Risk)))
+            && (MinimumAgeDays == 0 || now - row.LastWriteTimeUtc >= age));
+        var view = (bytesAscending switch
+        {
+            true => filtered.OrderBy(row => row.EstimatedBytes),
+            false => filtered.OrderByDescending(row => row.EstimatedBytes),
+            null => filtered
+        }).ToImmutableArray();
+        visible = view.ToHashSet();
+        if (FocusedRow is { } focused && !visible.Contains(focused))
+            FocusedRow = null;
+        VisibleRows = view;
+        NotifySelection();
+    }
+
+    private bool CanAnalyze() => !disposed && !IsScanning && !Roots.IsEmpty;
+
+    private async Task AnalyzeAsync(CancellationToken token)
+    {
+        if (!CanAnalyze())
+            return;
+        var request = new ScanRequest(Mode, Roots, sessionSettings);
+        var current = ++generation;
+        IsScanning = true;
+        cancelRequested = false;
+        ClearSnapshot();
+        StatusText = "Analizando las carpetas autorizadas…";
+        AnalyzeCommand.NotifyCanExecuteChanged();
+        CancelScanCommand.NotifyCanExecuteChanged();
+
+        var mailbox = new ProgressMailbox();
+        using var stopProgress = CancellationTokenSource.CreateLinkedTokenSource(token);
+        var pump = PumpProgressAsync(current, mailbox, stopProgress.Token);
+        try
+        {
+            var result = await scanner.ScanAsync(request, token, mailbox);
+            if (current != generation)
+                return;
+            var stopped = token.IsCancellationRequested || result.Status == ScanStatus.Cancelled;
+            var complete = !stopped && result.Status == ScanStatus.Complete;
+            completeRequest = complete ? request : null;
+            rows = result.Items.Select(item => new InspectionRow(item, complete)).ToImmutableArray();
+            var reported = result.Omissions;
+            if (stopped && !reported.ContainsKey(SkipReason.Cancelled))
+                reported = reported.Add(SkipReason.Cancelled, 1);
+            Omissions = reported.OrderBy(report => report.Key).Select(report => new ScanOmission(report.Key, report.Value)).ToImmutableArray();
+            Progress = result.Progress;
+            RefreshFilters();
+            StatusText = stopped ? "Análisis cancelado. Los resultados disponibles son solo para inspección."
+                : result.Status switch
+                {
+                    ScanStatus.Complete => "Análisis completo. Puede inspeccionar los resultados o simular una selección elegible.",
+                    ScanStatus.Partial => "Análisis parcial. Inspeccione las omisiones; vuelva a analizar antes de simular.",
+                    _ when reported.ContainsKey(SkipReason.ScanBusy) => InspectionText.For(SkipReason.ScanBusy) + ".",
+                    _ => "Análisis rechazado. Revise las omisiones y las carpetas autorizadas."
+                };
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            if (current == generation)
+            {
+                Omissions = [new(SkipReason.Cancelled, 1)];
+                StatusText = "Análisis cancelado.";
+            }
+        }
+        catch (Exception)
+        {
+            if (current == generation)
+            {
+                ClearSnapshot();
+                StatusText = "No se pudo terminar el análisis. Revise las carpetas e inténtelo de nuevo.";
+            }
+        }
+        finally
+        {
+            stopProgress.Cancel();
+            if (current == generation)
+            {
+                IsScanning = false;
+                CancelScanCommand.NotifyCanExecuteChanged();
+                AnalyzeCommand.NotifyCanExecuteChanged();
+                NotifySelection();
+            }
+            await pump;
+        }
+    }
+
+    private void CancelScan()
+    {
+        if (!IsScanning || cancelRequested)
+            return;
+        cancelRequested = true;
+        StatusText = "Cancelando la espera del análisis…";
+        CancelScanCommand.NotifyCanExecuteChanged();
+        AnalyzeCommand.Cancel();
+    }
+
+    private async Task PumpProgressAsync(long current, ProgressMailbox mailbox, CancellationToken token)
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(150));
+        try
+        {
+            while (await timer.WaitForNextTickAsync(token))
+            {
+                if (current != generation || !IsScanning || cancelRequested)
+                    return;
+                if (mailbox.Take() is { } latest)
+                    Progress = latest;
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+    }
+
+    // At most one value awaiting the dispatcher; no dispatcher post per reported value.
+    private sealed class ProgressMailbox : IProgress<ScanProgress>
+    {
+        private readonly object gate = new();
+        private ScanProgress? latest;
+
+        public void Report(ScanProgress value)
+        {
+            lock (gate) latest = value;
+        }
+
+        internal ScanProgress? Take()
+        {
+            lock (gate)
+            {
+                var value = latest;
+                latest = null;
+                return value;
+            }
+        }
+    }
+
+    private bool CanSelectVisible() => completeRequest is not null && !IsScanning
+        && VisibleRows.Any(row => row.CanMarkInBulk && !row.IsMarked);
+
+    private void SelectVisible()
+    {
+        if (!CanSelectVisible())
+            return;
+        InvalidateSimulation();
+        foreach (var row in VisibleRows)
+            if (row.CanMarkInBulk && marks.Add(row))
+                row.IsMarked = true;
+        NotifySelection();
+    }
+
+    private bool CanToggleFocused() => !IsScanning && completeRequest is not null && FocusedRow?.CanMark == true;
+
+    private void ToggleFocused()
+    {
+        if (!CanToggleFocused() || FocusedRow is not { } row)
+            return;
+        InvalidateSimulation();
+        if (!marks.Remove(row))
+            marks.Add(row);
+        row.IsMarked = marks.Contains(row);
+        NotifySelection();
+    }
+
+    private void ClearSelection()
+    {
+        if (marks.Count == 0)
+            return;
+        InvalidateSimulation();
+        ClearMarks();
+        NotifySelection();
+    }
+
+    private void ClearMarks()
+    {
+        foreach (var row in marks)
+            row.IsMarked = false;
+        marks.Clear();
+    }
+
+    private bool CanSimulate() => !disposed && !IsScanning && completeRequest is not null
+        && marks.Count != 0 && simulationRun is null && folderRun is null;
+
+    private async Task SimulateAsync(CancellationToken token)
+    {
+        if (!CanSimulate() || completeRequest is not { } request)
+            return;
+        var selected = rows.Where(marks.Contains).Select(row => row.Observation).ToImmutableArray();
+        var hiddenAtStart = HiddenSelectionCount;
+        var current = generation;
+        var owner = simulationRun = new object();
+        Preview = null;
+        ShowSimulationText($"Revalidando {selected.Length:N0} elementos sin modificar archivos…");
+        SimulateCommand.NotifyCanExecuteChanged();
+        OpenFolderCommand.NotifyCanExecuteChanged();
+
+        // U2 may read the entire request for each item. Limit the whole simulation as well,
+        // and stop at systemic failures rather than queueing work behind a draining read.
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
+        budget.CancelAfter(request.Limits.MaxElapsed);
+        var entries = ImmutableArray.CreateBuilder<SimulationEntry>(selected.Length);
+        SkipReason? stop = null;
+        try
+        {
+            foreach (var observation in selected)
+            {
+                if (!OwnsSimulation() || token.IsCancellationRequested)
+                    return;
+                if (budget.IsCancellationRequested)
+                    stop ??= SkipReason.ElapsedLimit;
+                if (stop is { } early)
+                {
+                    Add(early, wasChecked: false);
+                    continue;
+                }
+                try
+                {
+                    var check = await scanner.RevalidateAsync(request, observation, budget.Token).WaitAsync(budget.Token);
+                    if (!OwnsSimulation() || token.IsCancellationRequested)
+                        return;
+                    if (budget.IsCancellationRequested)
+                    {
+                        stop = SkipReason.ElapsedLimit;
+                        Add(stop, wasChecked: false);
+                        continue;
+                    }
+                    var exclusion = ExclusionFor(check);
+                    Add(exclusion, wasChecked: true);
+                    if (exclusion is SkipReason.ScanBusy or SkipReason.IncompleteScan or SkipReason.Cancelled
+                        or SkipReason.ElapsedLimit or SkipReason.SettingsUnavailable or SkipReason.ProtectionUnavailable
+                        or SkipReason.CatalogUnavailable)
+                        stop = exclusion;
+                }
+                catch (OperationCanceledException) when (budget.IsCancellationRequested)
+                {
+                    if (!OwnsSimulation() || token.IsCancellationRequested)
+                        return;
+                    stop = SkipReason.ElapsedLimit;
+                    Add(stop, wasChecked: false);
+                }
+                catch (Exception)
+                {
+                    if (!OwnsSimulation() || token.IsCancellationRequested)
+                        return;
+                    stop = SkipReason.ObjectUnavailable;
+                    Add(stop, wasChecked: false);
+                }
+
+                void Add(SkipReason? reason, bool wasChecked) => entries.Add(new(
+                    Path.GetFileName(observation.FullPath), observation.FullPath, observation.EstimatedBytes,
+                    observation.RecyclingAvailable, reason, wasChecked));
+            }
+            if (OwnsSimulation() && !token.IsCancellationRequested)
+                Preview = new(current, hiddenAtStart, stop is null, entries.MoveToImmutable());
+        }
+        finally
+        {
+            if (OwnsSimulation())
+            {
+                simulationRun = null;
+                SimulateCommand.NotifyCanExecuteChanged();
+                OpenFolderCommand.NotifyCanExecuteChanged();
+            }
+        }
+
+        bool OwnsSimulation() => ReferenceEquals(simulationRun, owner) && current == generation;
+    }
+
+    private static SkipReason? ExclusionFor(ScanRevalidation check) =>
+        check.IsCurrent && check.Reason is null ? null : check.Reason ?? SkipReason.SnapshotChanged;
+
+    private bool CanOpenFolder() => !disposed && !IsScanning && completeRequest is not null
+        && folderRun is null && simulationRun is null && FocusedRow?.Observation.IsTechnicalCandidate == true;
+
+    private async Task OpenFolderAsync(CancellationToken token)
+    {
+        if (!CanOpenFolder() || FocusedRow is not { } row || completeRequest is not { } request)
+            return;
+        var current = generation;
+        var owner = folderRun = new object();
+        OpenFolderCommand.NotifyCanExecuteChanged();
+        SimulateCommand.NotifyCanExecuteChanged();
+        StatusText = "Verificando el elemento antes de abrir su carpeta…";
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
+        budget.CancelAfter(TimeSpan.FromSeconds(5));
+        try
+        {
+            var canonical = ValidatePath(row.FullPath, allowVolume: false);
+            if (!string.Equals(canonical, row.FullPath, StringComparison.OrdinalIgnoreCase)
+                || Path.GetDirectoryName(canonical) is not { Length: > 3 and < 260 } folder || folder.Contains(','))
+            {
+                StatusText = "La ruta no es compatible con la apertura de carpetas.";
+                return;
+            }
+            var check = await scanner.RevalidateAsync(request, row.Observation, budget.Token).WaitAsync(budget.Token);
+            if (!OwnsOpen() || token.IsCancellationRequested)
+                return;
+            var exclusion = budget.IsCancellationRequested ? SkipReason.ElapsedLimit : ExclusionFor(check);
+            if (exclusion is { } reason)
+            {
+                StatusText = $"No se abrió la carpeta. {InspectionText.For(reason)}.";
+                return;
+            }
+            paths.OpenFolder(folder);
+            StatusText = "Carpeta solicitada al Explorador.";
+        }
+        catch (OperationCanceledException) when (budget.IsCancellationRequested)
+        {
+            if (OwnsOpen() && !token.IsCancellationRequested)
+                StatusText = "No se abrió la carpeta: se agotó el tiempo de verificación.";
+        }
+        catch (Exception)
+        {
+            if (OwnsOpen())
+                StatusText = "No se pudo verificar o abrir la carpeta.";
+        }
+        finally
+        {
+            if (OwnsOpen())
+            {
+                folderRun = null;
+                OpenFolderCommand.NotifyCanExecuteChanged();
+                SimulateCommand.NotifyCanExecuteChanged();
+            }
+        }
+
+        bool OwnsOpen() => ReferenceEquals(folderRun, owner) && current == generation &&
+            ReferenceEquals(row, FocusedRow);
+    }
+
+    private void CopyFocused()
+    {
+        if (FocusedRow is not { } row)
+            return;
+        try
+        {
+            paths.Copy(row.FullPath);
+            StatusText = "Ruta copiada.";
+        }
+        catch (Exception)
+        {
+            StatusText = "No se pudo copiar la ruta al portapapeles.";
+        }
+    }
+
+    private void ProtectFocused()
+    {
+        if (FocusedRow is { } row)
+            ProtectPath(row.FullPath);
+    }
+
+    private void InvalidateSimulation()
+    {
+        var hadSimulation = Preview is not null || simulationRun is not null;
+        if (simulationRun is not null)
+        {
+            simulationRun = null;
+            SimulateCommand.Cancel();
+        }
+        Preview = null;
+        if (hadSimulation)
+            ShowSimulationText("Vista previa descartada. Pulse Simular para revalidar la selección.");
+    }
+
+    private void InvalidateFolder()
+    {
+        if (folderRun is null)
+            return;
+        folderRun = null;
+        OpenFolderCommand.Cancel();
+        StatusText = "Apertura descartada porque cambió el elemento activo.";
+        SimulateCommand.NotifyCanExecuteChanged();
+    }
+
+    private void ShowSimulationText(string text)
+    {
+        simulationText = text;
+        OnPropertyChanged(nameof(SimulationText));
+    }
+
+    private void NotifySelection()
+    {
+        OnPropertyChanged(nameof(SelectionCount));
+        OnPropertyChanged(nameof(HiddenSelectionCount));
+        OnPropertyChanged(nameof(SelectionText));
+        SelectVisibleCommand.NotifyCanExecuteChanged();
+        ClearSelectionCommand.NotifyCanExecuteChanged();
+        SimulateCommand.NotifyCanExecuteChanged();
+        NotifyRowActions();
+    }
+
+    private void NotifyRowActions()
+    {
+        OnPropertyChanged(nameof(FocusedMarkText));
+        ToggleFocusedCommand.NotifyCanExecuteChanged();
+        CopyFocusedCommand.NotifyCanExecuteChanged();
+        OpenFolderCommand.NotifyCanExecuteChanged();
+        ProtectFocusedCommand.NotifyCanExecuteChanged();
+    }
+
+    private void ResetScope(string status)
+    {
+        ++generation;
+        if (IsScanning)
+        {
+            IsScanning = false;
+            AnalyzeCommand.Cancel();
+        }
+        ClearSnapshot();
+        StatusText = status;
+        AnalyzeCommand.NotifyCanExecuteChanged();
+        CancelScanCommand.NotifyCanExecuteChanged();
+    }
+
+    private void ClearSnapshot()
+    {
+        completeRequest = null;
+        InvalidateSimulation();
+        ClearMarks();
+        rows = [];
+        FocusedRow = null;
+        Omissions = [];
+        Progress = default;
+        RefreshFilters();
+        ShowSimulationText("Marque elementos y pulse Simular para revalidar la selección.");
+    }
+
+    public void Dispose()
+    {
+        if (disposed)
+            return;
+        ResetScope("Área de inspección cerrada.");
+        disposed = true;
+    }
+}

@@ -2,5 +2,6 @@
   <Project Path="src/DevAICleaner.Core/DevAICleaner.Core.csproj" />
   <Project Path="src/DevAICleaner.Desktop/DevAICleaner.Desktop.csproj" />
   <Project Path="src/DevAICleaner.Windows/DevAICleaner.Windows.csproj" />
+  <Project Path="tests/DevAICleaner.Desktop.Tests/DevAICleaner.Desktop.Tests.csproj" />
   <Project Path="tests/DevAICleaner.Scan.Tests/DevAICleaner.Scan.Tests.csproj" />
 </Solution>

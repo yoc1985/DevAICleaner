@@ -8,4 +8,9 @@
     <LangVersion>14.0</LangVersion>
     <ApplicationManifest>app.manifest</ApplicationManifest>
   </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="CommunityToolkit.Mvvm" Version="8.4.2" />
+    <ProjectReference Include="../DevAICleaner.Windows/DevAICleaner.Windows.csproj" />
+    <InternalsVisibleTo Include="DevAICleaner.Desktop.Tests" />
+  </ItemGroup>
 </Project>
