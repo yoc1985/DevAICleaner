@@ -36,7 +36,7 @@ public partial class MainWindow : Window
         AutomationProperties.SetHelpText(agentTab, "Cambiar de pestaña revoca el acceso del agente.");
         tabs.Items.Add(manualTab);
         tabs.Items.Add(agentTab);
-        tabs.SelectedIndex = 0;
+        tabs.SelectedItem = agentTab;
         Content = tabs;
 
         model.PropertyChanged += OnInspectionChanged;
