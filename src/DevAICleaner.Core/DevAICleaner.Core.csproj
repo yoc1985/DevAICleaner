@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <LangVersion>14.0</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="../../docs/rules.json" LogicalName="DevAICleaner.FactoryRules.json" />
+    <InternalsVisibleTo Include="DevAICleaner.Windows" />
+    <InternalsVisibleTo Include="DevAICleaner.Scan.Tests" />
+  </ItemGroup>
+</Project>

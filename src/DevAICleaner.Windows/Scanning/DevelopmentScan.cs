@@ -1,0 +1,234 @@
+using System.Security.Cryptography;
+using DevAICleaner.Core;
+
+namespace DevAICleaner.Windows.Scanning;
+
+internal sealed partial class ScanOperation
+{
+    private void WalkDevelopment(WindowsNode directory, LocalGitIndex? git)
+    {
+        try
+        {
+            DirectoryEntry? obj = null, marker = null;
+            var objCount = 0;
+            var markerCount = 0;
+            foreach (var entry in directory.Entries(Checkpoint))
+            {
+                AdvanceEntry();
+                var isObj = entry.Name.Equals(catalog.IntermediateDirectory, StringComparison.OrdinalIgnoreCase);
+                var isMarker = ScanPolicy.IsProjectMarker(entry.Name, catalog);
+                if (isObj)
+                    objCount++;
+                if (isMarker)
+                    markerCount++;
+                if (Excluded(directory, entry))
+                    continue;
+
+                if (isObj)
+                {
+                    if (entry.Directory)
+                        obj = entry;
+                    continue;
+                }
+                if (isMarker && !entry.Directory)
+                {
+                    marker = entry;
+                    continue;
+                }
+                if (!entry.Directory)
+                    continue;
+
+                try
+                {
+                    using var child = OpenObserved(directory, entry);
+                    if (git?.IsGitlink(child) == true)
+                    {
+                        Record(SkipReason.NestedRepository);
+                        continue;
+                    }
+                    if (!HasUnexpectedGit(child))
+                        WalkDevelopment(child, git);
+                }
+                catch (ScanIoException ex) { Record(ex.Reason); }
+            }
+
+            if (obj is not { } intermediate)
+                return;
+            if (objCount != 1 || markerCount != 1 || marker is not { } project)
+            {
+                Record(SkipReason.MissingProjectContext);
+                return;
+            }
+
+            InspectObj(directory, intermediate, project, git);
+        }
+        catch (ScanIoException ex) { Record(ex.Reason); }
+    }
+
+    private void InspectObj(WindowsNode parent, DirectoryEntry intermediate, DirectoryEntry project, LocalGitIndex? git)
+    {
+        Checkpoint();
+        using var obj = OpenObserved(parent, intermediate);
+        if (git?.IsGitlink(obj) == true)
+        {
+            Record(SkipReason.NestedRepository);
+            return;
+        }
+        if (HasUnexpectedGit(obj))
+            return;
+
+        using var marker = OpenObserved(parent, project);
+        var markerBytes = marker.ReadStableBytes(128 * 1024, Checkpoint);
+        if (!ScanPolicy.IsSdkProject(markerBytes))
+        {
+            Record(SkipReason.MissingProjectContext);
+            return;
+        }
+
+        // A tree is an all-or-nothing proof. Limit memory and emit nothing from an incomplete proof.
+        var staged = new List<Artifact>(5);
+        var assetsFound = false;
+        var projectName = marker.Name;
+        foreach (var entry in obj.Entries(Checkpoint))
+        {
+            AdvanceEntry();
+            if (Excluded(obj, entry))
+                return;
+            if (entry.Directory || !ScanPolicy.IsRecognizedRestoreName(entry.Name, projectName))
+            {
+                // Still account for tracked names before reporting unclassified content.
+                if (git is not null && !entry.Directory)
+                {
+                    using var suspect = OpenObserved(obj, entry);
+                    if (git.Tracks(suspect))
+                    {
+                        Record(SkipReason.TrackedByGit);
+                        return;
+                    }
+                }
+                Record(SkipReason.UnclassifiedArtifact);
+                return;
+            }
+
+            using var file = OpenObserved(obj, entry);
+            if (git?.Tracks(file) == true)
+            {
+                Record(SkipReason.TrackedByGit);
+                return;
+            }
+            if (items.Count + staged.Count >= request.Limits.MaxCandidates)
+                throw new StopScan(SkipReason.CandidateLimit);
+            if (file.Initial.Links != 1 || (file.Initial.Attributes & WindowsNode.UnsafeFileAttributes) != 0
+                || file.Initial.Size > 2 * 1024 * 1024)
+            {
+                Record(SkipReason.UnsafeFile);
+                return;
+            }
+
+            var payload = file.ReadStableBytes(2 * 1024 * 1024, Checkpoint);
+            if (!ScanPolicy.IsRestoreArtifact(file.Name, payload, marker.FullPath, obj.FullPath))
+            {
+                Record(SkipReason.UnclassifiedArtifact);
+                return;
+            }
+            staged.Add(new(entry, file.Initial, SHA256.HashData(payload)));
+            assetsFound |= file.Name == "project.assets.json";
+        }
+
+        if (!assetsFound)
+        {
+            Record(SkipReason.UnclassifiedArtifact);
+            return;
+        }
+
+        // Hold the handful of accepted sibling handles for the final evidence check and publication.
+        var verified = new List<WindowsNode>(staged.Count);
+        try
+        {
+            foreach (var artifact in staged)
+            {
+                Checkpoint();
+                var file = OpenObserved(obj, artifact.Entry);
+                verified.Add(file);
+                if (file.Initial != artifact.Stamp
+                    || !SHA256.HashData(file.ReadStableBytes(2 * 1024 * 1024, Checkpoint)).AsSpan().SequenceEqual(artifact.Digest))
+                    throw new ScanIoException(SkipReason.ObjectChanged);
+            }
+            for (var dir = obj; dir is not null; dir = dir.Parent)
+                if (!ReferenceEquals(dir, git?.Root) && HasUnexpectedGit(dir))
+                    return;
+            git?.Guard();
+            VerifyObservation(parent);
+            VerifyObservation(obj);
+            VerifyObservation(marker);
+
+            var tree = BuildDigest(writer =>
+            {
+                WriteIdentity(writer, marker.Identity);
+                WriteStamp(writer, marker.Initial);
+                writer.Write(SHA256.HashData(markerBytes));
+                WriteStamp(writer, obj.Initial);
+                foreach (var artifact in staged.OrderBy(a => a.Entry.Name, StringComparer.Ordinal))
+                {
+                    writer.Write(artifact.Entry.Name);
+                    writer.Write(artifact.Entry.Id.ToByteArray());
+                    WriteStamp(writer, artifact.Stamp);
+                    writer.Write(artifact.Digest);
+                }
+            });
+            foreach (var file in verified)
+            {
+                VerifyObservation(file);
+                // A recognized shape and matching snapshot do not prove that the SDK wrote it.
+                Publish(file, CandidateKind.InspectionOnly, SnapshotOf(file, tree),
+                    git is null ? SkipReason.ArtifactProvenanceUnverified : SkipReason.GitUnverified);
+            }
+        }
+        finally
+        {
+            foreach (var file in verified)
+                file.Dispose();
+        }
+    }
+
+    private string SnapshotOf(WindowsNode node, string? extra) => BuildDigest(writer =>
+    {
+        writer.Write(catalog.Version);
+        writer.Write(rule.Id);
+        writer.Write(node.FullPath);
+        for (WindowsNode? part = node; part is not null; part = part.Parent)
+        {
+            writer.Write(part.Name);
+            WriteIdentity(writer, part.Identity);
+        }
+        WriteStamp(writer, node.Initial);
+        writer.Write(extra ?? "");
+    });
+
+    private static string BuildDigest(Action<BinaryWriter> write)
+    {
+        using var buffer = new MemoryStream();
+        using var writer = new BinaryWriter(buffer);
+        write(writer);
+        return Convert.ToHexString(SHA256.HashData(buffer.GetBuffer().AsSpan(0, (int)buffer.Length)));
+    }
+
+    private static void WriteIdentity(BinaryWriter writer, FileIdentity identity)
+    {
+        writer.Write(identity.VolumeId.ToByteArray());
+        writer.Write(identity.VolumeSerial);
+        writer.Write(identity.FileId.ToByteArray());
+    }
+
+    private static void WriteStamp(BinaryWriter writer, FileStamp stamp)
+    {
+        writer.Write(stamp.Created);
+        writer.Write(stamp.Written);
+        writer.Write(stamp.Changed);
+        writer.Write(stamp.Size);
+        writer.Write((int)stamp.Attributes);
+        writer.Write(stamp.Links);
+    }
+
+    private readonly record struct Artifact(DirectoryEntry Entry, FileStamp Stamp, byte[] Digest);
+}
