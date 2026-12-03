@@ -1,6 +1,6 @@
 # Project charter: DevAICleaner
 
-> Status: approved | Updated: 2026-12-02 | Owner approval: [literal record in the plan](../docs/PLAN.md#especificación-del-propietario-literal); only U1 is authorized for execution.
+> Status: approved | Updated: 2026-12-02 | Owner approval: [literal record in the plan](../docs/PLAN.md#especificación-del-propietario-literal), including approval to continue the remaining units within the charter safeguards.
 
 ## 1. Purpose and scope
 
@@ -19,7 +19,7 @@
 | Item | Value |
 |---|---|
 | Main checkout | `F:\WORK\PERSONAL\DevAICleaner` |
-| Integration branch | `master` (current unborn branch at kickoff) |
+| Integration branch | `main` (local; `master` retains the initial baseline) |
 | Worktrees | `$INGENIUM_WORK_ROOT/WorkTrees/DevAICleaner/<unit-id>` |
 | Worker scratch | `$INGENIUM_WORK_ROOT/Temp/DevAICleaner` |
 | Briefs | `ingenium/briefs/<unit-id>-<role>.md` |

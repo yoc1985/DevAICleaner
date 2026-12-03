@@ -1,6 +1,6 @@
 # DevAICleaner — Plan de implementación para Windows 11
 
-**Estado:** plan y charter aprobados; solo U1 está autorizada para ejecución. **Primer hito:** comprobar que WPF arranca con F5 (U1). **Primer entregable interactivo:** escanear y simular sin borrar (U1–U3). **Objetivo de la primera versión:** limpieza reversible elegida por el usuario y asistencia de un agente local mediante MCP, sin concederle permisos de borrado.
+**Estado:** plan y charter aprobados; el propietario autorizó continuar con las unidades restantes del plan. **Primer hito:** el propietario confirmó que la aplicación WPF abre desde Visual Studio (U1). **Primer entregable interactivo:** escanear y simular sin borrar (U1–U3). **Objetivo de la primera versión:** limpieza reversible elegida por el usuario y asistencia de un agente local mediante MCP, sin concederle permisos de borrado.
 
 ## Especificación del propietario (literal)
 
@@ -13,6 +13,16 @@
 **Aprobación de implementación (literal, 2026-12-02):**
 
 > Apruebo el plan y el charter de DevAICleaner y autorizo comenzar únicamente la U1 — Arranque WPF. Registrá esta aprobación textualmente en `docs/PLAN.md`.
+
+**Confirmación de U1 y autorización para continuar (literal, 2026-12-02):**
+
+> ya lo ejecuté con vs y salió la app. continua el trabajo sin mi intervencion porque no estaré en la pc. sigue mientras quede que hacer en el plan. puedes ejecutar tu la app y revisarla. tienes permiso para lo que necesites
+
+**Integración local de bloques terminados (literal, 2026-12-03 UTC):**
+
+> al terminar los bloques haz commit y merge a main para poder revisarlo desde la solicion
+
+Los bloques aprobados por sus verificaciones se integran en `main` local. No se publica ni se abre un PR.
 
 **Preparación de ejecución:** el propietario autorizó un commit base local si `master` seguía sin commits, limitado al plan, el [charter](../ingenium/charter.md) y los archivos de referencia.
 
@@ -85,11 +95,13 @@ La cobertura posterior de agentes (OpenCode, Pi/OMP, Codex, Hermes, DeepSeek Har
 
 ## Arranque en Visual Studio
 
-**No es necesario crear el proyecto a mano.** U1 crea la solución y el proyecto en este repositorio después de la aprobación. Entorno verificado: Visual Studio 2026 Community 18.12.0, plantillas WPF, SDK activo 11.0.100 compatible con el destino `net10.0-windows` y runtime de escritorio de .NET 10 instalado.
+**No es necesario crear el proyecto a mano.** La solución y el proyecto WPF de U1 están en este repositorio. `global.json` selecciona el SDK estable 11.0.100 y permite parches de esa misma banda. El proyecto conserva el destino `net10.0-windows` y C# 14.
 
-1. Una vez integrada U1, abrir Visual Studio → **Abrir un proyecto o una solución** → `F:\WORK\PERSONAL\DevAICleaner\DevAICleaner.slnx`.
+1. Abrir Visual Studio 2026 sin ejecutar como administrador → **Abrir un proyecto o una solución** → `F:\WORK\PERSONAL\DevAICleaner\DevAICleaner.slnx`.
 2. Si Visual Studio pide componentes, usar **Visual Studio Installer → Modificar → Desarrollo de escritorio con .NET**. No crear un proyecto .NET Framework ni abrir el `.csproj` de `docs` como app.
 3. En el Explorador de soluciones, si no quedó seleccionado, clic derecho en `DevAICleaner.Desktop` → **Establecer como proyecto de inicio**. Seleccionar `Debug` y presionar **F5**.
 4. U1 se considera aceptada si abre la ventana sin elevación y sin modificar objetivos. La inspección, el reciclaje y MCP se incorporan por separado.
+
+**Evidencia de U1 (2026-12-02):** pasaron la restauración y la compilación por CLI (0 advertencias, 0 errores) y la compilación con Visual Studio 2026 Community 18.12.0 (`devenv.com ... /Build Debug`). Al ejecutar directamente el binario, se observó la ventana `DevAICleaner`, el proceso no estaba elevado y cerró con código 0. La verificación independiente confirmó el manifiesto incrustado y el alcance del arranque. No había proyectos de prueba en U1. El propietario confirmó que la aplicación abrió al ejecutarla desde Visual Studio; el orquestador no reprodujo el arranque interactivo con F5.
 
 **Fuentes:** [compatibilidad SDK/Visual Studio](https://learn.microsoft.com/en-us/dotnet/core/porting/versioning-sdk-msbuild-vs), [WPF y MSBuild](https://learn.microsoft.com/en-us/dotnet/core/project-sdk/msbuild-props-desktop), [MVVM Toolkit](https://learn.microsoft.com/en-us/dotnet/communitytoolkit/mvvm/), [rutas largas de Windows](https://learn.microsoft.com/en-us/windows/win32/fileio/maximum-file-path-limitation), [SDK MCP de C#](https://github.com/modelcontextprotocol/csharp-sdk), [especificación MCP](https://modelcontextprotocol.io/specification/), [opciones de named pipe en .NET](https://learn.microsoft.com/en-us/dotnet/api/system.io.pipes.pipeoptions?view=net-10.0). Cada unidad vuelve a comprobar las versiones y APIs efectivas antes de escribir código.
