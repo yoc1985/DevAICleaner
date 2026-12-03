@@ -36,9 +36,7 @@ public sealed partial class WindowsScanner
         try
         {
             var session = request.Settings ?? ScanSettings.Default;
-            var settings = ScanSettings.FromRestrictions(
-                [.. session.DisabledRuleIds.Union(catalog.LegacyRestrictions.DisabledRuleIds, StringComparer.Ordinal)],
-                [.. session.ProtectedPaths.Union(catalog.ManualProtections.ProtectedPaths, StringComparer.OrdinalIgnoreCase)]);
+            var settings = IntersectManualRestrictions(session, catalog);
             var restricted = new ManualScanRequest(request.Mode, request.Scope, request.Selections, settings, request.Limits);
             return PrepareManualAsync(restricted, catalog, cancellationToken);
         }
@@ -70,6 +68,20 @@ public sealed partial class WindowsScanner
             return Task.FromResult(new ScanResult(ScanStatus.Refused, [],
                 ImmutableDictionary<SkipReason, int>.Empty.Add(SkipReason.InvalidRoot, 1), default, 0));
 
+        return ScanAndPublishAsync(prepared);
+
+        async Task<ScanResult> ScanAndPublishAsync(PreparedManualScan source)
+        {
+            var observation = BeginManualObservation(source);
+            var result = await ReadManualAsync(source, cancellationToken, progress).ConfigureAwait(false);
+            PublishManualObservation(observation, result, cancellationToken);
+            return result;
+        }
+    }
+
+    private Task<ScanResult> ReadManualAsync(PreparedManualScan prepared, CancellationToken cancellationToken,
+        IProgress<ManualScanProgress>? progress = null)
+    {
         var request = new ScanRequest(prepared.Request.Mode, prepared.Roots.Select(root => root.Target.Path.Value),
             prepared.Request.Settings, prepared.Request.Limits);
         var wait = new ScanWait(request.Limits.MaxElapsed, cancellationToken, null);
@@ -97,7 +109,7 @@ public sealed partial class WindowsScanner
             return new(false, SkipReason.InvalidRoot);
         if (item.IsDirectory || item.Kind != CandidateKind.StaleUserTemporaryFile || item.InspectionReason is not null)
             return new(false, item.InspectionReason ?? SkipReason.OutsideRuleScope);
-        var result = await ScanManualAsync(plan, cancellationToken).ConfigureAwait(false);
+        var result = await ReadManualAsync(prepared, cancellationToken).ConfigureAwait(false);
         if (result.Status == ScanStatus.Cancelled)
             return new(false, SkipReason.Cancelled);
         if (result.Status != ScanStatus.Complete)
@@ -200,7 +212,9 @@ public sealed partial class WindowsScanner
             if (accepted.Count == 0)
                 return new(ScanStatus.Refused, selections, null, selections.IsEmpty ? SkipReason.InvalidRoot : null);
             var partial = selections.Any(root => IsIncompleteSelection(root.Omission));
-            var plan = new PreparedManualScan(this, request, policy, accepted.ToImmutable(), selections, catalog);
+            var cleanupPolicy = !partial && request is { Scope: ManualScopeKind.Folders, Mode: CleanMode.General } &&
+                (context is null || isolatedPermanentFixture) ? ObserveCleanupPolicy(environment, Check) : null;
+            var plan = new PreparedManualScan(this, request, policy, accepted.ToImmutable(), selections, catalog, cleanupPolicy);
             return new(partial ? ScanStatus.Partial : ScanStatus.Complete, selections, plan);
         }
         catch (ScanPolicyException ex)
@@ -275,7 +289,8 @@ public sealed partial class WindowsScanner
         ? input : "—";
 
     private sealed class PreparedManualScan(WindowsScanner owner, ManualScanRequest request, EffectiveScanPolicy policy,
-        ImmutableArray<ManualSearchRoot> roots, ImmutableArray<ManualRootSelection> preview, DetectionCatalog? catalog) : ManualScanPlan
+        ImmutableArray<ManualSearchRoot> roots, ImmutableArray<ManualRootSelection> preview, DetectionCatalog? catalog,
+        CleanupPolicyEvidence? cleanupPolicy) : ManualScanPlan
     {
         internal WindowsScanner Owner { get; } = owner;
         internal ManualScanRequest Request { get; } = request;
@@ -283,6 +298,7 @@ public sealed partial class WindowsScanner
         internal ImmutableArray<ManualSearchRoot> Roots { get; } = roots;
         internal ImmutableArray<ManualRootSelection> Preview { get; } = preview;
         internal DetectionCatalog? Catalog { get; } = catalog;
+        internal CleanupPolicyEvidence? CleanupPolicy { get; } = cleanupPolicy;
     }
 }
 

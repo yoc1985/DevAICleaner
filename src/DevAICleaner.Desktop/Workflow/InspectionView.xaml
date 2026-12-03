@@ -229,8 +229,8 @@
                 <DataGridTextColumn x:Name="ByteColumn" Header="Bytes lógicos" Width="112" SortMemberPath="EstimatedBytes"
                                     Binding="{Binding EstimatedBytes, StringFormat=N0}" />
                 <DataGridTextColumn Header="Modificación UTC" Binding="{Binding LastWriteText}" Width="144" CanUserSort="False" />
-                <DataGridTextColumn Header="Papelera" Binding="{Binding RecyclingText}" Width="110" CanUserSort="False" />
-                <DataGridTextColumn Header="Eliminar permanentemente" Binding="{Binding PermanentDeleteText}" Width="200" CanUserSort="False" />
+                <DataGridTextColumn x:Name="RecycleAvailabilityColumn" Header="Papelera" Binding="{Binding RecyclingText}" Width="110" CanUserSort="False" />
+                <DataGridTextColumn x:Name="DeleteAvailabilityColumn" Header="Eliminar permanentemente" Binding="{Binding PermanentDeleteText}" Width="200" CanUserSort="False" />
                 <DataGridTextColumn Header="Simulación" Binding="{Binding EligibilityText}" Width="235" CanUserSort="False" />
             </DataGrid.Columns>
         </DataGrid>
@@ -249,6 +249,15 @@
                                Text="Simular muestra una vista previa, no una confirmación. No cambia archivos." />
                 </StackPanel>
                 <StackPanel Grid.Column="1" Margin="0,0,12,0">
+                    <StackPanel.Style>
+                        <Style TargetType="StackPanel">
+                            <Style.Triggers>
+                                <DataTrigger Binding="{Binding CanReviewRecycle}" Value="True">
+                                    <Setter Property="Visibility" Value="Collapsed" />
+                                </DataTrigger>
+                            </Style.Triggers>
+                        </Style>
+                    </StackPanel.Style>
                     <Button Content="Mover a Papelera" IsEnabled="False" HorizontalAlignment="Left"
                             AutomationProperties.AutomationId="InspectionRecycleUnavailable"
                             AutomationProperties.HelpText="No se ha verificado un traslado seguro." />
@@ -256,25 +265,52 @@
                                Text="Papelera no disponible: falta garantizar que se mueva el archivo exacto verificado y que el original quede intacto si no se puede reciclar." />
                 </StackPanel>
                 <StackPanel Grid.Column="2">
+                    <StackPanel.Style>
+                        <Style TargetType="StackPanel">
+                            <Style.Triggers>
+                                <DataTrigger Binding="{Binding CanReviewPermanentDelete}" Value="True">
+                                    <Setter Property="Visibility" Value="Collapsed" />
+                                </DataTrigger>
+                            </Style.Triggers>
+                        </Style>
+                    </StackPanel.Style>
                     <Button Content="Eliminar permanentemente" IsEnabled="False" HorizontalAlignment="Left"
                             AutomationProperties.AutomationId="InspectionPermanentDeleteUnavailable"
                             AutomationProperties.HelpText="No se ha verificado un borrado seguro." />
                     <TextBlock TextWrapping="Wrap" AutomationProperties.AutomationId="InspectionPermanentDeleteDescription"
                                Text="Borrado permanente no disponible: falta verificar que el archivo siga en la ubicación autorizada antes de eliminarlo." />
                 </StackPanel>
+                <StackPanel Grid.Column="1" Margin="0,0,12,0"
+                            Visibility="{Binding CanReviewRecycle, Converter={StaticResource BooleanToVisibility}, FallbackValue=Collapsed}">
+                    <Button Content="Mover a Papelera…" Command="{Binding RecycleCommand}" HorizontalAlignment="Left"
+                            IsDefault="False" AutomationProperties.AutomationId="InspectionRecycle" />
+                    <TextBlock TextWrapping="Wrap" Text="Revise todos los archivos marcados antes de moverlos a la Papelera." />
+                </StackPanel>
+                <StackPanel Grid.Column="2"
+                            Visibility="{Binding CanReviewPermanentDelete, Converter={StaticResource BooleanToVisibility}, FallbackValue=Collapsed}">
+                    <Button Content="Eliminar permanentemente…" Command="{Binding PermanentDeleteCommand}" HorizontalAlignment="Left"
+                            IsDefault="False" AutomationProperties.AutomationId="InspectionPermanentDelete" />
+                    <TextBlock TextWrapping="Wrap" Text="Revise todos los archivos marcados. No se puede deshacer." />
+                </StackPanel>
             </Grid>
             <TextBlock Text="{Binding SimulationText}" TextWrapping="Wrap"
                        AutomationProperties.AutomationId="InspectionPreviewSummary" />
+            <DockPanel Visibility="{Binding IsExecutingCleanup, Converter={StaticResource BooleanToVisibility}, FallbackValue=Collapsed}">
+                <Button DockPanel.Dock="Right" Content="Detener lote" Command="{Binding StopCleanupCommand}"
+                        IsDefault="False" AutomationProperties.AutomationId="InspectionStopCleanup" />
+                <TextBlock Text="{Binding CleanupProgressText}" TextWrapping="Wrap" VerticalAlignment="Center"
+                           AutomationProperties.AutomationId="InspectionCleanupProgress" />
+            </DockPanel>
         </StackPanel>
-        <TabControl Grid.Row="3">
+        <TabControl x:Name="DetailsTabs" Grid.Row="3">
             <TabItem Header="Selección marcada">
                 <DataGrid ItemsSource="{Binding ActionRows}" CanUserSortColumns="False"
                           AutomationProperties.Name="Disponibilidad de acciones para toda la selección marcada, incluidas las filas ocultas">
                     <DataGrid.Columns>
                         <DataGridTextColumn Header="Ruta completa" Binding="{Binding FullPath}" Width="260" />
                         <DataGridTextColumn Header="Simular" Binding="{Binding EligibilityText}" Width="165" />
-                        <DataGridTextColumn Header="Mover a Papelera" Binding="{Binding RecyclingText}" Width="240" />
-                        <DataGridTextColumn Header="Eliminar permanentemente" Binding="{Binding PermanentDeleteText}" Width="240" />
+                        <DataGridTextColumn x:Name="MarkedRecycleColumn" Header="Mover a Papelera" Binding="{Binding RecyclingText}" Width="240" />
+                        <DataGridTextColumn x:Name="MarkedDeleteColumn" Header="Eliminar permanentemente" Binding="{Binding PermanentDeleteText}" Width="240" />
                     </DataGrid.Columns>
                 </DataGrid>
             </TabItem>
@@ -287,10 +323,54 @@
                         <DataGridTextColumn Header="Ruta completa" Binding="{Binding FullPath}" Width="300" />
                         <DataGridTextColumn Header="Resultado" Binding="{Binding Outcome}" Width="300" />
                         <DataGridTextColumn Header="Bytes lógicos" Binding="{Binding EstimatedBytes, StringFormat=N0}" Width="112" />
-                        <DataGridTextColumn Header="Mover a Papelera" Binding="{Binding RecyclingText}" Width="240" />
-                        <DataGridTextColumn Header="Eliminar permanentemente" Binding="{Binding PermanentDeleteText}" Width="240" />
+                        <DataGridTextColumn x:Name="SimulatedRecycleColumn" Header="Mover a Papelera" Binding="{Binding RecyclingText}" Width="240" />
+                        <DataGridTextColumn x:Name="SimulatedDeleteColumn" Header="Eliminar permanentemente" Binding="{Binding PermanentDeleteText}" Width="240" />
                     </DataGrid.Columns>
                 </DataGrid>
+            </TabItem>
+            <TabItem x:Name="CleanupResultsTab" Header="Resultado de limpieza"
+                     Visibility="{Binding HasCleanupReport, Converter={StaticResource BooleanToVisibility}, FallbackValue=Collapsed}"
+                     AutomationProperties.AutomationId="InspectionCleanupReport">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="3*" />
+                        <ColumnDefinition Width="2*" />
+                    </Grid.ColumnDefinitions>
+                    <ListBox x:Name="CleanupOutcomes" ItemsSource="{Binding LastCleanup.Entries}" SelectedIndex="0"
+                             ScrollViewer.HorizontalScrollBarVisibility="Disabled" ScrollViewer.CanContentScroll="True"
+                             VirtualizingPanel.VirtualizationMode="Recycling"
+                             AutomationProperties.Name="Resultados por archivo"
+                             AutomationProperties.AutomationId="InspectionCleanupOutcomes">
+                        <ListBox.ItemContainerStyle>
+                            <Style TargetType="ListBoxItem">
+                                <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                                <Setter Property="AutomationProperties.Name" Value="{Binding Detail}" />
+                            </Style>
+                        </ListBox.ItemContainerStyle>
+                        <ListBox.ItemTemplate>
+                            <DataTemplate>
+                                <StackPanel Margin="0,1">
+                                    <TextBlock Text="{Binding Status}" FontWeight="SemiBold" />
+                                    <TextBlock Text="{Binding FullPath}" TextTrimming="CharacterEllipsis" />
+                                </StackPanel>
+                            </DataTemplate>
+                        </ListBox.ItemTemplate>
+                    </ListBox>
+                    <ScrollViewer Grid.Column="1" Focusable="True" IsTabStop="True"
+                                  FocusVisualStyle="{StaticResource KeyboardFocus}"
+                                  VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+                                  AutomationProperties.Name="Resumen y detalle completo del resultado">
+                        <StackPanel Margin="4,0">
+                            <TextBlock Text="{Binding LastCleanup.Summary}" TextWrapping="Wrap" FontWeight="SemiBold" />
+                            <TextBox Margin="0,3" IsReadOnly="True" TextWrapping="Wrap"
+                                     Text="{Binding SelectedItem.Detail, ElementName=CleanupOutcomes, Mode=OneWay,
+                                                    FallbackValue='Seleccione un archivo para ver su resultado completo.'}"
+                                     AutomationProperties.Name="Ruta completa, estado y motivo"
+                                     AutomationProperties.AutomationId="InspectionCleanupOutcomeDetail" />
+                            <TextBlock Text="{Binding LastCleanup.Guidance}" TextWrapping="Wrap" />
+                        </StackPanel>
+                    </ScrollViewer>
+                </Grid>
             </TabItem>
         </TabControl>
     </Grid>

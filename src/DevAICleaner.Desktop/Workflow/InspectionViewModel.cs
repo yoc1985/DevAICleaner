@@ -1,9 +1,11 @@
 using System.Collections.Immutable;
 using System.IO;
 using System.Text.Json;
+using System.Windows.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using DevAICleaner.Core;
+using DevAICleaner.Desktop.Cleanup;
 using DevAICleaner.Windows.Scanning;
 
 namespace DevAICleaner.Desktop.Workflow;
@@ -44,7 +46,8 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
     private bool? bytesAscending;
 
     internal InspectionViewModel(IInspectionScanner scanner, IInspectionPathActions paths, TimeProvider? clock = null,
-        WindowsScanner? manualScanner = null)
+        WindowsScanner? manualScanner = null, IManualCleanupOperation? recycle = null,
+        IManualCleanupOperation? permanentDelete = null, Func<CleanupReviewBinding, bool>? presentCleanup = null)
     {
         this.scanner = scanner;
         this.paths = paths;
@@ -54,7 +57,8 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
         // generation/owner checks, not the command's last Task, govern publication.
         const AsyncRelayCommandOptions supersedable = AsyncRelayCommandOptions.AllowConcurrentExecutions;
         AnalyzeCommand = new(AnalyzeAsync, CanAnalyze, supersedable);
-        PrepareScopeCommand = new(PrepareScopeAsync, CanPrepareScope, supersedable);
+        PrepareScopeCommand = new(token => cleanupRun is null ? PrepareScopeAsync(token) : Task.CompletedTask,
+            () => cleanupRun is null && CanPrepareScope(), supersedable);
         SimulateCommand = new(SimulateAsync, CanSimulate, supersedable);
         OpenFolderCommand = new(OpenFolderAsync, CanOpenFolder, supersedable);
         CancelScanCommand = new(CancelScan, () => IsScanning && !cancelRequested);
@@ -63,6 +67,16 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
         ClearSelectionCommand = new(ClearSelection, () => marks.Count != 0);
         CopyFocusedCommand = new(CopyFocusedAsync, CanCopyFocused);
         ProtectFocusedCommand = new(ProtectFocused, () => FocusedRow is not null);
+        this.presentCleanup = presentCleanup;
+        if (manualScanner is not null && presentCleanup is not null && (recycle is not null || permanentDelete is not null))
+        {
+            cleanupDispatcher = Dispatcher.CurrentDispatcher;
+            if (recycle is not null)
+                RecycleCommand = new(() => RunCleanupAsync(CleanupAction.Recycle, recycle), CanReviewCleanup);
+            if (permanentDelete is not null)
+                PermanentDeleteCommand = new(() => RunCleanupAsync(CleanupAction.PermanentDelete, permanentDelete), CanReviewCleanup);
+        }
+        StopCleanupCommand = new(StopCleanup, () => CanStopCleanup);
     }
 
     public AsyncRelayCommand AnalyzeCommand { get; }
@@ -347,7 +361,7 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
         NotifySelection();
     }
 
-    private bool CanAnalyze() => !disposed && PreferencesReady && !IsScanning &&
+    private bool CanAnalyze() => !disposed && PreferencesReady && !IsScanning && cleanupRun is null &&
         (manualScanner is null ? !Roots.IsEmpty : prepared?.Plan is not null);
 
     private async Task AnalyzeAsync(CancellationToken token)
@@ -505,6 +519,7 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
     {
         if (!CanSelectVisible())
             return;
+        InvalidateCleanup();
         InvalidateSimulation();
         foreach (var row in VisibleRows)
             if (row.CanMarkInBulk && marks.Add(row))
@@ -518,6 +533,7 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
     {
         if (!CanToggleFocused() || FocusedRow is not { } row)
             return;
+        InvalidateCleanup();
         InvalidateSimulation();
         if (!marks.Remove(row))
             marks.Add(row);
@@ -529,6 +545,7 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
     {
         if (marks.Count == 0)
             return;
+        InvalidateCleanup();
         InvalidateSimulation();
         ClearMarks();
         NotifySelection();
@@ -542,7 +559,7 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
     }
 
     private bool CanSimulate() => !disposed && PreferencesReady && !IsScanning && HasCompleteFolderObservation
-        && marks.Count != 0 && simulationRun is null && folderRun is null;
+        && marks.Count != 0 && simulationRun is null && folderRun is null && cleanupRun is null;
 
     private async Task SimulateAsync(CancellationToken token)
     {
@@ -558,6 +575,7 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
         ShowSimulationText($"Revalidando {selected.Length:N0} elementos sin modificar archivos…");
         SimulateCommand.NotifyCanExecuteChanged();
         OpenFolderCommand.NotifyCanExecuteChanged();
+        NotifyCleanupCommands();
 
         // U2 may read the entire request for each item. Limit the whole simulation as well,
         // and stop at systemic failures rather than queueing work behind a draining read.
@@ -627,6 +645,7 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
                 simulationRun = null;
                 SimulateCommand.NotifyCanExecuteChanged();
                 OpenFolderCommand.NotifyCanExecuteChanged();
+                NotifyCleanupCommands();
             }
         }
 
@@ -646,7 +665,7 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
         };
 
     private bool CanOpenFolder() => !disposed && PreferencesReady && !IsScanning && HasCompleteFolderObservation
-        && folderRun is null && simulationRun is null && FocusedRow?.Observation.IsTechnicalCandidate == true;
+        && folderRun is null && simulationRun is null && cleanupRun is null && FocusedRow?.Observation.IsTechnicalCandidate == true;
 
     private async Task OpenFolderAsync(CancellationToken token)
     {
@@ -658,6 +677,7 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
         var owner = folderRun = new object();
         OpenFolderCommand.NotifyCanExecuteChanged();
         SimulateCommand.NotifyCanExecuteChanged();
+        NotifyCleanupCommands();
         StatusText = "Verificando el elemento antes de abrir su carpeta…";
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
         budget.CancelAfter(TimeSpan.FromSeconds(5));
@@ -703,6 +723,7 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
                 folderRun = null;
                 OpenFolderCommand.NotifyCanExecuteChanged();
                 SimulateCommand.NotifyCanExecuteChanged();
+                NotifyCleanupCommands();
             }
         }
 
@@ -743,7 +764,7 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
         var hadSimulation = Preview is not null || simulationRun is not null;
         if (simulationRun is not null)
         {
-            simulationRun = null;
+        simulationRun = null;
             SimulateCommand.Cancel();
         }
         Preview = null;
@@ -759,6 +780,7 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
         OpenFolderCommand.Cancel();
         StatusText = "Apertura descartada porque cambió el elemento activo.";
         SimulateCommand.NotifyCanExecuteChanged();
+        NotifyCleanupCommands();
     }
 
     private void ShowSimulationText(string text)
@@ -776,6 +798,7 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
         SelectVisibleCommand.NotifyCanExecuteChanged();
         ClearSelectionCommand.NotifyCanExecuteChanged();
         SimulateCommand.NotifyCanExecuteChanged();
+        NotifyCleanupCommands();
         NotifyRowActions();
     }
 
@@ -805,6 +828,7 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
 
     private void ClearSnapshot()
     {
+        InvalidateCleanup();
         completeRequest = null;
         completePlan = null;
         InvalidateSimulation();

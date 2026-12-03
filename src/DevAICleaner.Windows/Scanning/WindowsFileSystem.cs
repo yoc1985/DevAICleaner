@@ -5,10 +5,11 @@ using Microsoft.Win32.SafeHandles;
 
 namespace DevAICleaner.Windows.Scanning;
 
-internal sealed class ScanIoException(SkipReason reason, bool notFound = false) : Exception
+internal sealed class ScanIoException(SkipReason reason, bool notFound = false, int nativeError = 0) : Exception
 {
     internal SkipReason Reason { get; } = reason;
     internal bool NotFound { get; } = notFound;
+    internal int NativeError { get; } = nativeError;
 }
 
 internal readonly record struct DirectoryEntry(string Name, Guid Id, FileAttributes Attributes)
@@ -97,6 +98,12 @@ internal sealed class WindowsNode : IDisposable
     }
 
     internal WindowsNode Open(string name, Guid? expectedId = null, bool exactName = false)
+        => OpenChild(name, expectedId, exactName, permanentDelete: false);
+
+    internal WindowsNode OpenForPermanentDelete(string name, Guid expectedId)
+        => OpenChild(name, expectedId, exactName: true, permanentDelete: true);
+
+    private WindowsNode OpenChild(string name, Guid? expectedId, bool exactName, bool permanentDelete)
     {
         if (!Directory || !ScanPath.ValidName(name))
             throw new ScanIoException(SkipReason.AmbiguousPath);
@@ -104,7 +111,7 @@ internal sealed class WindowsNode : IDisposable
             throw new ScanIoException(SkipReason.TraversalCapacity);
 
         GuardChain();
-        var child = Native.OpenRelative(handle, name, exactName, metadataOnly);
+        var child = Native.OpenRelative(handle, name, exactName, metadataOnly, permanentDelete);
         try
         {
             var node = new WindowsNode(child, this, name, string.Empty, Identity.VolumeId, expectedId, exactName, metadataOnly);
@@ -117,6 +124,15 @@ internal sealed class WindowsNode : IDisposable
             throw;
         }
     }
+
+    internal void RequireLiveFileIdentity()
+    {
+        var id = ReadInfo<Native.FileId>(18);
+        if (id.Id != Identity.FileId || id.Serial != Identity.VolumeSerial)
+            throw new ScanIoException(SkipReason.ObjectChanged);
+    }
+
+    internal void SetPermanentDisposition() => Native.SetPermanentDisposition(handle);
 
     internal void GuardChain()
     {
@@ -355,7 +371,8 @@ internal static unsafe partial class Native
         throw Error(error);
     }
 
-    internal static SafeFileHandle OpenRelative(SafeFileHandle parent, string component, bool exactName, bool metadataOnly)
+    internal static SafeFileHandle OpenRelative(SafeFileHandle parent, string component, bool exactName, bool metadataOnly,
+        bool permanentDelete = false)
     {
         fixed (char* name = component)
         {
@@ -368,9 +385,15 @@ internal static unsafe partial class Native
                 Attributes = ObjDontReparse | (exactName ? 0u : ObjCaseInsensitive)
             };
             const uint FileOpen = 1, SynchronousIoNonalert = 0x20, CompleteIfOplocked = 0x100, OpenNoRecallNt = 0x0040_0000;
-            var status = NtCreateFile(out var value, metadataOnly ? AttributesAndSynchronize : ReadAndSynchronize,
+            const uint Delete = 0x0001_0000, NonDirectoryFile = 0x40;
+            var access = permanentDelete ? Delete | AttributesAndSynchronize
+                : metadataOnly ? AttributesAndSynchronize : ReadAndSynchronize;
+            // Share nothing on the target action handle; there is no delete-on-close intent.
+            var status = NtCreateFile(out var value, access,
                 &attributes, out _, 0,
-                0, ShareReadOnly, FileOpen, SynchronousIoNonalert | OpenReparsePoint | OpenNoRecallNt | CompleteIfOplocked, 0, 0);
+                0, permanentDelete ? 0u : ShareReadOnly, FileOpen,
+                SynchronousIoNonalert | OpenReparsePoint | OpenNoRecallNt | CompleteIfOplocked |
+                (permanentDelete ? NonDirectoryFile : 0u), 0, 0);
             GC.KeepAlive(parent);
             if (status == 0x00000108) // STATUS_OPLOCK_BREAK_IN_PROGRESS: alternate success with a handle.
             {
@@ -440,13 +463,12 @@ internal static unsafe partial class Native
         return new string(path);
     }
 
-    internal static ScanIoException Error(int error) => error switch
+    internal static ScanIoException Error(int error) => new(error switch
     {
-        2 or 3 => new(SkipReason.ObjectUnavailable),
-        5 or 32 or 33 or 65 or 1314 => new(SkipReason.AccessDenied),
-        1920 or 1921 or 4390 or 4392 => new(SkipReason.ReparsePoint),
-        _ => new(SkipReason.ObjectUnavailable)
-    };
+        5 or 32 or 33 or 65 or 1314 => SkipReason.AccessDenied,
+        1920 or 1921 or 4390 or 4392 => SkipReason.ReparsePoint,
+        _ => SkipReason.ObjectUnavailable
+    }, nativeError: error);
 
     [LibraryImport("kernel32.dll", EntryPoint = "CreateFileW", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
     private static partial SafeFileHandle CreateFile(string path, uint access, uint share, nint security,
