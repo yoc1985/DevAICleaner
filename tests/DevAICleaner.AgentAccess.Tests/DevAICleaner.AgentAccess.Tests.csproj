@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <GenerateProgramFile>false</GenerateProgramFile>
+    <UseWPF>true</UseWPF>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <LangVersion>14.0</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
+    <PackageReference Include="xunit" Version="2.9.3" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="3.1.4" PrivateAssets="all" />
+    <PackageReference Include="ModelContextProtocol.Core" Version="[2.4.0]" />
+    <Using Include="Xunit" />
+    <Using Include="System.IO" />
+    <ProjectReference Include="../../src/DevAICleaner.Desktop/DevAICleaner.Desktop.csproj" />
+    <Compile Include="../../src/DevAICleaner.Mcp/BoundedStdio.cs" Link="TestHost/BoundedStdio.cs" />
+    <Compile Include="../../src/DevAICleaner.Mcp/McpGateway.cs" Link="TestHost/McpGateway.cs" />
+    <Compile Include="../../src/DevAICleaner.Mcp/NamedPipeGateway.cs" Link="TestHost/NamedPipeGateway.cs" />
+  </ItemGroup>
+</Project>

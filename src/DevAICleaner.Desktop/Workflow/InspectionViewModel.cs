@@ -102,6 +102,7 @@ internal sealed class InspectionViewModel : ObservableObject, IDisposable
 
     public ImmutableArray<string> Roots => roots;
     public ImmutableArray<string> ProtectedPaths => sessionSettings.ProtectedPaths;
+    internal ScanSettings SessionSettings => sessionSettings;
 
     public string Search
     {
