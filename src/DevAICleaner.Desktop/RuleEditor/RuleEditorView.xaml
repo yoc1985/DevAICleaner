@@ -1,0 +1,127 @@
+<UserControl x:Class="DevAICleaner.Desktop.RuleEditor.RuleEditorView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             AutomationProperties.Name="Rutas y reglas de búsqueda"
+             AutomationProperties.AutomationId="RuleEditorWorkspace">
+    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" IsTabStop="False"
+                  Background="{DynamicResource {x:Static SystemColors.WindowBrushKey}}"
+                  Foreground="{DynamicResource {x:Static SystemColors.WindowTextBrushKey}}">
+        <StackPanel Margin="16" KeyboardNavigation.TabNavigation="Continue">
+            <TextBlock Text="Rutas y reglas de búsqueda" FontSize="20" FontWeight="SemiBold"
+                       AutomationProperties.HeadingLevel="Level1" TextWrapping="Wrap" />
+            <TextBlock Margin="0,6,0,8" TextWrapping="Wrap"
+                       Text="Edite qué se detecta en una búsqueda manual. Las reglas no amplían el alcance ni dan permiso para borrar o compartir archivos. Las protecciones no se modifican aquí." />
+            <Button HorizontalAlignment="Left"
+                    AutomationProperties.Name="Cargar preferencias y descartar el borrador al completar"
+                    AutomationProperties.AutomationId="RuleEditorReload" TabIndex="0"
+                    IsEnabled="{Binding CanRefresh}" Click="ReloadClick">
+                <TextBlock Text="Cargar preferencias (descarta el borrador al completar)" TextWrapping="Wrap" />
+            </Button>
+            <TextBlock x:Name="StatusLine" Margin="0,6,0,6" Text="{Binding StatusText}" TextWrapping="Wrap"
+                       AutomationProperties.LiveSetting="Polite" />
+
+            <Label Content="_Reglas del borrador" Target="{Binding ElementName=RuleList}" />
+            <ListBox x:Name="RuleList" Height="128" ItemsSource="{Binding Rows}" SelectedItem="{Binding Selected, Mode=TwoWay}"
+                     IsEnabled="{Binding CanEdit, FallbackValue=False}" SelectionMode="Single"
+                     Focusable="True" IsTabStop="True" TabIndex="1"
+                     AutomationProperties.Name="Reglas del borrador, incluidas las deshabilitadas"
+                     AutomationProperties.AutomationId="RuleEditorRows"
+                     ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                <ListBox.ItemContainerStyle>
+                    <Style TargetType="ListBoxItem">
+                        <Setter Property="AutomationProperties.Name" Value="{Binding Summary}" />
+                    </Style>
+                </ListBox.ItemContainerStyle>
+                <ListBox.ItemTemplate>
+                    <DataTemplate>
+                        <TextBlock Text="{Binding Summary}" TextTrimming="CharacterEllipsis" />
+                    </DataTemplate>
+                </ListBox.ItemTemplate>
+            </ListBox>
+            <WrapPanel Margin="0,6,0,8">
+                <Button Content="Agregar" Margin="0,0,6,4" IsEnabled="{Binding CanAdd, FallbackValue=False}" Click="AddClick" TabIndex="2"
+                        AutomationProperties.Name="Agregar regla" AutomationProperties.AutomationId="RuleEditorAdd" />
+                <Button Content="Duplicar" Margin="0,0,6,4" IsEnabled="{Binding CanDuplicate, FallbackValue=False}" Click="DuplicateClick" TabIndex="3"
+                        AutomationProperties.Name="Duplicar la regla seleccionada" AutomationProperties.AutomationId="RuleEditorDuplicate" />
+                <Button Content="Quitar" Margin="0,0,6,4" IsEnabled="{Binding CanEditSelected, FallbackValue=False}" Click="RemoveClick" TabIndex="4"
+                        AutomationProperties.Name="Quitar la regla seleccionada del borrador" AutomationProperties.AutomationId="RuleEditorRemove" />
+                <Button Content="Restaurar reglas de fábrica" Margin="0,0,0,4" IsEnabled="{Binding CanEdit, FallbackValue=False}" Click="RestoreClick" TabIndex="5"
+                        AutomationProperties.Name="Restaurar las reglas de fábrica en el borrador, sin cambiar las protecciones"
+                        AutomationProperties.AutomationId="RuleEditorRestore" />
+            </WrapPanel>
+
+            <GroupBox Header="Regla seleccionada" IsEnabled="{Binding CanEditSelected, FallbackValue=False}">
+                <StackPanel Margin="8">
+                    <CheckBox Content="Habilitada" IsChecked="{Binding Selected.Enabled, Mode=TwoWay}" TabIndex="6"
+                              AutomationProperties.Name="Regla habilitada" AutomationProperties.AutomationId="RuleEditorEnabled" />
+                    <Label Content="_Modo" Target="{Binding ElementName=ModeBox}" />
+                    <ComboBox x:Name="ModeBox" ItemsSource="{Binding Modes}" DisplayMemberPath="Label" SelectedValuePath="Value"
+                              SelectedValue="{Binding Selected.Mode, Mode=TwoWay}" TabIndex="7"
+                              AutomationProperties.Name="Modo de búsqueda" AutomationProperties.AutomationId="RuleEditorMode" />
+                    <Label Content="_Tipo de coincidencia" Target="{Binding ElementName=KindBox}" />
+                    <ComboBox x:Name="KindBox" ItemsSource="{Binding MatchKinds}" DisplayMemberPath="Label" SelectedValuePath="Value"
+                              SelectedValue="{Binding Selected.Kind, Mode=TwoWay}" TabIndex="8"
+                              AutomationProperties.Name="Tipo de coincidencia" AutomationProperties.AutomationId="RuleEditorKind" />
+                    <Label Content="Ruta, _nombre o patrón" Target="{Binding ElementName=TargetBox}" />
+                    <DockPanel LastChildFill="True">
+                        <Button Content="Elegir carpeta…" DockPanel.Dock="Right" Margin="6,0,0,0"
+                                IsEnabled="{Binding Selected.IsDirectoryRoot, FallbackValue=False}" Click="PickFolderClick" TabIndex="10"
+                                AutomationProperties.Name="Elegir la ruta de carpeta" AutomationProperties.AutomationId="RuleEditorPickFolder" />
+                        <TextBox x:Name="TargetBox" Text="{Binding Selected.Target, UpdateSourceTrigger=PropertyChanged}" TabIndex="9"
+                                 AutomationProperties.Name="Ruta, nombre o patrón" AutomationProperties.AutomationId="RuleEditorTarget"
+                                 AutomationProperties.HelpText="{Binding Selected.PatternHint}" />
+                    </DockPanel>
+                    <TextBlock Margin="0,4,0,0" Text="{Binding Selected.PatternHint}" TextWrapping="Wrap" />
+                    <TextBlock Text="{Binding Selected.ScopeHint}" TextWrapping="Wrap" />
+                    <Label Content="_Categoría" Target="{Binding ElementName=CategoryBox}" />
+                    <TextBox x:Name="CategoryBox" Text="{Binding Selected.Category, UpdateSourceTrigger=PropertyChanged}" TabIndex="11"
+                             AutomationProperties.Name="Categoría" AutomationProperties.AutomationId="RuleEditorCategory" />
+                    <Label Content="_Antigüedad en horas (más de; 0 sin filtro)" Target="{Binding ElementName=AgeBox}" />
+                    <TextBox x:Name="AgeBox" Text="{Binding Selected.AgeHours, UpdateSourceTrigger=PropertyChanged}" TabIndex="12"
+                             AutomationProperties.Name="Antigüedad mínima en horas, exclusiva; 0 sin filtro"
+                             AutomationProperties.AutomationId="RuleEditorAge" />
+                    <Label Content="_Profundidad máxima (0 es la raíz)" Target="{Binding ElementName=DepthBox}" />
+                    <TextBox x:Name="DepthBox" Text="{Binding Selected.Depth, UpdateSourceTrigger=PropertyChanged}" TabIndex="13"
+                             AutomationProperties.Name="Profundidad máxima, 0 es la raíz" AutomationProperties.AutomationId="RuleEditorDepth" />
+                </StackPanel>
+            </GroupBox>
+
+            <GroupBox Header="Vista previa de una muestra" IsEnabled="{Binding CanEditSelected, FallbackValue=False}" Margin="0,8,0,0">
+                <StackPanel Margin="8">
+                    <TextBlock TextWrapping="Wrap"
+                               Text="Escriba datos de ejemplo. Se usa el modo de la regla seleccionada. No se consulta el disco ni se comprueba la elegibilidad de un archivo." />
+                    <Label Content="Raíz de la muestra" Target="{Binding ElementName=SampleRoot}" />
+                    <TextBox x:Name="SampleRoot" Text="C:\Ejemplo" TextChanged="SampleChanged" TabIndex="14"
+                             AutomationProperties.Name="Raíz de búsqueda de la muestra" AutomationProperties.AutomationId="RuleEditorSampleRoot" />
+                    <Label Content="Ruta de la muestra" Target="{Binding ElementName=SamplePath}" />
+                    <TextBox x:Name="SamplePath" Text="C:\Ejemplo\muestra.tmp" TextChanged="SampleChanged" TabIndex="15"
+                             AutomationProperties.Name="Ruta de la muestra" AutomationProperties.AutomationId="RuleEditorSamplePath" />
+                    <CheckBox x:Name="SampleDirectory" Content="La muestra es una carpeta" Margin="0,6,0,0"
+                              Checked="SampleChanged" Unchecked="SampleChanged" TabIndex="16"
+                              AutomationProperties.Name="La muestra es una carpeta" AutomationProperties.AutomationId="RuleEditorSampleDirectory" />
+                    <Label Content="Antigüedad de la muestra en horas (opcional)" Target="{Binding ElementName=SampleAge}" />
+                    <TextBox x:Name="SampleAge" Text="48" TextChanged="SampleChanged" TabIndex="17"
+                             AutomationProperties.Name="Antigüedad de la muestra en horas, opcional" AutomationProperties.AutomationId="RuleEditorSampleAge" />
+                    <Label Content="Raíz temporal de ejemplo (opcional)" Target="{Binding ElementName=SampleTemp}" />
+                    <TextBox x:Name="SampleTemp" Text="C:\Ejemplo" TextChanged="SampleChanged" TabIndex="18"
+                             AutomationProperties.Name="Raíz temporal de la muestra, opcional" AutomationProperties.AutomationId="RuleEditorSampleTemp" />
+                    <CheckBox x:Name="SampleMarker"
+                              Checked="SampleChanged" Unchecked="SampleChanged" Margin="0,6,0,0" TabIndex="19"
+                              AutomationProperties.Name="Hay un marcador de proyecto en la carpeta superior inmediata"
+                              AutomationProperties.AutomationId="RuleEditorSampleMarker">
+                        <TextBlock Text="Hay un marcador de proyecto en la carpeta superior inmediata" TextWrapping="Wrap" />
+                    </CheckBox>
+                    <Button Content="Previsualizar muestra" HorizontalAlignment="Left" Margin="0,6,0,0" Click="PreviewClick" TabIndex="20"
+                            AutomationProperties.Name="Previsualizar muestra sin consultar el disco" AutomationProperties.AutomationId="RuleEditorPreview" />
+                    <TextBlock x:Name="PreviewLine" Text="{Binding PreviewText}" TextWrapping="Wrap" Margin="0,4,0,0"
+                               AutomationProperties.AutomationId="RuleEditorPreviewResult" AutomationProperties.LiveSetting="Polite" />
+                </StackPanel>
+            </GroupBox>
+
+            <TextBlock x:Name="ErrorLine" Margin="0,8,0,4" Text="{Binding Error}" TextWrapping="Wrap" FontWeight="SemiBold"
+                       AutomationProperties.AutomationId="RuleEditorError" AutomationProperties.LiveSetting="Assertive" />
+            <Button Content="Guardar preferencias" HorizontalAlignment="Left" IsEnabled="{Binding CanSave, FallbackValue=False}" Click="SaveClick" TabIndex="21"
+                    AutomationProperties.Name="Guardar preferencias sin iniciar una búsqueda" AutomationProperties.AutomationId="RuleEditorSave" />
+        </StackPanel>
+    </ScrollViewer>
+</UserControl>
