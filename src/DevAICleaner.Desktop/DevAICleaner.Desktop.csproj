@@ -11,6 +11,8 @@
   <ItemGroup>
     <PackageReference Include="CommunityToolkit.Mvvm" Version="8.4.2" />
     <ProjectReference Include="../DevAICleaner.Windows/DevAICleaner.Windows.csproj" />
+    <ProjectReference Include="../DevAICleaner.Mcp.Contracts/DevAICleaner.Mcp.Contracts.csproj" />
     <InternalsVisibleTo Include="DevAICleaner.Desktop.Tests" />
+    <InternalsVisibleTo Include="DevAICleaner.AgentAccess.Tests" />
   </ItemGroup>
 </Project>

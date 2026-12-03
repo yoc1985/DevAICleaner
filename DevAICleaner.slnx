@@ -4,6 +4,7 @@
   <Project Path="src/DevAICleaner.Mcp/DevAICleaner.Mcp.csproj" />
   <Project Path="src/DevAICleaner.Mcp.Contracts/DevAICleaner.Mcp.Contracts.csproj" />
   <Project Path="src/DevAICleaner.Windows/DevAICleaner.Windows.csproj" />
+  <Project Path="tests/DevAICleaner.AgentAccess.Tests/DevAICleaner.AgentAccess.Tests.csproj" />
   <Project Path="tests/DevAICleaner.Desktop.Tests/DevAICleaner.Desktop.Tests.csproj" />
   <Project Path="tests/DevAICleaner.Mcp.Tests/DevAICleaner.Mcp.Tests.csproj" />
   <Project Path="tests/DevAICleaner.Scan.Tests/DevAICleaner.Scan.Tests.csproj" />
