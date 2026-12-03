@@ -4,6 +4,7 @@ using System.IO;
 using System.Windows;
 using System.Windows.Controls;
 using DevAICleaner.Core;
+using DevAICleaner.Windows.Scanning;
 using Microsoft.Win32;
 
 namespace DevAICleaner.Desktop.Workflow;
@@ -16,7 +17,7 @@ public partial class InspectionView : UserControl, IDisposable
     public InspectionView(IReadOnlyScanner scanner)
     {
         ArgumentNullException.ThrowIfNull(scanner);
-        model = new(new InspectionScanner(scanner), new WindowsPathActions());
+        model = new(new InspectionScanner(scanner), new WindowsPathActions(), manualScanner: scanner as WindowsScanner);
         InitializeComponent();
         DataContext = model;
     }

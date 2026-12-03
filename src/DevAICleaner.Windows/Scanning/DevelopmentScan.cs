@@ -116,7 +116,7 @@ internal sealed partial class ScanOperation
                 Record(SkipReason.TrackedByGit);
                 return;
             }
-            if (items.Count + staged.Count >= request.Limits.MaxCandidates)
+            if (candidatesAccepted + staged.Count >= request.Limits.MaxCandidates)
                 throw new StopScan(SkipReason.CandidateLimit);
             if (file.Initial.Links != 1 || (file.Initial.Attributes & WindowsNode.UnsafeFileAttributes) != 0
                 || file.Initial.Size > 2 * 1024 * 1024)

@@ -1,0 +1,279 @@
+using System.Collections.Immutable;
+using System.Security;
+using DevAICleaner.Core;
+
+namespace DevAICleaner.Windows.Scanning;
+
+/// <summary>Opaque snapshot of a local inspection selection. Contains no authority or retained handles.</summary>
+public abstract class ManualScanPlan
+{
+    private protected ManualScanPlan() { }
+}
+
+public sealed record ManualScanPreparation(ScanStatus Status, ImmutableArray<ManualRootSelection> Roots,
+    ManualScanPlan? Plan, SkipReason? Failure = null);
+
+public sealed partial class WindowsScanner
+{
+    private readonly Func<ManualVolumeSnapshot>? manualInventory;
+
+    internal WindowsScanner(ScanProtectionContext context, TimeProvider clock, Func<IReadOnlyList<ManualVolume>> manualInventory)
+        : this(context, clock, () => new ManualVolumeSnapshot(manualInventory(), [])) { }
+
+    internal WindowsScanner(ScanProtectionContext context, TimeProvider clock, Func<ManualVolumeSnapshot> manualInventory)
+        : this(context, clock) => this.manualInventory = manualInventory;
+
+    /// <summary>Checks inventory, protections, access and root identities; does not enumerate candidate files.</summary>
+    public Task<ManualScanPreparation> PrepareManualAsync(ManualScanRequest request, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        var wait = ScopeWait(null, cancellationToken);
+        return ReadAsync(wait, cancellationToken, () => PrepareManual(request, wait), stop => stop switch
+        {
+            ReadStop.Cancelled => new(ScanStatus.Cancelled, [], null, SkipReason.Cancelled),
+            ReadStop.Busy => new(ScanStatus.Refused, [], null, SkipReason.ScanBusy),
+            _ => new(ScanStatus.Refused, [], null, SkipReason.ElapsedLimit)
+        });
+    }
+
+    /// <summary>Inspects only the frozen effective roots, using the same read slot as the folder and MCP APIs.</summary>
+    public Task<ScanResult> ScanManualAsync(ManualScanPlan plan, CancellationToken cancellationToken = default,
+        IProgress<ManualScanProgress>? progress = null)
+    {
+        ArgumentNullException.ThrowIfNull(plan);
+        if (plan is not PreparedManualScan prepared || !ReferenceEquals(prepared.Owner, this))
+            return Task.FromResult(new ScanResult(ScanStatus.Refused, [],
+                ImmutableDictionary<SkipReason, int>.Empty.Add(SkipReason.InvalidRoot, 1), default, 0));
+
+        var request = new ScanRequest(prepared.Request.Mode, prepared.Roots.Select(root => root.Target.Path.Value),
+            prepared.Request.Settings, prepared.Request.Limits);
+        var wait = new ScanWait(request.Limits.MaxElapsed, cancellationToken, null);
+        void Report(ManualScanProgress snapshot)
+        {
+            if (!wait.IsStopped())
+                progress?.Report(snapshot);
+        }
+        return ReadAsync(wait, cancellationToken, () => new ScanOperation(request, context, clock, wait.IsStopped, wait,
+            manual: new(prepared.Policy, prepared.Roots, prepared.Preview, Report)).Run(),
+            stop => stop switch
+            {
+                ReadStop.Cancelled => wait.Stop(ScanStatus.Cancelled, SkipReason.Cancelled),
+                ReadStop.Busy => wait.Stop(ScanStatus.Refused, SkipReason.ScanBusy),
+                _ => wait.Stop(ScanStatus.Partial, SkipReason.ElapsedLimit)
+            });
+    }
+
+    private ManualScanPreparation PrepareManual(ManualScanRequest request, ScanWait wait)
+    {
+        void Check() => Checkpoint(wait);
+        var environment = new ScanEnvironment(context, Check, scoped: true);
+        try
+        {
+            Check();
+            var policy = environment.LoadPolicy(request.Settings, request.Mode);
+            var wholeComputer = request.Scope == ManualScopeKind.WholeComputer;
+            var inventory = request.Scope switch
+            {
+                ManualScopeKind.WholeComputer => manualInventory?.Invoke() ?? Native.SnapshotManualVolumes(Check),
+                ManualScopeKind.Volumes => manualInventory?.Invoke(),
+                _ => null
+            };
+            var entries = ManualSelections(request, inventory?.Drives);
+            var mounts = wholeComputer ? inventory!.Mounts : [];
+            if (entries.Length > ManualVolumeSnapshot.Limit || mounts.Count > ManualVolumeSnapshot.Limit)
+                return new(ScanStatus.Refused, [], null, SkipReason.TraversalCapacity);
+
+            HashSet<string> ambiguous = wholeComputer
+                ? entries.GroupBy(entry => entry.Label, StringComparer.OrdinalIgnoreCase)
+                    .Where(group => group.Select(entry => entry.Root).Distinct(StringComparer.OrdinalIgnoreCase).Skip(1).Any())
+                    .Select(group => group.Key).ToHashSet(StringComparer.OrdinalIgnoreCase)
+                : [];
+            var preview = new ManualRootSelection[entries.Length];
+            var candidates = new List<(int Index, ManualSearchRoot Root)>();
+            for (var index = 0; index < entries.Length; index++)
+            {
+                Check();
+                var (label, input) = entries[index];
+                try
+                {
+                    var isVolume = request.Scope != ManualScopeKind.Folders;
+                    if (ambiguous.Contains(label))
+                        throw new ScanIoException(SkipReason.AmbiguousPath);
+                    if (input is null)
+                        throw new ScanIoException(isVolume ? SkipReason.UnsupportedVolume : SkipReason.InvalidRoot);
+                    if (!ScanPath.TryParse(input, allowVolume: isVolume, out var path))
+                        throw new ScanIoException(SkipReason.InvalidRoot);
+                    var sourceMode = isVolume ? CleanMode.AiDev : request.Mode;
+                    using var source = ManualRootAnchor.Open(environment, policy.Protection, path, sourceMode, Check);
+                    var sourceAnchor = ManualRootAnchor.Capture(source.Leaf, Check);
+                    var targetAnchor = sourceAnchor;
+                    if (isVolume && request.Mode == CleanMode.General)
+                    {
+                        var physical = PhysicalPath.Of(source.Leaf);
+                        var temp = policy.Protection.TempRoot;
+                        if (!temp.Contains(physical))
+                        {
+                            if (!physical.Contains(temp))
+                                throw new ScanIoException(SkipReason.OutsideRuleScope);
+                            var tempPath = path.Drive + string.Join('\\', temp.Parts);
+                            if (!ScanPath.TryParse(tempPath, false, out var parsed))
+                                throw new ScanIoException(SkipReason.InvalidRoot);
+                            using var target = ManualRootAnchor.Open(environment, policy.Protection, parsed, request.Mode,
+                                Check, sourceAnchor.VolumeRoot);
+                            if (!PhysicalPath.Comparer.Equals(temp, PhysicalPath.Of(target.Leaf)))
+                                throw new ScanIoException(SkipReason.ObjectChanged);
+                            targetAnchor = ManualRootAnchor.Capture(target.Leaf, Check);
+                        }
+                        else if (policy.Protection.CheckRoot(physical, request.Mode) is { } rejection)
+                            throw new ScanIoException(rejection);
+                    }
+                    candidates.Add((index, new(label, sourceAnchor, sourceMode, targetAnchor)));
+                }
+                catch (ScanIoException ex)
+                {
+                    preview[index] = new(label, null, ex.Reason);
+                }
+            }
+
+            var accepted = ImmutableArray.CreateBuilder<ManualSearchRoot>();
+            foreach (var (index, root) in candidates.OrderBy(candidate => candidate.Root.Target.Physical.Parts.Length))
+            {
+                Check();
+                if (accepted.Any(parent => parent.Target.Physical.Contains(root.Target.Physical)))
+                    preview[index] = new(root.Label, null, SkipReason.DuplicateRoot);
+                else
+                {
+                    accepted.Add(root);
+                    preview[index] = new(root.Label, root.Target.Path.Value, null);
+                }
+            }
+            ImmutableArray<ManualRootSelection> selections = [.. preview];
+            if (mounts.Count > 0)
+                selections = AppendUnrepresentedMounts(selections, mounts,
+                    accepted.Where(root => IsDosRoot(root.Label)).Select(root => root.Source.Identity.VolumeId).ToHashSet(), Check);
+            Check();
+            if (accepted.Count == 0)
+                return new(ScanStatus.Refused, selections, null, selections.IsEmpty ? SkipReason.InvalidRoot : null);
+            var partial = selections.Any(root => IsIncompleteSelection(root.Omission));
+            var plan = new PreparedManualScan(this, request, policy, accepted.ToImmutable(), selections);
+            return new(partial ? ScanStatus.Partial : ScanStatus.Complete, selections, plan);
+        }
+        catch (ScanPolicyException ex)
+        {
+            return new(ScanStatus.Refused, [], null, ex.Reason);
+        }
+        catch (Exception ex) when (ex is ScanIoException or IOException or UnauthorizedAccessException or SecurityException)
+        {
+            var reason = ex is ScanIoException io ? io.Reason : ex is UnauthorizedAccessException or SecurityException
+                ? SkipReason.AccessDenied : SkipReason.ObjectUnavailable;
+            return new(ScanStatus.Refused, [], null, reason);
+        }
+    }
+
+    internal static bool IsIncompleteSelection(SkipReason? omission) =>
+        omission is not (null or SkipReason.DuplicateRoot);
+
+    private static ImmutableArray<ManualRootSelection> AppendUnrepresentedMounts(ImmutableArray<ManualRootSelection> preview,
+        IReadOnlyList<ManualMountedVolume> mounts, HashSet<Guid> represented, Action checkpoint)
+    {
+        var combined = preview.ToBuilder();
+        void Omit(string label)
+        {
+            checkpoint();
+            if (combined.Count >= ManualVolumeSnapshot.Limit)
+                throw new ScanIoException(SkipReason.TraversalCapacity);
+            combined.Add(new(label, null, SkipReason.UnsupportedVolume));
+        }
+
+        foreach (var mount in mounts)
+        {
+            checkpoint();
+            // Only roots that survived normal scope, access, and identity validation can
+            // represent a mount. A letter mentioned by Mount Manager does not prove that.
+            if (mount.VolumeId is { } id && represented.Contains(id))
+                continue;
+            var name = DisplaySelection(mount.VolumeName);
+            if (mount.Paths.Count == 0)
+                Omit(name);
+            else
+                foreach (var path in mount.Paths)
+                {
+                    var label = DisplaySelection(path);
+                    Omit(label == "—" ? name : IsDosRoot(path) ? $"{label} ({name})" : label);
+                }
+        }
+        return combined.ToImmutable();
+    }
+
+    private static bool IsDosRoot(string path) => ScanPath.TryParse(path, true, out var parsed) && parsed.Parts.Length == 0;
+
+    private static ManualVolume[] ManualSelections(ManualScanRequest request, IReadOnlyList<ManualVolume>? drives)
+    {
+        if (request.Scope == ManualScopeKind.Folders)
+            return [.. request.Selections.Select(path => new ManualVolume(DisplaySelection(path), path))];
+        if (request.Scope == ManualScopeKind.WholeComputer)
+            return [.. drives!.Take(ManualVolumeSnapshot.Limit + 1)
+                .OrderBy(entry => entry.Label, StringComparer.OrdinalIgnoreCase)];
+
+        return [.. request.Selections.Select(input =>
+        {
+            if (!ScanPath.TryParse(input, true, out var path) || path.Parts.Length != 0)
+                return new ManualVolume(DisplaySelection(input), "");
+            if (drives is null)
+                return new ManualVolume(path.Drive, path.Drive);
+            var match = drives.FirstOrDefault(entry => entry.Label.Equals(path.Drive, StringComparison.OrdinalIgnoreCase));
+            return new ManualVolume(path.Drive, match.Root);
+        })];
+    }
+
+    private static string DisplaySelection(string? input) => input is { Length: > 0 and <= ScanPath.MaxLength }
+        ? input : "—";
+
+    private sealed class PreparedManualScan(WindowsScanner owner, ManualScanRequest request, EffectiveScanPolicy policy,
+        ImmutableArray<ManualSearchRoot> roots, ImmutableArray<ManualRootSelection> preview) : ManualScanPlan
+    {
+        internal WindowsScanner Owner { get; } = owner;
+        internal ManualScanRequest Request { get; } = request;
+        internal EffectiveScanPolicy Policy { get; } = policy;
+        internal ImmutableArray<ManualSearchRoot> Roots { get; } = roots;
+        internal ImmutableArray<ManualRootSelection> Preview { get; } = preview;
+    }
+}
+
+internal sealed record ManualTraversal(EffectiveScanPolicy Policy, ImmutableArray<ManualSearchRoot> Roots,
+    ImmutableArray<ManualRootSelection> Preview, Action<ManualScanProgress> Report);
+internal sealed record ManualSearchRoot(string Label, ManualRootAnchor Source, CleanMode SourceMode, ManualRootAnchor Target);
+
+internal sealed record ManualRootAnchor(ScanPath Path, PhysicalPath Physical, FileIdentity Identity, long Created,
+    FileIdentity VolumeRoot)
+{
+    internal static NodeChain Open(ScanEnvironment environment, ProtectionPolicy protection, ScanPath path,
+        CleanMode mode, Action checkpoint, FileIdentity? expectedVolumeRoot = null)
+    {
+        checkpoint();
+        Native.RequireManualDrive(path.Drive, expectedVolumeRoot?.VolumeId);
+        return environment.OpenRoot(path, protection, [mode], expectedVolumeRoot);
+    }
+
+    internal static ManualRootAnchor Capture(WindowsNode node, Action checkpoint)
+    {
+        if (!ScanPath.TryParse(node.FullPath, true, out var canonical))
+            throw new ScanIoException(SkipReason.AmbiguousPath);
+        node.GuardChain();
+        var identity = node.ReadLiveAnchor(checkpoint);
+        checkpoint();
+        Native.RequireManualDrive(canonical.Drive, identity.VolumeId);
+        var volumeRoot = node;
+        while (volumeRoot.Parent is { } parent)
+            volumeRoot = parent;
+        return new(canonical, PhysicalPath.Of(node), identity, node.Initial.Created, volumeRoot.Identity);
+    }
+
+    internal void Match(WindowsNode node, Action checkpoint)
+    {
+        var current = Capture(node, checkpoint);
+        if (VolumeRoot != current.VolumeRoot || Identity != current.Identity || Created != current.Created ||
+            !Path.Value.Equals(current.Path.Value, StringComparison.Ordinal))
+            throw new ScanIoException(SkipReason.ObjectChanged);
+    }
+}

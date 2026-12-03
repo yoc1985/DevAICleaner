@@ -114,13 +114,15 @@ internal sealed class NodeChain : IDisposable
         return leaf;
     }
 
-    internal static NodeChain Open(ScanPath path, Guid volume, Action checkpoint)
+    internal static NodeChain Open(ScanPath path, Guid volume, Action checkpoint, FileIdentity? expectedVolumeRoot = null)
     {
         var chain = new NodeChain();
         try
         {
             checkpoint();
             chain.nodes.Add(WindowsNode.OpenVolume(path.Drive, volume));
+            if (expectedVolumeRoot is { } expected && chain.Leaf.Identity != expected)
+                throw new ScanIoException(SkipReason.ObjectChanged);
             foreach (var name in path.Parts)
             {
                 checkpoint();
@@ -167,6 +169,9 @@ internal sealed class NodeChain : IDisposable
 
 internal readonly record struct PhysicalPath(Guid Volume, string[] Parts)
 {
+    internal static PhysicalPath Of(WindowsNode node) =>
+        new(node.Identity.VolumeId, node.Parent is null ? [] : node.FullPath[3..].Split('\\'));
+
     internal bool Contains(PhysicalPath other) =>
         Volume == other.Volume && Parts.Length <= other.Parts.Length &&
         Parts.SequenceEqual(other.Parts.Take(Parts.Length), StringComparer.OrdinalIgnoreCase);
@@ -194,6 +199,8 @@ internal sealed class ProtectionPolicy
     private readonly PhysicalPath tempRoot;
     private readonly ImmutableArray<PhysicalPath> protectedPaths;
     private readonly ImmutableArray<PhysicalPath> tempAncestorExceptions;
+
+    internal PhysicalPath TempRoot => tempRoot;
 
     internal bool SameAs(ProtectionPolicy other) =>
         PhysicalPath.Comparer.Equals(tempRoot, other.tempRoot) &&

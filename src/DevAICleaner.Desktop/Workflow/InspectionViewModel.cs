@@ -4,11 +4,12 @@ using System.Text.Json;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using DevAICleaner.Core;
+using DevAICleaner.Windows.Scanning;
 
 namespace DevAICleaner.Desktop.Workflow;
 
 // Dispatcher-owned. Only the progress mailbox can be called from a scanner thread.
-internal sealed class InspectionViewModel : ObservableObject, IDisposable
+internal sealed partial class InspectionViewModel : ObservableObject, IDisposable
 {
     private readonly IInspectionScanner scanner;
     private readonly IInspectionPathActions paths;
@@ -39,15 +40,18 @@ internal sealed class InspectionViewModel : ObservableObject, IDisposable
     private int minimumAgeDays;
     private bool? bytesAscending;
 
-    internal InspectionViewModel(IInspectionScanner scanner, IInspectionPathActions paths, TimeProvider? clock = null)
+    internal InspectionViewModel(IInspectionScanner scanner, IInspectionPathActions paths, TimeProvider? clock = null,
+        WindowsScanner? manualScanner = null)
     {
         this.scanner = scanner;
         this.paths = paths;
         this.clock = clock ?? TimeProvider.System;
+        this.manualScanner = manualScanner;
         // A superseded caller can finish after the current operation has started. The VM's
         // generation/owner checks, not the command's last Task, govern publication.
         const AsyncRelayCommandOptions supersedable = AsyncRelayCommandOptions.AllowConcurrentExecutions;
         AnalyzeCommand = new(AnalyzeAsync, CanAnalyze, supersedable);
+        PrepareScopeCommand = new(PrepareScopeAsync, CanPrepareScope, supersedable);
         SimulateCommand = new(SimulateAsync, CanSimulate, supersedable);
         OpenFolderCommand = new(OpenFolderAsync, CanOpenFolder, supersedable);
         CancelScanCommand = new(CancelScan, () => IsScanning && !cancelRequested);
@@ -96,9 +100,13 @@ internal sealed class InspectionViewModel : ObservableObject, IDisposable
         }
     }
 
-    public string ModeGuide => Mode == CleanMode.General
-        ? @"Seleccione carpetas concretas dentro de LocalAppData\Temp."
-        : "Seleccione carpetas de proyectos. Los artefactos .NET son solo para inspección.";
+    public string ModeGuide => (Mode, IsFolderScope) switch
+    {
+        (CleanMode.General, true) => @"Seleccione carpetas concretas dentro de LocalAppData\Temp.",
+        (CleanMode.General, false) => @"Solo se buscará en LocalAppData\Temp del usuario actual; este alcance no permite actuar sobre archivos.",
+        (_, true) => "Seleccione carpetas de proyectos. Los artefactos .NET son solo para inspección.",
+        _ => "Solo inspección en unidades locales fijas compatibles. No se accede a otros perfiles."
+    };
 
     public ImmutableArray<string> Roots => roots;
     public ImmutableArray<string> ProtectedPaths => sessionSettings.ProtectedPaths;
@@ -181,7 +189,8 @@ internal sealed class InspectionViewModel : ObservableObject, IDisposable
         }
     }
 
-    public string ProgressText => $"Entradas: {Progress.EntriesVisited:N0} · "
+    public string ProgressText => (volumeProgress is null ? "" : volumeProgress + " · ")
+        + $"Entradas: {Progress.EntriesVisited:N0} · "
         + $"Resultados: {Progress.CandidatesFound:N0} · Tiempo: {Progress.Elapsed:hh\\:mm\\:ss}";
     public string StatusText
     {
@@ -216,7 +225,7 @@ internal sealed class InspectionViewModel : ObservableObject, IDisposable
 
     internal bool AddRoots(IEnumerable<string> selected)
     {
-        if (disposed)
+        if (disposed || !IsFolderScope)
             return false;
         try
         {
@@ -245,7 +254,7 @@ internal sealed class InspectionViewModel : ObservableObject, IDisposable
 
     internal void RemoveRoot(string path)
     {
-        if (disposed || !roots.Contains(path))
+        if (disposed || !IsFolderScope || !roots.Contains(path))
             return;
         roots = roots.Remove(path);
         ResetScope("Raíz retirada. Vuelva a analizar con las carpetas restantes.");
@@ -319,19 +328,24 @@ internal sealed class InspectionViewModel : ObservableObject, IDisposable
         NotifySelection();
     }
 
-    private bool CanAnalyze() => !disposed && !IsScanning && !Roots.IsEmpty;
+    private bool CanAnalyze() => !disposed && !IsScanning && (manualScanner is null ? !Roots.IsEmpty : prepared?.Plan is not null);
 
     private async Task AnalyzeAsync(CancellationToken token)
     {
         if (!CanAnalyze())
             return;
-        var request = new ScanRequest(Mode, Roots, sessionSettings);
+        var plan = prepared?.Plan;
+        var folderScope = IsFolderScope;
+        var request = folderScope ? new ScanRequest(Mode, plan is not null
+            ? prepared!.Roots.Where(root => root.SearchPath is not null).Select(root => root.SearchPath!)
+            : Roots, sessionSettings) : null;
         var current = ++generation;
         IsScanning = true;
         cancelRequested = false;
         ClearSnapshot();
-        StatusText = "Analizando las carpetas autorizadas…";
+        StatusText = "Analizando el alcance seleccionado…";
         AnalyzeCommand.NotifyCanExecuteChanged();
+        PrepareScopeCommand.NotifyCanExecuteChanged();
         CancelScanCommand.NotifyCanExecuteChanged();
 
         var mailbox = new ProgressMailbox();
@@ -339,13 +353,20 @@ internal sealed class InspectionViewModel : ObservableObject, IDisposable
         var pump = PumpProgressAsync(current, mailbox, stopProgress.Token);
         try
         {
-            var result = await scanner.ScanAsync(request, token, mailbox);
+            InspectionResult result;
+            if (plan is not null && manualScanner is not null)
+            {
+                var scan = await manualScanner.ScanManualAsync(plan, token, mailbox);
+                result = new(scan.Status, scan.Items.Select(InspectionScanner.Project).ToImmutableArray(), scan.Omissions, scan.Progress);
+            }
+            else
+                result = await scanner.ScanAsync(request!, token, mailbox);
             if (current != generation)
                 return;
             var stopped = token.IsCancellationRequested || result.Status == ScanStatus.Cancelled;
             var complete = !stopped && result.Status == ScanStatus.Complete;
             completeRequest = complete ? request : null;
-            rows = result.Items.Select(item => new InspectionRow(item, complete)).ToImmutableArray();
+            rows = result.Items.Select(item => new InspectionRow(item, complete, inspectionOnlyScope: !folderScope)).ToImmutableArray();
             var reported = result.Omissions;
             if (stopped && !reported.ContainsKey(SkipReason.Cancelled))
                 reported = reported.Add(SkipReason.Cancelled, 1);
@@ -355,10 +376,11 @@ internal sealed class InspectionViewModel : ObservableObject, IDisposable
             StatusText = stopped ? "Análisis cancelado. Los resultados disponibles son solo para inspección."
                 : result.Status switch
                 {
-                    ScanStatus.Complete => "Análisis completo. Puede inspeccionar los resultados o simular una selección elegible.",
-                    ScanStatus.Partial => "Análisis parcial. Inspeccione las omisiones; vuelva a analizar antes de simular.",
+                    ScanStatus.Complete when folderScope => "Análisis completo. Puede inspeccionar los resultados o simular una selección elegible.",
+                    ScanStatus.Complete => "Análisis completo. Los resultados del alcance por unidad son solo para inspección.",
+                    ScanStatus.Partial => "Análisis parcial. Revise las omisiones. Los resultados son solo para inspección.",
                     _ when reported.ContainsKey(SkipReason.ScanBusy) => InspectionText.For(SkipReason.ScanBusy) + ".",
-                    _ => "Análisis rechazado. Revise las omisiones y las carpetas autorizadas."
+                    _ => "Análisis rechazado. Revise las omisiones y el alcance seleccionado."
                 };
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
@@ -374,7 +396,7 @@ internal sealed class InspectionViewModel : ObservableObject, IDisposable
             if (current == generation)
             {
                 ClearSnapshot();
-                StatusText = "No se pudo terminar el análisis. Revise las carpetas e inténtelo de nuevo.";
+                StatusText = "No se pudo terminar el análisis. Revise el alcance e inténtelo de nuevo.";
             }
         }
         finally
@@ -385,6 +407,9 @@ internal sealed class InspectionViewModel : ObservableObject, IDisposable
                 IsScanning = false;
                 CancelScanCommand.NotifyCanExecuteChanged();
                 AnalyzeCommand.NotifyCanExecuteChanged();
+                PrepareScopeCommand.NotifyCanExecuteChanged();
+                volumeProgress = null;
+                OnPropertyChanged(nameof(ProgressText));
                 NotifySelection();
             }
             await pump;
@@ -411,24 +436,31 @@ internal sealed class InspectionViewModel : ObservableObject, IDisposable
                 if (current != generation || !IsScanning || cancelRequested)
                     return;
                 if (mailbox.Take() is { } latest)
-                    Progress = latest;
+                {
+                    if (IsFolderScope)
+                        Progress = latest.Totals;
+                    else
+                        SetVolumeProgress(latest);
+                }
             }
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
     }
 
     // At most one value awaiting the dispatcher; no dispatcher post per reported value.
-    private sealed class ProgressMailbox : IProgress<ScanProgress>
+    private sealed class ProgressMailbox : IProgress<ScanProgress>, IProgress<ManualScanProgress>
     {
         private readonly object gate = new();
-        private ScanProgress? latest;
+        private ManualScanProgress? latest;
 
-        public void Report(ScanProgress value)
+        public void Report(ScanProgress value) => Report(new ManualScanProgress(value, null, 0, 0));
+
+        public void Report(ManualScanProgress value)
         {
             lock (gate) latest = value;
         }
 
-        internal ScanProgress? Take()
+        internal ManualScanProgress? Take()
         {
             lock (gate)
             {
@@ -705,6 +737,7 @@ internal sealed class InspectionViewModel : ObservableObject, IDisposable
     private void ResetScope(string status)
     {
         ++generation;
+        InvalidateManualScope();
         if (IsScanning)
         {
             IsScanning = false;
@@ -724,7 +757,9 @@ internal sealed class InspectionViewModel : ObservableObject, IDisposable
         rows = [];
         FocusedRow = null;
         Omissions = [];
+        volumeProgress = null;
         Progress = default;
+        OnPropertyChanged(nameof(ProgressText));
         RefreshFilters();
         ShowSimulationText("Marque elementos y pulse Simular para revalidar la selección.");
     }
