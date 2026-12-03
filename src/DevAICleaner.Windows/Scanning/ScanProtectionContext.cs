@@ -106,6 +106,14 @@ internal sealed class NodeChain : IDisposable
     internal WindowsNode Leaf => nodes[^1];
     internal IReadOnlyList<WindowsNode> Nodes => nodes;
 
+    // Transfer only the selected directory's handle. Ancestors are still closed by Dispose.
+    internal WindowsNode RetainLeaf()
+    {
+        var leaf = Leaf;
+        nodes.RemoveAt(nodes.Count - 1);
+        return leaf;
+    }
+
     internal static NodeChain Open(ScanPath path, Guid volume, Action checkpoint)
     {
         var chain = new NodeChain();
@@ -162,6 +170,23 @@ internal readonly record struct PhysicalPath(Guid Volume, string[] Parts)
     internal bool Contains(PhysicalPath other) =>
         Volume == other.Volume && Parts.Length <= other.Parts.Length &&
         Parts.SequenceEqual(other.Parts.Take(Parts.Length), StringComparer.OrdinalIgnoreCase);
+
+    internal static IEqualityComparer<PhysicalPath> Comparer { get; } = new ComponentComparer();
+
+    private sealed class ComponentComparer : IEqualityComparer<PhysicalPath>
+    {
+        public bool Equals(PhysicalPath left, PhysicalPath right) =>
+            left.Parts.Length == right.Parts.Length && left.Contains(right);
+
+        public int GetHashCode(PhysicalPath path)
+        {
+            var hash = new HashCode();
+            hash.Add(path.Volume);
+            foreach (var part in path.Parts)
+                hash.Add(part, StringComparer.OrdinalIgnoreCase);
+            return hash.ToHashCode();
+        }
+    }
 }
 
 internal sealed class ProtectionPolicy
@@ -169,6 +194,11 @@ internal sealed class ProtectionPolicy
     private readonly PhysicalPath tempRoot;
     private readonly ImmutableArray<PhysicalPath> protectedPaths;
     private readonly ImmutableArray<PhysicalPath> tempAncestorExceptions;
+
+    internal bool SameAs(ProtectionPolicy other) =>
+        PhysicalPath.Comparer.Equals(tempRoot, other.tempRoot) &&
+        protectedPaths.ToHashSet(PhysicalPath.Comparer).SetEquals(other.protectedPaths) &&
+        tempAncestorExceptions.ToHashSet(PhysicalPath.Comparer).SetEquals(other.tempAncestorExceptions);
 
     internal ProtectionPolicy(ScanProtectionContext context, IEnumerable<string> additional,
         Func<string, Guid> volume, Action checkpoint)

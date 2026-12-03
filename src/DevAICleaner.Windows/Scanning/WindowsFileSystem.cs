@@ -133,6 +133,28 @@ internal sealed class WindowsNode : IDisposable
         }
     }
 
+    // Unlike GuardChain, this verifies only this retained directory. Its original parent handles
+    // have been closed; the caller checks containment on a separate, still-open traversal chain.
+    internal FileIdentity ReadLiveAnchor(Action checkpoint)
+    {
+        checkpoint();
+        var stamp = ReadStamp();
+        if (!stamp.Attributes.HasFlag(FileAttributes.Directory) || stamp.Attributes != Initial.Attributes)
+            throw new ScanIoException(SkipReason.ObjectChanged);
+        checkpoint();
+        if (Native.IsCaseSensitive(handle))
+            throw new ScanIoException(SkipReason.ObjectChanged);
+        checkpoint();
+        if (!Native.FinalPath(handle).Equals(FinalPath, StringComparison.Ordinal))
+            throw new ScanIoException(SkipReason.ObjectChanged);
+        checkpoint();
+        var id = ReadInfo<Native.FileId>(18);
+        var identity = new FileIdentity(Identity.VolumeId, id.Serial, id.Id);
+        if (identity != Identity)
+            throw new ScanIoException(SkipReason.ObjectChanged);
+        return identity;
+    }
+
     internal FileStamp ReadStamp()
     {
         var basic = ReadInfo<Native.Basic>(0);

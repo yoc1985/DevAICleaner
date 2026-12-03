@@ -1,18 +1,16 @@
 using System.Collections.Immutable;
 using System.Diagnostics;
 using System.Runtime.ExceptionServices;
-using System.Security;
-using System.Text.Json;
 using DevAICleaner.Core;
 
 namespace DevAICleaner.Windows.Scanning;
 
-public sealed class WindowsScanner : IReadOnlyScanner
+public sealed partial class WindowsScanner : IReadOnlyScanner
 {
     private readonly ScanProtectionContext? context;
     private readonly TimeProvider clock;
     private readonly object ownerLock = new();
-    private Task<ReadOutcome>? activeRead;
+    private Task? activeRead;
     private readonly Func<ScanRequest, Func<bool>, IProgress<ScanProgress>?, ScanResult>? testRead;
 
     internal Task? ActiveRead
@@ -37,69 +35,101 @@ public sealed class WindowsScanner : IReadOnlyScanner
     {
         ArgumentNullException.ThrowIfNull(request);
         var wait = new ScanWait(request.Limits.MaxElapsed, cancellationToken, progress);
-        if (cancellationToken.IsCancellationRequested)
-            return wait.Stop(ScanStatus.Cancelled, SkipReason.Cancelled);
+        return await ReadAsync(wait, cancellationToken, () =>
+            testRead is { } read
+                ? read(request, wait.IsStopped, wait)
+                : new ScanOperation(request, context, clock, wait.IsStopped, wait).Run(),
+            stop => stop switch
+            {
+                ReadStop.Cancelled => wait.Stop(ScanStatus.Cancelled, SkipReason.Cancelled),
+                ReadStop.Busy => wait.Stop(ScanStatus.Refused, SkipReason.ScanBusy),
+                _ => wait.Stop(ScanStatus.Partial, SkipReason.ElapsedLimit)
+            }).ConfigureAwait(false);
+    }
 
-        Task<ReadOutcome> read;
+    private enum ReadStop { Busy, Cancelled, Elapsed }
+
+    private async Task<T> ReadAsync<T>(ScanWait wait, CancellationToken cancellationToken,
+        Func<T> operation, Func<ReadStop, T> stopped, Action<T>? discard = null)
+    {
+        T Interrupt(ReadStop reason)
+        {
+            wait.Close();
+            return stopped(reason);
+        }
+
+        if (cancellationToken.IsCancellationRequested)
+            return Interrupt(ReadStop.Cancelled);
+
+        Task<ReadOutcome<T>> read;
         lock (ownerLock)
         {
             if (activeRead is { IsCompleted: false })
-                return wait.Stop(ScanStatus.Refused, SkipReason.ScanBusy);
+                return Interrupt(ReadStop.Busy);
 
-            read = Task.Run(() => RunRead(request, wait));
+            read = Task.Run(() => RunRead(wait, operation));
             activeRead = read;
             _ = read.ContinueWith(ReleaseRead, CancellationToken.None,
                 TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
         }
 
         // WaitAsync governs the caller, not the actual read. Only completion relinquishes the slot.
-        ReadOutcome outcome;
+        var delivered = false;
         try
         {
-            outcome = await read.WaitAsync(wait.Remaining, cancellationToken).ConfigureAwait(false);
-        }
-        catch (TimeoutException)
-        {
-            return cancellationToken.IsCancellationRequested
-                ? wait.Stop(ScanStatus.Cancelled, SkipReason.Cancelled)
-                : wait.Stop(ScanStatus.Partial, SkipReason.ElapsedLimit);
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            return wait.Stop(ScanStatus.Cancelled, SkipReason.Cancelled);
+            ReadOutcome<T> outcome;
+            try
+            {
+                outcome = await read.WaitAsync(wait.Remaining, cancellationToken).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                return Interrupt(cancellationToken.IsCancellationRequested ? ReadStop.Cancelled : ReadStop.Elapsed);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                return Interrupt(ReadStop.Cancelled);
+            }
+            if (cancellationToken.IsCancellationRequested)
+                return Interrupt(ReadStop.Cancelled);
+            if (wait.DeadlineReached || !outcome.Started)
+                return Interrupt(ReadStop.Elapsed);
+            outcome.Error?.Throw();
+            delivered = true;
+            return outcome.Result!;
         }
         finally
         {
             wait.Close();
+            if (!delivered && discard is not null)
+            {
+                // A bind that finished just as its caller left cannot leak its retained handles.
+                _ = read.ContinueWith(done =>
+                {
+                    if (done.IsCompletedSuccessfully && done.Result is { Started: true, Error: null } late)
+                        discard(late.Result!);
+                }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            }
         }
-        if (cancellationToken.IsCancellationRequested)
-            return wait.Stop(ScanStatus.Cancelled, SkipReason.Cancelled);
-        if (wait.DeadlineReached)
-            return wait.Stop(ScanStatus.Partial, SkipReason.ElapsedLimit);
-        outcome.Error?.Throw();
-        return outcome.Result!;
     }
 
-    private ReadOutcome RunRead(ScanRequest request, ScanWait wait)
+    private static ReadOutcome<T> RunRead<T>(ScanWait wait, Func<T> operation)
     {
         try
         {
             if (wait.IsStopped())
-                return new(wait.Interruption(), null);
-            var result = testRead is { } read
-                ? read(request, wait.IsStopped, wait)
-                : new ScanOperation(request, context, clock, wait.IsStopped, wait).Run();
-            return new(result, null);
+                return default;
+            return new(true, operation(), null);
         }
         catch (Exception ex)
         {
             // Observe worker errors even if the request has already returned. Only an in-time
             // waiter can see the captured exception; late outcomes are never published.
-            return new(null, ExceptionDispatchInfo.Capture(ex));
+            return new(true, default, ExceptionDispatchInfo.Capture(ex));
         }
     }
 
-    private void ReleaseRead(Task<ReadOutcome> completed)
+    private void ReleaseRead(Task completed)
     {
         // The task has completed and the read stack has unwound; do not clear a newer owner.
         _ = completed.Exception;
@@ -108,7 +138,7 @@ public sealed class WindowsScanner : IReadOnlyScanner
                 activeRead = null;
     }
 
-    private readonly record struct ReadOutcome(ScanResult? Result, ExceptionDispatchInfo? Error);
+    private readonly record struct ReadOutcome<T>(bool Started, T? Result, ExceptionDispatchInfo? Error);
 
     private sealed class ScanWait(TimeSpan budget, CancellationToken requester, IProgress<ScanProgress>? target)
         : IProgress<ScanProgress>
@@ -136,10 +166,6 @@ public sealed class WindowsScanner : IReadOnlyScanner
             if (observer is not null && !IsStopped())
                 observer.Report(value);
         }
-
-        internal ScanResult Interruption() => requester.IsCancellationRequested
-            ? Stop(ScanStatus.Cancelled, SkipReason.Cancelled)
-            : Stop(ScanStatus.Partial, SkipReason.ElapsedLimit);
 
         internal ScanResult Stop(ScanStatus status, SkipReason reason)
         {
@@ -184,15 +210,18 @@ public sealed class WindowsScanner : IReadOnlyScanner
     }
 }
 
+internal sealed record ScopedTraversal(EffectiveScanPolicy Policy, Action RequireCurrent, Action<ScanPath, WindowsNode> VerifyRoot,
+    Action BeforeTraversal, Action BeforeEntryOpen);
+
 internal sealed partial class ScanOperation(ScanRequest request, ScanProtectionContext? context, TimeProvider clock,
-    Func<bool> isStopped, IProgress<ScanProgress> progress)
+    Func<bool> isStopped, IProgress<ScanProgress> progress, ScopedTraversal? scoped = null)
 {
     private readonly long started = clock.GetTimestamp();
     private readonly List<CleanItem> items = [];
     private readonly Dictionary<SkipReason, int> omissions = [];
     private readonly HashSet<FileIdentity> published = [];
     private readonly HashSet<FileIdentity> traversedRoots = [];
-    private readonly Dictionary<string, Guid> volumes = new(StringComparer.OrdinalIgnoreCase);
+    private ScanEnvironment environment = null!;
     private int visited;
     private long bytes;
     private ScanStatus status = ScanStatus.Complete;
@@ -205,15 +234,24 @@ internal sealed partial class ScanOperation(ScanRequest request, ScanProtectionC
         try
         {
             Checkpoint();
-            if (Configure())
+            environment = new(context, Checkpoint);
+            var policy = scoped?.Policy ?? environment.LoadPolicy(request.Settings, request.Mode);
+            catalog = policy.Catalog;
+            rule = catalog.For(request.Mode);
+            protection = policy.Protection;
+            foreach (var path in ParseRoots().OrderBy(path => path.Parts.Length))
             {
-                foreach (var path in ParseRoots().OrderBy(path => path.Parts.Length))
-                {
-                    Checkpoint();
-                    ScanRoot(path);
-                }
                 Checkpoint();
+                ScanRoot(path);
             }
+            Checkpoint();
+        }
+        catch (ScanPolicyException ex)
+        {
+            status = ScanStatus.Refused;
+            Record(ex.Reason);
+            if (ex.Detail is { } detail && detail != ex.Reason)
+                Record(detail);
         }
         catch (StopScan ex)
         {
@@ -222,78 +260,8 @@ internal sealed partial class ScanOperation(ScanRequest request, ScanProtectionC
         }
 
         var final = ProgressSnapshot();
-        progress.Report(final);
+        ReportProgress(final);
         return new(status, [.. items], omissions.ToImmutableDictionary(), final, bytes);
-    }
-
-    private bool Configure()
-    {
-        if (!OperatingSystem.IsWindows())
-            return Refuse(SkipReason.UnsupportedVolume);
-
-        try
-        {
-            catalog = ScanCatalog.Factory;
-            rule = catalog.For(request.Mode);
-        }
-        catch (Exception ex) when (ex is JsonException or IOException)
-        {
-            return Refuse(SkipReason.CatalogUnavailable);
-        }
-
-        ScanProtectionContext host;
-        try { host = context ?? ScanProtectionContext.Resolve(Checkpoint); }
-        catch (Exception ex) when (ex is ScanIoException or ArgumentException or IOException or UnauthorizedAccessException or SecurityException)
-        {
-            return Refuse(SkipReason.ProtectionUnavailable, IoReason(ex));
-        }
-
-        ScanSettings stored;
-        try { stored = LoadSettings(host.SettingsFile); }
-        catch (Exception ex) when (ex is ScanIoException or JsonException)
-        {
-            return Refuse(SkipReason.SettingsUnavailable, IoReason(ex));
-        }
-
-        var supplied = request.Settings ?? ScanSettings.Default;
-        if (stored.DisabledRuleIds.Contains(rule.Id) || supplied.DisabledRuleIds.Contains(rule.Id))
-            return Refuse(SkipReason.RuleDisabled);
-        try
-        {
-            protection = new(host, stored.ProtectedPaths.Concat(supplied.ProtectedPaths), ResolveVolume, Checkpoint);
-        }
-        catch (ScanIoException ex)
-        {
-            return Refuse(SkipReason.ProtectionUnavailable, ex.Reason);
-        }
-        return true;
-    }
-
-    private ScanSettings LoadSettings(ScanPath? path)
-    {
-        if (path is not { } settings)
-            return ScanSettings.Default;
-        try
-        {
-            using var file = NodeChain.Open(settings, ResolveVolume(settings.Drive), Checkpoint);
-            var raw = file.Leaf.ReadStableBytes(65_536, Checkpoint);
-            var json = raw.AsSpan();
-            if (json.StartsWith(new byte[] { 0xEF, 0xBB, 0xBF }))
-                json = json[3..];
-            return ScanSettings.Parse(json);
-        }
-        catch (ScanIoException ex) when (ex.NotFound)
-        {
-            return ScanSettings.Default;
-        }
-    }
-
-    private Guid ResolveVolume(string drive)
-    {
-        Checkpoint();
-        if (!volumes.TryGetValue(drive, out var volume))
-            volumes.Add(drive, volume = Native.ResolveVolume(drive));
-        return volume;
     }
 
     private IEnumerable<ScanPath> ParseRoots()
@@ -302,7 +270,11 @@ internal sealed partial class ScanOperation(ScanRequest request, ScanProtectionC
         {
             Checkpoint();
             if (!ScanPath.TryParse(root, allowVolume: false, out var path))
+            {
+                if (scoped is not null)
+                    throw new ScopeStaleException();
                 Record(SkipReason.InvalidRoot);
+            }
             else
                 yield return path;
         }
@@ -312,30 +284,8 @@ internal sealed partial class ScanOperation(ScanRequest request, ScanProtectionC
     {
         try
         {
-            var volume = ResolveVolume(path.Drive);
-            if (protection.CheckRoot(new(volume, path.Parts), request.Mode) is { } rejected)
-            {
-                Record(rejected);
-                return;
-            }
-
-            using var chain = NodeChain.Open(path, volume, Checkpoint);
+            using var chain = OpenScanRoot(path);
             var root = chain.Leaf;
-            if (!root.Directory)
-            {
-                Record(SkipReason.InvalidRoot);
-                return;
-            }
-            if (chain.Nodes.Any(node => protection.IsHiddenScanComponent(node, request.Mode)))
-            {
-                Record(SkipReason.UnsafeFile);
-                return;
-            }
-            if (protection.CheckRoot(new(volume, root.FullPath[3..].Split('\\')), request.Mode) is { } resolvedRejected)
-            {
-                Record(resolvedRejected);
-                return;
-            }
             if (chain.Nodes.Any(n => traversedRoots.Contains(n.Identity)))
             {
                 Record(SkipReason.DuplicateRoot);
@@ -346,6 +296,7 @@ internal sealed partial class ScanOperation(ScanRequest request, ScanProtectionC
 
             using var git = OpenRootGit(root);
             traversedRoots.Add(root.Identity);
+            scoped?.BeforeTraversal();
             if (request.Mode == CleanMode.General)
             {
                 WalkTemporary(root);
@@ -358,13 +309,40 @@ internal sealed partial class ScanOperation(ScanRequest request, ScanProtectionC
             {
                 WalkDevelopment(root, git);
             }
-            root.GuardChain();
-            if (Native.ResolveVolume(path.Drive) != volume)
-                Record(SkipReason.ObjectChanged);
+            try
+            {
+                ScopedCheckpoint();
+                root.GuardChain();
+                ScopedCheckpoint();
+                if (Native.ResolveVolume(path.Drive) != root.Identity.VolumeId)
+                    throw new ScanIoException(SkipReason.ObjectChanged);
+            }
+            catch (ScanIoException) when (scoped is not null) { throw new ScopeStaleException(); }
         }
         catch (ScanIoException ex)
         {
             Record(ex.Reason);
+        }
+    }
+
+    private NodeChain OpenScanRoot(ScanPath path)
+    {
+        NodeChain? chain = null;
+        try
+        {
+            chain = environment.OpenRoot(path, protection, [request.Mode]);
+            scoped?.VerifyRoot(path, chain.Leaf);
+            return chain;
+        }
+        catch (ScanIoException) when (scoped is not null)
+        {
+            chain?.Dispose();
+            throw new ScopeStaleException();
+        }
+        catch
+        {
+            chain?.Dispose();
+            throw;
         }
     }
 
@@ -396,11 +374,13 @@ internal sealed partial class ScanOperation(ScanRequest request, ScanProtectionC
         WindowsNode? metadata = null;
         try
         {
+            ScopedCheckpoint();
             metadata = LocalGitIndex.Probe(root);
             if (metadata is null)
                 return null;
             if (request.Mode == CleanMode.General || !metadata.Directory)
                 throw new ScanIoException(SkipReason.GitUnverified);
+            ScopedCheckpoint();
             var index = LocalGitIndex.Read(root, metadata, Checkpoint);
             metadata = null; // ownership transferred to index
             return index;
@@ -482,6 +462,7 @@ internal sealed partial class ScanOperation(ScanRequest request, ScanProtectionC
             if (HasUnexpectedGit(parent))
                 return;
 
+        ScopedCheckpoint();
         node.RequireUnnamedStream();
         VerifyObservation(node);
         Publish(node, CandidateKind.StaleUserTemporaryFile, SnapshotOf(node, extra: null), null);
@@ -495,8 +476,10 @@ internal sealed partial class ScanOperation(ScanRequest request, ScanProtectionC
         return true;
     }
 
-    private static WindowsNode OpenObserved(WindowsNode directory, DirectoryEntry entry)
+    private WindowsNode OpenObserved(WindowsNode directory, DirectoryEntry entry)
     {
+        ScopedCheckpoint();
+        scoped?.BeforeEntryOpen();
         var node = directory.Open(entry.Name, entry.Id, exactName: true);
         if (node.Directory == entry.Directory)
             return node;
@@ -504,30 +487,16 @@ internal sealed partial class ScanOperation(ScanRequest request, ScanProtectionC
         throw new ScanIoException(SkipReason.ObjectChanged);
     }
 
-    private static void VerifyObservation(WindowsNode node)
+    private void VerifyObservation(WindowsNode node)
     {
+        ScopedCheckpoint();
         node.GuardChain();
+        ScopedCheckpoint();
         if (node.ReadStamp() != node.Initial)
             throw new ScanIoException(SkipReason.ObjectChanged);
+        ScopedCheckpoint();
         if (Native.ResolveVolume(node.FullPath[..3]) != node.Identity.VolumeId)
             throw new ScanIoException(SkipReason.ObjectChanged);
-    }
-
-    private static SkipReason? IoReason(Exception exception) => exception switch
-    {
-        ScanIoException io => io.Reason,
-        UnauthorizedAccessException or SecurityException => SkipReason.AccessDenied,
-        IOException => SkipReason.ObjectUnavailable,
-        _ => null
-    };
-
-    private bool Refuse(SkipReason reason, SkipReason? cause = null)
-    {
-        status = ScanStatus.Refused;
-        Record(reason);
-        if (cause is { } detail && detail != reason)
-            Record(detail);
-        return false;
     }
 
     private void Record(SkipReason reason)
@@ -543,8 +512,15 @@ internal sealed partial class ScanOperation(ScanRequest request, ScanProtectionC
     {
         if (isStopped())
             throw new StopScan(SkipReason.Cancelled);
+        scoped?.RequireCurrent();
         if (clock.GetElapsedTime(started) >= request.Limits.MaxElapsed)
             throw new StopScan(SkipReason.ElapsedLimit);
+    }
+
+    private void ScopedCheckpoint()
+    {
+        if (scoped is not null)
+            Checkpoint();
     }
 
     private void AdvanceEntry()
@@ -554,7 +530,7 @@ internal sealed partial class ScanOperation(ScanRequest request, ScanProtectionC
             throw new StopScan(SkipReason.EntryLimit);
         visited++;
         if ((visited & 63) == 0)
-            progress.Report(ProgressSnapshot());
+            ReportProgress(ProgressSnapshot());
     }
 
     private void Publish(WindowsNode node, CandidateKind kind, string snapshot, SkipReason? inspectionReason)
@@ -571,8 +547,12 @@ internal sealed partial class ScanOperation(ScanRequest request, ScanProtectionC
         items.Add(new(node.FullPath, rule, kind, node.Identity, node.Initial.Size,
             node.Initial.LastWriteUtc, snapshot, inspectionReason));
         bytes = node.Initial.Size > long.MaxValue - bytes ? long.MaxValue : bytes + node.Initial.Size;
-        progress.Report(ProgressSnapshot());
+        if (scoped is null)
+            progress.Report(ProgressSnapshot());
     }
+
+    private void ReportProgress(ScanProgress snapshot) =>
+        progress.Report(scoped is null ? snapshot : snapshot with { CandidatesFound = 0 });
 
     private ScanProgress ProgressSnapshot() => new(visited, items.Count, clock.GetElapsedTime(started));
 
