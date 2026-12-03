@@ -149,7 +149,8 @@
                              AutomationProperties.Name="Análisis en curso"
                              Visibility="{Binding IsScanning, Converter={StaticResource BooleanToVisibility}}" />
                 <TextBlock Margin="0,0,0,4" VerticalAlignment="Center" Text="{Binding ProgressText}"
-                           AutomationProperties.AutomationId="InspectionProgress" />
+                           AutomationProperties.AutomationId="InspectionProgress"
+                           Visibility="{Binding IsScanning, Converter={StaticResource BooleanToVisibility}}" />
             </WrapPanel>
             <TextBlock Margin="0,0,0,2" Text="{Binding StatusText}" TextWrapping="Wrap" FontWeight="SemiBold"
                        AutomationProperties.AutomationId="InspectionStatus" />
@@ -214,6 +215,7 @@
             <DataGrid.Columns>
                 <DataGridTextColumn Header="Marca" Binding="{Binding MarkText}" Width="85" CanUserSort="False" />
                 <DataGridTextColumn Header="Nombre" Binding="{Binding Name}" Width="150" CanUserSort="False" />
+                <DataGridTextColumn Header="Tipo" Binding="{Binding ItemType}" Width="155" CanUserSort="False" />
                 <DataGridTextColumn Header="Ruta completa" Binding="{Binding FullPath}" Width="300" CanUserSort="False" />
                 <DataGridTextColumn Header="Regla" Binding="{Binding RuleId}" Width="135" CanUserSort="False" />
                 <DataGridTextColumn Header="Motivo" Binding="{Binding Reason}" Width="270" CanUserSort="False" />
@@ -223,6 +225,7 @@
                                     Binding="{Binding EstimatedBytes, StringFormat=N0}" />
                 <DataGridTextColumn Header="Modificación UTC" Binding="{Binding LastWriteText}" Width="144" CanUserSort="False" />
                 <DataGridTextColumn Header="Papelera" Binding="{Binding RecyclingText}" Width="110" CanUserSort="False" />
+                <DataGridTextColumn Header="Eliminar permanentemente" Binding="{Binding PermanentDeleteText}" Width="200" CanUserSort="False" />
                 <DataGridTextColumn Header="Simulación" Binding="{Binding EligibilityText}" Width="235" CanUserSort="False" />
             </DataGrid.Columns>
         </DataGrid>
@@ -231,22 +234,44 @@
             <WrapPanel>
                 <Button Content="_Simular" Command="{Binding SimulateCommand}"
                         AutomationProperties.AutomationId="InspectionSimulate" />
+                <Button Content="Mover a Papelera" IsEnabled="False"
+                        AutomationProperties.AutomationId="InspectionRecycleUnavailable"
+                        AutomationProperties.HelpText="No se ha verificado un traslado seguro." />
+                <Button Content="Eliminar permanentemente" IsEnabled="False"
+                        AutomationProperties.AutomationId="InspectionPermanentDeleteUnavailable"
+                        AutomationProperties.HelpText="No se ha verificado un borrado seguro." />
                 <TextBlock Margin="0,0,0,4" VerticalAlignment="Center" FontWeight="SemiBold"
                            Text="Solo simulación. No se moverán ni se borrarán archivos." />
             </WrapPanel>
             <TextBlock Text="{Binding SimulationText}" TextWrapping="Wrap"
                        AutomationProperties.AutomationId="InspectionPreviewSummary" />
         </StackPanel>
-        <DataGrid Grid.Row="6" ItemsSource="{Binding Preview.Entries}" CanUserSortColumns="False"
-                  AutomationProperties.AutomationId="InspectionPreview"
-                  AutomationProperties.Name="Detalle completo de la simulación">
-            <DataGrid.Columns>
-                <DataGridTextColumn Header="Nombre" Binding="{Binding Name}" Width="150" />
-                <DataGridTextColumn Header="Ruta completa" Binding="{Binding FullPath}" Width="300" />
-                <DataGridTextColumn Header="Resultado" Binding="{Binding Outcome}" Width="300" />
-                <DataGridTextColumn Header="Bytes lógicos" Binding="{Binding EstimatedBytes, StringFormat=N0}" Width="112" />
-                <DataGridTextColumn Header="Papelera" Binding="{Binding RecyclingText}" Width="110" />
-            </DataGrid.Columns>
-        </DataGrid>
+        <TabControl Grid.Row="6">
+            <TabItem Header="Selección marcada">
+                <DataGrid ItemsSource="{Binding ActionRows}" CanUserSortColumns="False"
+                          AutomationProperties.Name="Disponibilidad de acciones para toda la selección marcada, incluidas las filas ocultas">
+                    <DataGrid.Columns>
+                        <DataGridTextColumn Header="Ruta completa" Binding="{Binding FullPath}" Width="260" />
+                        <DataGridTextColumn Header="Simular" Binding="{Binding EligibilityText}" Width="165" />
+                        <DataGridTextColumn Header="Mover a Papelera" Binding="{Binding RecyclingText}" Width="240" />
+                        <DataGridTextColumn Header="Eliminar permanentemente" Binding="{Binding PermanentDeleteText}" Width="240" />
+                    </DataGrid.Columns>
+                </DataGrid>
+            </TabItem>
+            <TabItem Header="Detalle de simulación">
+                <DataGrid ItemsSource="{Binding Preview.Entries}" CanUserSortColumns="False"
+                          AutomationProperties.AutomationId="InspectionPreview"
+                          AutomationProperties.Name="Detalle completo de la simulación">
+                    <DataGrid.Columns>
+                        <DataGridTextColumn Header="Nombre" Binding="{Binding Name}" Width="150" />
+                        <DataGridTextColumn Header="Ruta completa" Binding="{Binding FullPath}" Width="300" />
+                        <DataGridTextColumn Header="Resultado" Binding="{Binding Outcome}" Width="300" />
+                        <DataGridTextColumn Header="Bytes lógicos" Binding="{Binding EstimatedBytes, StringFormat=N0}" Width="112" />
+                        <DataGridTextColumn Header="Mover a Papelera" Binding="{Binding RecyclingText}" Width="240" />
+                        <DataGridTextColumn Header="Eliminar permanentemente" Binding="{Binding PermanentDeleteText}" Width="240" />
+                    </DataGrid.Columns>
+                </DataGrid>
+            </TabItem>
+        </TabControl>
     </Grid>
 </UserControl>

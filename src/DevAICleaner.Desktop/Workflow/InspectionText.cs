@@ -10,7 +10,8 @@ internal static class InspectionText
     {
         "dotnet" => "Artefactos .NET",
         "userTemp" => "Temporales de usuario",
-        _ => "Categoría desconocida"
+        "unknown" => "Categoría desconocida",
+        _ => key
     };
 
     internal static string Risk(RiskLevel risk) => risk switch
@@ -56,6 +57,7 @@ internal static class InspectionText
         SkipReason.TraversalCapacity => "Límite de recorrido",
         SkipReason.OplockUnavailable => "No se pudo asegurar una lectura estable",
         SkipReason.ArtifactProvenanceUnverified => "Procedencia del artefacto no verificada",
+        SkipReason.CustomRuleInspection => "Coincidencia de una regla personalizada; solo inspección",
         SkipReason.ScanBusy => "El escáner sigue cerrando una lectura anterior; inténtelo más tarde",
         _ => "Motivo no disponible"
     };

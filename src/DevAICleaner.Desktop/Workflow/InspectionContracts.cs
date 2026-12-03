@@ -12,8 +12,9 @@ internal sealed record InspectionObservation(string FullPath, string RuleId, str
     SkipReason? InspectionReason, bool RecyclingAvailable)
 {
     internal CleanItem? Original { get; init; }
+    internal bool IsDirectory => Original?.IsDirectory == true;
     internal bool IsTechnicalCandidate =>
-        Kind == CandidateKind.StaleUserTemporaryFile && RuleId == "user_temp_files" && InspectionReason is null;
+        !IsDirectory && Kind == CandidateKind.StaleUserTemporaryFile && RuleId == "user_temp_files" && InspectionReason is null;
 }
 
 internal sealed record InspectionResult(ScanStatus Status, ImmutableArray<InspectionObservation> Items,
@@ -59,19 +60,24 @@ internal sealed class InspectionRow(InspectionObservation observation, bool from
     internal bool CanMarkInBulk => CanMark && Risk == RiskLevel.Low;
 
     public string Name => Path.GetFileName(FullPath);
+    public string ItemType => Observation.IsDirectory ? "Carpeta · solo lectura" : "Archivo";
     public string FullPath => Observation.FullPath;
     public string RuleId => Observation.RuleId;
     public string Reason => Observation.InspectionReason is { } reason ? InspectionText.For(reason)
         : Observation.IsTechnicalCandidate ? "Archivo temporal de usuario; antigüedad comprobada."
         : "Solo para inspección; origen no verificado para este fin.";
-    internal string CategoryKey => InspectionText.CategoryKey(Observation.Category);
+    internal string CategoryKey => Observation.InspectionReason == SkipReason.CustomRuleInspection
+        ? Observation.Category : InspectionText.CategoryKey(Observation.Category);
     public string Category => InspectionText.Category(CategoryKey);
     public RiskLevel Risk => Observation.Risk;
     public string RiskText => InspectionText.Risk(Risk);
     public long EstimatedBytes => Observation.EstimatedBytes;
     public DateTimeOffset LastWriteTimeUtc => Observation.LastWriteTimeUtc.ToUniversalTime();
     public string LastWriteText => $"{LastWriteTimeUtc:yyyy-MM-dd HH:mm} UTC";
-    public string RecyclingText => Observation.RecyclingAvailable ? "Disponible según el escáner" : "No disponible";
+    public string RecyclingText => "No disponible: no se ha verificado un traslado seguro." + ActionRestriction;
+    public string PermanentDeleteText => "No disponible: no se ha verificado un borrado seguro." + ActionRestriction;
+    private string ActionRestriction => Observation.InspectionReason is not null ? $" {Reason}."
+        : !CanMark ? $" {EligibilityText}" : "";
     public string EligibilityText => !fromCompleteScan ? "Solo inspección: análisis no completo."
         : inspectionOnlyScope ? "Solo inspección: alcance por unidad."
         : !Observation.IsTechnicalCandidate ? "Solo inspección."
@@ -118,5 +124,6 @@ internal sealed record SimulationEntry(string Name, string FullPath, long Estima
     public string Outcome => Exclusion is { } reason
         ? $"{(WasChecked ? "Excluido" : "Sin comprobar")}: {InspectionText.For(reason)}"
         : "Coincide con la observación";
-    public string RecyclingText => RecyclingAvailable ? "Disponible según el escáner" : "No disponible";
+    public string RecyclingText => "No disponible: no se ha verificado un traslado seguro.";
+    public string PermanentDeleteText => "No disponible: no se ha verificado un borrado seguro.";
 }

@@ -1,6 +1,7 @@
 using System.Collections.Immutable;
 using System.Security;
 using DevAICleaner.Core;
+using DevAICleaner.Core.RuleEditing;
 
 namespace DevAICleaner.Windows.Scanning;
 
@@ -24,11 +25,35 @@ public sealed partial class WindowsScanner
         : this(context, clock) => this.manualInventory = manualInventory;
 
     /// <summary>Checks inventory, protections, access and root identities; does not enumerate candidate files.</summary>
-    public Task<ManualScanPreparation> PrepareManualAsync(ManualScanRequest request, CancellationToken cancellationToken = default)
+    public Task<ManualScanPreparation> PrepareManualAsync(ManualScanRequest request, CancellationToken cancellationToken = default) =>
+        PrepareManualAsync(request, null, cancellationToken);
+
+    public Task<ManualScanPreparation> PrepareCatalogManualAsync(ManualScanRequest request, DetectionCatalog catalog,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentNullException.ThrowIfNull(catalog);
+        try
+        {
+            var session = request.Settings ?? ScanSettings.Default;
+            var settings = ScanSettings.FromRestrictions(
+                [.. session.DisabledRuleIds.Union(catalog.LegacyRestrictions.DisabledRuleIds, StringComparer.Ordinal)],
+                [.. session.ProtectedPaths.Union(catalog.ManualProtections.ProtectedPaths, StringComparer.OrdinalIgnoreCase)]);
+            var restricted = new ManualScanRequest(request.Mode, request.Scope, request.Selections, settings, request.Limits);
+            return PrepareManualAsync(restricted, catalog, cancellationToken);
+        }
+        catch (System.Text.Json.JsonException)
+        {
+            return Task.FromResult(new ManualScanPreparation(ScanStatus.Refused, [], null, SkipReason.SettingsUnavailable));
+        }
+    }
+
+    private Task<ManualScanPreparation> PrepareManualAsync(ManualScanRequest request, DetectionCatalog? catalog,
+        CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(request);
         var wait = ScopeWait(null, cancellationToken);
-        return ReadAsync(wait, cancellationToken, () => PrepareManual(request, wait), stop => stop switch
+        return ReadAsync(wait, cancellationToken, () => PrepareManual(request, catalog, wait), stop => stop switch
         {
             ReadStop.Cancelled => new(ScanStatus.Cancelled, [], null, SkipReason.Cancelled),
             ReadStop.Busy => new(ScanStatus.Refused, [], null, SkipReason.ScanBusy),
@@ -54,7 +79,7 @@ public sealed partial class WindowsScanner
                 progress?.Report(snapshot);
         }
         return ReadAsync(wait, cancellationToken, () => new ScanOperation(request, context, clock, wait.IsStopped, wait,
-            manual: new(prepared.Policy, prepared.Roots, prepared.Preview, Report)).Run(),
+            manual: new(prepared.Policy, prepared.Roots, prepared.Preview, Report, prepared.Catalog)).Run(),
             stop => stop switch
             {
                 ReadStop.Cancelled => wait.Stop(ScanStatus.Cancelled, SkipReason.Cancelled),
@@ -63,14 +88,34 @@ public sealed partial class WindowsScanner
             });
     }
 
-    private ManualScanPreparation PrepareManual(ManualScanRequest request, ScanWait wait)
+    public async Task<ScanRevalidation> RevalidateManualAsync(ManualScanPlan plan, CleanItem item,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(item);
+        if (plan is not PreparedManualScan { Request.Scope: ManualScopeKind.Folders } prepared ||
+            !ReferenceEquals(prepared.Owner, this))
+            return new(false, SkipReason.InvalidRoot);
+        if (item.IsDirectory || item.Kind != CandidateKind.StaleUserTemporaryFile || item.InspectionReason is not null)
+            return new(false, item.InspectionReason ?? SkipReason.OutsideRuleScope);
+        var result = await ScanManualAsync(plan, cancellationToken).ConfigureAwait(false);
+        if (result.Status == ScanStatus.Cancelled)
+            return new(false, SkipReason.Cancelled);
+        if (result.Status != ScanStatus.Complete)
+            return new(false, RevalidationOmission(result));
+        return result.Items.Any(current => current.Kind == item.Kind && current.Rule.Id == item.Rule.Id
+            && current.FullPath.Equals(item.FullPath, StringComparison.Ordinal)
+            && current.Identity == item.Identity && current.Snapshot == item.Snapshot)
+            ? new(true, null) : new(false, SkipReason.SnapshotChanged);
+    }
+
+    private ManualScanPreparation PrepareManual(ManualScanRequest request, DetectionCatalog? catalog, ScanWait wait)
     {
         void Check() => Checkpoint(wait);
         var environment = new ScanEnvironment(context, Check, scoped: true);
         try
         {
             Check();
-            var policy = environment.LoadPolicy(request.Settings, request.Mode);
+            var policy = environment.LoadPolicy(request.Settings, catalog is null ? request.Mode : null);
             var wholeComputer = request.Scope == ManualScopeKind.WholeComputer;
             var inventory = request.Scope switch
             {
@@ -155,7 +200,7 @@ public sealed partial class WindowsScanner
             if (accepted.Count == 0)
                 return new(ScanStatus.Refused, selections, null, selections.IsEmpty ? SkipReason.InvalidRoot : null);
             var partial = selections.Any(root => IsIncompleteSelection(root.Omission));
-            var plan = new PreparedManualScan(this, request, policy, accepted.ToImmutable(), selections);
+            var plan = new PreparedManualScan(this, request, policy, accepted.ToImmutable(), selections, catalog);
             return new(partial ? ScanStatus.Partial : ScanStatus.Complete, selections, plan);
         }
         catch (ScanPolicyException ex)
@@ -230,18 +275,19 @@ public sealed partial class WindowsScanner
         ? input : "—";
 
     private sealed class PreparedManualScan(WindowsScanner owner, ManualScanRequest request, EffectiveScanPolicy policy,
-        ImmutableArray<ManualSearchRoot> roots, ImmutableArray<ManualRootSelection> preview) : ManualScanPlan
+        ImmutableArray<ManualSearchRoot> roots, ImmutableArray<ManualRootSelection> preview, DetectionCatalog? catalog) : ManualScanPlan
     {
         internal WindowsScanner Owner { get; } = owner;
         internal ManualScanRequest Request { get; } = request;
         internal EffectiveScanPolicy Policy { get; } = policy;
         internal ImmutableArray<ManualSearchRoot> Roots { get; } = roots;
         internal ImmutableArray<ManualRootSelection> Preview { get; } = preview;
+        internal DetectionCatalog? Catalog { get; } = catalog;
     }
 }
 
 internal sealed record ManualTraversal(EffectiveScanPolicy Policy, ImmutableArray<ManualSearchRoot> Roots,
-    ImmutableArray<ManualRootSelection> Preview, Action<ManualScanProgress> Report);
+    ImmutableArray<ManualRootSelection> Preview, Action<ManualScanProgress> Report, DetectionCatalog? Catalog);
 internal sealed record ManualSearchRoot(string Label, ManualRootAnchor Source, CleanMode SourceMode, ManualRootAnchor Target);
 
 internal sealed record ManualRootAnchor(ScanPath Path, PhysicalPath Physical, FileIdentity Identity, long Created,

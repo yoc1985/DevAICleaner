@@ -184,6 +184,13 @@ internal sealed partial class AgentAccessService
         var returnedAt = clock.GetTimestamp();
         try
         {
+            if (checkPreferences is not null)
+            {
+                var freshness = await OnLive<Task<bool>?>(a, null, () => checkPreferences(a.Token), a.Token)
+                    .ConfigureAwait(false);
+                if (freshness is null || !await freshness.ConfigureAwait(false))
+                    return;
+            }
             await OnLive(a, false, () =>
             {
                 if (!ReferenceEquals(a.Job, job))

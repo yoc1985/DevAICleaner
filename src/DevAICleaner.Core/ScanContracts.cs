@@ -14,7 +14,7 @@ public enum SkipReason
     AccessDenied, ObjectUnavailable, ObjectChanged, UnsafeFile, UnsupportedTemporaryName, NotOldEnough,
     GitMetadata, GitUnverified, TrackedByGit, NestedRepository, MissingProjectContext, UnclassifiedArtifact,
     EntryLimit, CandidateLimit, ElapsedLimit, Cancelled, SnapshotChanged, IncompleteScan,
-    TraversalCapacity, OplockUnavailable, ArtifactProvenanceUnverified, ScanBusy
+    TraversalCapacity, OplockUnavailable, ArtifactProvenanceUnverified, ScanBusy, CustomRuleInspection
 }
 
 public sealed class ScanLimits
@@ -66,7 +66,8 @@ public readonly record struct FileIdentity(Guid VolumeId, ulong VolumeSerial, Gu
 public sealed class CleanItem
 {
     internal CleanItem(string fullPath, ScanRule rule, CandidateKind kind, FileIdentity identity,
-        long estimatedBytes, DateTimeOffset lastWriteTimeUtc, string snapshot, SkipReason? inspectionReason)
+        long estimatedBytes, DateTimeOffset lastWriteTimeUtc, string snapshot, SkipReason? inspectionReason,
+        bool isDirectory = false)
     {
         FullPath = fullPath;
         Rule = rule;
@@ -76,6 +77,7 @@ public sealed class CleanItem
         LastWriteTimeUtc = lastWriteTimeUtc;
         Snapshot = snapshot;
         InspectionReason = inspectionReason;
+        IsDirectory = isDirectory;
     }
 
     public string Name => Path.GetFileName(FullPath);
@@ -86,6 +88,7 @@ public sealed class CleanItem
     public long EstimatedBytes { get; }
     public DateTimeOffset LastWriteTimeUtc { get; }
     public SkipReason? InspectionReason { get; }
+    public bool IsDirectory { get; }
     public bool RecyclingAvailable => false;
     internal string Snapshot { get; }
 }

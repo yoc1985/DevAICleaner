@@ -20,6 +20,8 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
     private ImmutableArray<string> roots = [];
     private ScanSettings sessionSettings = ScanSettings.Default;
     private ScanRequest? completeRequest;
+    private ManualScanPlan? completePlan;
+    private InspectionPreferences? preferences;
     private long generation;
     private object? simulationRun;
     private object? folderRun;
@@ -34,6 +36,7 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
     private ImmutableArray<ScanOmission> omissions = [];
     private ImmutableArray<InspectionRow> visibleRows = [];
     private InspectionRow? focusedRow;
+    private long focusRevision;
     private string search = "";
     private string? category = "";
     private RiskLevel? riskFilter;
@@ -58,7 +61,7 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
         SelectVisibleCommand = new(SelectVisible, CanSelectVisible);
         ToggleFocusedCommand = new(ToggleFocused, CanToggleFocused);
         ClearSelectionCommand = new(ClearSelection, () => marks.Count != 0);
-        CopyFocusedCommand = new(CopyFocused, () => FocusedRow is not null);
+        CopyFocusedCommand = new(CopyFocusedAsync, CanCopyFocused);
         ProtectFocusedCommand = new(ProtectFocused, () => FocusedRow is not null);
     }
 
@@ -68,16 +71,16 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
     public RelayCommand SelectVisibleCommand { get; }
     public RelayCommand ToggleFocusedCommand { get; }
     public RelayCommand ClearSelectionCommand { get; }
-    public RelayCommand CopyFocusedCommand { get; }
+    public AsyncRelayCommand CopyFocusedCommand { get; }
     public AsyncRelayCommand OpenFolderCommand { get; }
     public RelayCommand ProtectFocusedCommand { get; }
 
     public IReadOnlyList<InspectionOption<CleanMode>> ModeChoices { get; } =
         [new(CleanMode.AiDev, "IA y desarrollo"), new(CleanMode.General, "Limpieza general")];
 
-    public IReadOnlyList<InspectionOption<string>> CategoryChoices { get; } =
-        [new("", "Todas"), .. new[] { "dotnet", "userTemp", "unknown" }
-            .Select(key => new InspectionOption<string>(key, InspectionText.Category(key)))];
+    public IReadOnlyList<InspectionOption<string>> CategoryChoices =>
+        [new("", "Todas"), .. new[] { "dotnet", "userTemp", "unknown" }.Concat(rows.Select(row => row.CategoryKey))
+            .Distinct(StringComparer.Ordinal).Select(key => new InspectionOption<string>(key, InspectionText.Category(key)))];
 
     public IReadOnlyList<InspectionOption<RiskLevel?>> RiskChoices { get; } =
         [new(null, "Todos"), new(RiskLevel.Low, "Bajo"), new(RiskLevel.Medium, "Medio"),
@@ -102,15 +105,29 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
 
     public string ModeGuide => (Mode, IsFolderScope) switch
     {
-        (CleanMode.General, true) => @"Seleccione carpetas concretas dentro de LocalAppData\Temp.",
-        (CleanMode.General, false) => @"Solo se buscará en LocalAppData\Temp del usuario actual; este alcance no permite actuar sobre archivos.",
-        (_, true) => "Seleccione carpetas de proyectos. Los artefactos .NET son solo para inspección.",
-        _ => "Solo inspección en unidades locales fijas compatibles. No se accede a otros perfiles."
+        (CleanMode.General, true) => @"Seleccione carpetas dentro de LocalAppData\Temp. Las reglas no amplían ese límite.",
+        (CleanMode.General, false) => @"Solo se buscará en LocalAppData\Temp del usuario actual; los resultados son de solo inspección.",
+        (_, true) => "Seleccione carpetas de proyectos. No se amplía la búsqueda a repositorios anidados ni al interior de obj.",
+        _ => "Solo inspección en unidades locales fijas compatibles. Se excluyen otros perfiles, repositorios anidados y el interior de obj."
     };
 
     public ImmutableArray<string> Roots => roots;
     public ImmutableArray<string> ProtectedPaths => sessionSettings.ProtectedPaths;
     internal ScanSettings SessionSettings => sessionSettings;
+    private bool PreferencesReady => preferences is null || preferences.Snapshot is not null;
+    private bool HasCompleteFolderObservation => completePlan is not null || completeRequest is not null;
+    private Task<bool> CheckPreferencesAsync(CancellationToken token) =>
+        preferences?.CheckAsync(token) ?? Task.FromResult(!token.IsCancellationRequested);
+
+    internal void BindPreferences(InspectionPreferences source)
+    {
+        preferences = source;
+        OnPreferencesChanged();
+    }
+
+    internal void OnPreferencesChanged() => ResetScope(PreferencesReady
+        ? "Preferencias verificadas. Revise el alcance y vuelva a analizar."
+        : "Resultados descartados. Cargue las preferencias en Rutas y reglas de búsqueda antes de continuar.");
 
     public string Search
     {
@@ -163,6 +180,7 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
             var next = !disposed && value is not null && visible.Contains(value) ? value : null;
             if (!SetProperty(ref focusedRow, next))
                 return;
+            ++focusRevision;
             InvalidateFolder();
             NotifyRowActions();
         }
@@ -171,6 +189,7 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
     public string FocusedMarkText => FocusedRow?.IsMarked == true ? "Quitar marca del elemento" : "Marcar elemento activo";
     public int SelectionCount => marks.Count;
     public int HiddenSelectionCount => marks.Count(row => !visible.Contains(row));
+    public ImmutableArray<InspectionRow> ActionRows => [.. rows.Where(marks.Contains)];
     public string SelectionText => $"Visibles: {VisibleRows.Length:N0} de {rows.Length:N0} · "
         + $"Marcados: {SelectionCount:N0} ({HiddenSelectionCount:N0} fuera del filtro)";
     public bool IsScanning
@@ -328,7 +347,8 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
         NotifySelection();
     }
 
-    private bool CanAnalyze() => !disposed && !IsScanning && (manualScanner is null ? !Roots.IsEmpty : prepared?.Plan is not null);
+    private bool CanAnalyze() => !disposed && PreferencesReady && !IsScanning &&
+        (manualScanner is null ? !Roots.IsEmpty : prepared?.Plan is not null);
 
     private async Task AnalyzeAsync(CancellationToken token)
     {
@@ -336,9 +356,7 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
             return;
         var plan = prepared?.Plan;
         var folderScope = IsFolderScope;
-        var request = folderScope ? new ScanRequest(Mode, plan is not null
-            ? prepared!.Roots.Where(root => root.SearchPath is not null).Select(root => root.SearchPath!)
-            : Roots, sessionSettings) : null;
+        var request = plan is null && folderScope ? new ScanRequest(Mode, Roots, sessionSettings) : null;
         var current = ++generation;
         IsScanning = true;
         cancelRequested = false;
@@ -353,6 +371,12 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
         var pump = PumpProgressAsync(current, mailbox, stopProgress.Token);
         try
         {
+            var ready = await CheckPreferencesAsync(token);
+            if (current != generation)
+                return;
+            token.ThrowIfCancellationRequested();
+            if (!ready)
+                return;
             InspectionResult result;
             if (plan is not null && manualScanner is not null)
             {
@@ -361,12 +385,15 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
             }
             else
                 result = await scanner.ScanAsync(request!, token, mailbox);
-            if (current != generation)
+            if (current != generation || (preferences is not null &&
+                (!await CheckPreferencesAsync(CancellationToken.None) || current != generation)))
                 return;
             var stopped = token.IsCancellationRequested || result.Status == ScanStatus.Cancelled;
             var complete = !stopped && result.Status == ScanStatus.Complete;
             completeRequest = complete ? request : null;
+            completePlan = complete && folderScope ? plan : null;
             rows = result.Items.Select(item => new InspectionRow(item, complete, inspectionOnlyScope: !folderScope)).ToImmutableArray();
+            OnPropertyChanged(nameof(CategoryChoices));
             var reported = result.Omissions;
             if (stopped && !reported.ContainsKey(SkipReason.Cancelled))
                 reported = reported.Add(SkipReason.Cancelled, 1);
@@ -471,7 +498,7 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
         }
     }
 
-    private bool CanSelectVisible() => completeRequest is not null && !IsScanning
+    private bool CanSelectVisible() => HasCompleteFolderObservation && !IsScanning
         && VisibleRows.Any(row => row.CanMarkInBulk && !row.IsMarked);
 
     private void SelectVisible()
@@ -485,7 +512,7 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
         NotifySelection();
     }
 
-    private bool CanToggleFocused() => !IsScanning && completeRequest is not null && FocusedRow?.CanMark == true;
+    private bool CanToggleFocused() => !IsScanning && HasCompleteFolderObservation && FocusedRow?.CanMark == true;
 
     private void ToggleFocused()
     {
@@ -514,14 +541,16 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
         marks.Clear();
     }
 
-    private bool CanSimulate() => !disposed && !IsScanning && completeRequest is not null
+    private bool CanSimulate() => !disposed && PreferencesReady && !IsScanning && HasCompleteFolderObservation
         && marks.Count != 0 && simulationRun is null && folderRun is null;
 
     private async Task SimulateAsync(CancellationToken token)
     {
-        if (!CanSimulate() || completeRequest is not { } request)
+        if (!CanSimulate())
             return;
+        var request = completeRequest;
         var selected = rows.Where(marks.Contains).Select(row => row.Observation).ToImmutableArray();
+        var plan = completePlan;
         var hiddenAtStart = HiddenSelectionCount;
         var current = generation;
         var owner = simulationRun = new object();
@@ -533,11 +562,13 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
         // U2 may read the entire request for each item. Limit the whole simulation as well,
         // and stop at systemic failures rather than queueing work behind a draining read.
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
-        budget.CancelAfter(request.Limits.MaxElapsed);
+        budget.CancelAfter((request?.Limits ?? ScanLimits.Default).MaxElapsed);
         var entries = ImmutableArray.CreateBuilder<SimulationEntry>(selected.Length);
         SkipReason? stop = null;
         try
         {
+            if (!await CheckPreferencesAsync(token) || !OwnsSimulation())
+                return;
             foreach (var observation in selected)
             {
                 if (!OwnsSimulation() || token.IsCancellationRequested)
@@ -551,7 +582,7 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
                 }
                 try
                 {
-                    var check = await scanner.RevalidateAsync(request, observation, budget.Token).WaitAsync(budget.Token);
+                    var check = await RevalidateAsync(request, plan, observation, budget.Token).WaitAsync(budget.Token);
                     if (!OwnsSimulation() || token.IsCancellationRequested)
                         return;
                     if (budget.IsCancellationRequested)
@@ -586,7 +617,7 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
                     Path.GetFileName(observation.FullPath), observation.FullPath, observation.EstimatedBytes,
                     observation.RecyclingAvailable, reason, wasChecked));
             }
-            if (OwnsSimulation() && !token.IsCancellationRequested)
+            if (OwnsSimulation() && !token.IsCancellationRequested && await CheckPreferencesAsync(token) && OwnsSimulation())
                 Preview = new(current, hiddenAtStart, stop is null, entries.MoveToImmutable());
         }
         finally
@@ -605,14 +636,25 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
     private static SkipReason? ExclusionFor(ScanRevalidation check) =>
         check.IsCurrent && check.Reason is null ? null : check.Reason ?? SkipReason.SnapshotChanged;
 
-    private bool CanOpenFolder() => !disposed && !IsScanning && completeRequest is not null
+    private Task<ScanRevalidation> RevalidateAsync(ScanRequest? request, ManualScanPlan? plan,
+        InspectionObservation observation, CancellationToken token) => (plan, request) switch
+        {
+            (not null, _) when manualScanner is not null && observation.Original is { } original =>
+                manualScanner.RevalidateManualAsync(plan, original, token),
+            (null, not null) => scanner.RevalidateAsync(request, observation, token),
+            _ => Task.FromResult(new ScanRevalidation(false, SkipReason.SnapshotChanged))
+        };
+
+    private bool CanOpenFolder() => !disposed && PreferencesReady && !IsScanning && HasCompleteFolderObservation
         && folderRun is null && simulationRun is null && FocusedRow?.Observation.IsTechnicalCandidate == true;
 
     private async Task OpenFolderAsync(CancellationToken token)
     {
-        if (!CanOpenFolder() || FocusedRow is not { } row || completeRequest is not { } request)
+        if (!CanOpenFolder() || FocusedRow is not { } row)
             return;
+        var request = completeRequest;
         var current = generation;
+        var plan = completePlan;
         var owner = folderRun = new object();
         OpenFolderCommand.NotifyCanExecuteChanged();
         SimulateCommand.NotifyCanExecuteChanged();
@@ -621,6 +663,8 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
         budget.CancelAfter(TimeSpan.FromSeconds(5));
         try
         {
+            if (!await CheckPreferencesAsync(budget.Token) || !OwnsOpen())
+                return;
             var canonical = ValidatePath(row.FullPath, allowVolume: false);
             if (!string.Equals(canonical, row.FullPath, StringComparison.OrdinalIgnoreCase)
                 || Path.GetDirectoryName(canonical) is not { Length: > 3 and < 260 } folder || folder.Contains(','))
@@ -628,7 +672,7 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
                 StatusText = "La ruta no es compatible con la apertura de carpetas.";
                 return;
             }
-            var check = await scanner.RevalidateAsync(request, row.Observation, budget.Token).WaitAsync(budget.Token);
+            var check = await RevalidateAsync(request, plan, row.Observation, budget.Token).WaitAsync(budget.Token);
             if (!OwnsOpen() || token.IsCancellationRequested)
                 return;
             var exclusion = budget.IsCancellationRequested ? SkipReason.ElapsedLimit : ExclusionFor(check);
@@ -637,6 +681,8 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
                 StatusText = $"No se abrió la carpeta. {InspectionText.For(reason)}.";
                 return;
             }
+            if (!await CheckPreferencesAsync(budget.Token) || !OwnsOpen())
+                return;
             paths.OpenFolder(folder);
             StatusText = "Carpeta solicitada al Explorador.";
         }
@@ -664,9 +710,16 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
             ReferenceEquals(row, FocusedRow);
     }
 
-    private void CopyFocused()
+    private bool CanCopyFocused() => !disposed && PreferencesReady && FocusedRow is not null;
+
+    private async Task CopyFocusedAsync()
     {
-        if (FocusedRow is not { } row)
+        if (!CanCopyFocused() || FocusedRow is not { } row)
+            return;
+        var current = generation;
+        var focus = focusRevision;
+        if (!await CheckPreferencesAsync(CancellationToken.None) || !CanCopyFocused() ||
+            current != generation || focus != focusRevision || !ReferenceEquals(row, FocusedRow))
             return;
         try
         {
@@ -719,6 +772,7 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
         OnPropertyChanged(nameof(SelectionCount));
         OnPropertyChanged(nameof(HiddenSelectionCount));
         OnPropertyChanged(nameof(SelectionText));
+        OnPropertyChanged(nameof(ActionRows));
         SelectVisibleCommand.NotifyCanExecuteChanged();
         ClearSelectionCommand.NotifyCanExecuteChanged();
         SimulateCommand.NotifyCanExecuteChanged();
@@ -752,9 +806,11 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
     private void ClearSnapshot()
     {
         completeRequest = null;
+        completePlan = null;
         InvalidateSimulation();
         ClearMarks();
         rows = [];
+        OnPropertyChanged(nameof(CategoryChoices));
         FocusedRow = null;
         Omissions = [];
         volumeProgress = null;
@@ -768,7 +824,7 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
     {
         if (disposed)
             return;
-        ResetScope("Área de inspección cerrada.");
         disposed = true;
+        ResetScope("Área de inspección cerrada.");
     }
 }

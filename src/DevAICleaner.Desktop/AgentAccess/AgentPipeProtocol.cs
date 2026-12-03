@@ -249,8 +249,23 @@ internal sealed partial class AgentAccessService
     {
         if (!IsLive(a) || a.Scope is null || token.IsCancellationRequested)
             return Task.FromResult(ScanScopeStatus.Cancelled);
-        try { return scanner.ValidateAsync(a.Scope, GetSettings(), token); }
-        catch (Exception) { return Task.FromResult(ScanScopeStatus.Stale); }
+        return checkPreferences is null ? Validate() : ValidateWithPreferencesAsync();
+
+        Task<ScanScopeStatus> Validate()
+        {
+            if (a.Scope is not { } scope || token.IsCancellationRequested)
+                return Task.FromResult(ScanScopeStatus.Cancelled);
+            try { return scanner.ValidateAsync(scope, GetSettings(), token); }
+            catch (Exception) { return Task.FromResult(ScanScopeStatus.Stale); }
+        }
+
+        async Task<ScanScopeStatus> ValidateWithPreferencesAsync()
+        {
+            if (!await checkPreferences(token))
+                return ScanScopeStatus.Stale;
+            var validation = await OnLive<Task<ScanScopeStatus>?>(a, null, Validate, token);
+            return validation is null ? ScanScopeStatus.Cancelled : await validation;
+        }
     }
 
     private sealed class RequestReadWindow(Stream pipe, TimeProvider clock) : Stream

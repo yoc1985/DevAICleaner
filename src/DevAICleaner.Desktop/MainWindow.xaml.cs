@@ -2,17 +2,20 @@ using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
 using DevAICleaner.Desktop.AgentAccess;
+using DevAICleaner.Desktop.RuleEditor;
 using DevAICleaner.Desktop.Workflow;
+using DevAICleaner.Windows.RuleEditing;
 using DevAICleaner.Windows.Scanning;
 
 namespace DevAICleaner.Desktop;
 
 public partial class MainWindow : Window
 {
-    public MainWindow()
+    public MainWindow() : this(new WindowsScanner(), DetectionCatalogStore.ForCurrentUser) { }
+
+    internal MainWindow(WindowsScanner scanner, Func<DetectionCatalogStore> createStore)
     {
         InitializeComponent();
-        var scanner = new WindowsScanner();
         var inspection = new InspectionView(scanner);
 
         if (inspection.DataContext is not InspectionViewModel model)
@@ -22,20 +25,28 @@ public partial class MainWindow : Window
             return;
         }
 
+        var editor = new RuleEditorView(createStore);
+        var preferences = new InspectionPreferences(createStore);
         var agent = new AgentAccessView(scanner, () =>
         {
             Dispatcher.VerifyAccess();
             if (!ReferenceEquals(inspection.DataContext, model))
                 throw new InvalidOperationException("Session protections are unavailable.");
-            return model.SessionSettings;
-        });
+            return preferences.AgentSettings(model.SessionSettings);
+        }, preferences.CheckAsync);
+        model.BindPreferences(preferences);
+        preferences.Changed += OnPreferencesChanged;
+        editor.PreferencesChanged += OnEditorPreferencesChanged;
         var tabs = new TabControl();
         var manualTab = new TabItem { Header = "_Inspección manual", Content = inspection };
         var agentTab = new TabItem { Header = "_Acceso de agente", Content = agent };
+        var editorTab = new TabItem { Header = "_Rutas y reglas de búsqueda", Content = editor };
+        AutomationProperties.SetAutomationId(editorTab, "RuleEditorTab");
         AutomationProperties.SetAutomationId(agentTab, "AgentAccessTab");
         AutomationProperties.SetHelpText(agentTab, "Cambiar de pestaña revoca el acceso del agente.");
         tabs.Items.Add(manualTab);
         tabs.Items.Add(agentTab);
+        tabs.Items.Add(editorTab);
         tabs.SelectedItem = agentTab;
         Content = tabs;
 
@@ -45,6 +56,9 @@ public partial class MainWindow : Window
         {
             model.PropertyChanged -= OnInspectionChanged;
             inspection.DataContextChanged -= OnInspectionContextChanged;
+            editor.PreferencesChanged -= OnEditorPreferencesChanged;
+            preferences.Changed -= OnPreferencesChanged;
+            preferences.Close();
             agent.Dispose();
             inspection.Dispose();
         };
@@ -57,5 +71,14 @@ public partial class MainWindow : Window
 
         void OnInspectionContextChanged(object sender, DependencyPropertyChangedEventArgs args) =>
             agent.InvalidateProtections();
+
+        void OnEditorPreferencesChanged(object? sender, RuleEditorPreferencesEventArgs args) =>
+            preferences.Update(args);
+
+        void OnPreferencesChanged()
+        {
+            agent.SetPreferencesAvailable(preferences.Snapshot is not null);
+            model.OnPreferencesChanged();
+        }
     }
 }
