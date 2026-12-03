@@ -39,7 +39,7 @@ internal sealed class InspectionScanner(IReadOnlyScanner scanner) : IInspectionS
         ? scanner.RevalidateAsync(request, original, token)
         : Task.FromResult(new ScanRevalidation(false, SkipReason.SnapshotChanged));
 
-    private static InspectionObservation Project(CleanItem item) => new(item.FullPath, item.Rule.Id,
+    internal static InspectionObservation Project(CleanItem item) => new(item.FullPath, item.Rule.Id,
         item.Rule.Category, item.Rule.Risk, item.Kind, item.Identity, item.EstimatedBytes, item.LastWriteTimeUtc,
         item.InspectionReason, item.RecyclingAvailable) { Original = item };
 }
@@ -50,11 +50,12 @@ internal interface IInspectionPathActions
     void OpenFolder(string folder);
 }
 
-internal sealed class InspectionRow(InspectionObservation observation, bool fromCompleteScan) : ObservableObject
+internal sealed class InspectionRow(InspectionObservation observation, bool fromCompleteScan, bool inspectionOnlyScope = false) : ObservableObject
 {
     private bool isMarked;
     internal InspectionObservation Observation { get; } = observation;
-    internal bool CanMark => fromCompleteScan && Observation.IsTechnicalCandidate && Risk is RiskLevel.Low or RiskLevel.Medium;
+    internal bool CanMark => fromCompleteScan && !inspectionOnlyScope && Observation.IsTechnicalCandidate
+        && Risk is RiskLevel.Low or RiskLevel.Medium;
     internal bool CanMarkInBulk => CanMark && Risk == RiskLevel.Low;
 
     public string Name => Path.GetFileName(FullPath);
@@ -72,6 +73,7 @@ internal sealed class InspectionRow(InspectionObservation observation, bool from
     public string LastWriteText => $"{LastWriteTimeUtc:yyyy-MM-dd HH:mm} UTC";
     public string RecyclingText => Observation.RecyclingAvailable ? "Disponible según el escáner" : "No disponible";
     public string EligibilityText => !fromCompleteScan ? "Solo inspección: análisis no completo."
+        : inspectionOnlyScope ? "Solo inspección: alcance por unidad."
         : !Observation.IsTechnicalCandidate ? "Solo inspección."
         : Risk == RiskLevel.Low ? "Se puede simular."
         : Risk == RiskLevel.Medium ? "Riesgo medio: marque individualmente."

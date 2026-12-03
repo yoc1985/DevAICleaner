@@ -58,43 +58,62 @@
                 <ColumnDefinition Width="*" />
             </Grid.ColumnDefinitions>
             <GroupBox Header="Alcance del análisis" Padding="6" Margin="0,0,8,4">
-                <Grid>
-                    <Grid.RowDefinitions>
-                        <RowDefinition Height="Auto" />
-                        <RowDefinition Height="Auto" />
-                        <RowDefinition Height="Auto" />
-                        <RowDefinition Height="Auto" />
-                    </Grid.RowDefinitions>
-                    <StackPanel Orientation="Horizontal">
+                <StackPanel>
+                    <WrapPanel>
                         <Label Content="_Modo:" Target="{Binding ElementName=ModePicker}" />
                         <ComboBox x:Name="ModePicker" MinWidth="165" VerticalAlignment="Center"
                                   AutomationProperties.AutomationId="InspectionMode"
                                   AutomationProperties.Name="Modo de análisis"
-                                  ItemsSource="{Binding ModeChoices}" DisplayMemberPath="Label"
-                                  SelectedValuePath="Value" SelectedValue="{Binding Mode, Mode=TwoWay}" />
-                    </StackPanel>
-                    <TextBlock Grid.Row="1" Text="{Binding ModeGuide}" TextWrapping="Wrap" />
-                    <ListBox x:Name="RootList" Grid.Row="2" Height="56" Margin="0,4"
-                             AutomationProperties.AutomationId="InspectionRoots"
-                             AutomationProperties.Name="Carpetas autorizadas"
-                             ScrollViewer.HorizontalScrollBarVisibility="Auto" ItemsSource="{Binding Roots}" />
-                    <WrapPanel Grid.Row="3">
-                        <Button Content="Agregar _carpetas…" Click="AddRoots_Click"
-                                AutomationProperties.AutomationId="InspectionAddRoots" />
-                        <Button Content="Quitar raíz activa" Click="RemoveRoot_Click"
-                                AutomationProperties.AutomationId="InspectionRemoveRoot">
-                            <Button.Style>
-                                <Style TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
-                                    <Style.Triggers>
-                                        <DataTrigger Binding="{Binding SelectedItem, ElementName=RootList}" Value="{x:Null}">
-                                            <Setter Property="IsEnabled" Value="False" />
-                                        </DataTrigger>
-                                    </Style.Triggers>
-                                </Style>
-                            </Button.Style>
-                        </Button>
+                                   ItemsSource="{Binding ModeChoices}" DisplayMemberPath="Label"
+                                   SelectedValuePath="Value" SelectedValue="{Binding Mode, Mode=TwoWay}" />
+                        <Label Content="_Buscar en:" Target="{Binding ElementName=ScopePicker}"
+                               Visibility="{Binding CanChooseScope, Converter={StaticResource BooleanToVisibility}}" />
+                        <ComboBox x:Name="ScopePicker" MinWidth="115" VerticalAlignment="Center"
+                                  AutomationProperties.AutomationId="InspectionScopeKind"
+                                  AutomationProperties.Name="Alcance de búsqueda"
+                                  Visibility="{Binding CanChooseScope, Converter={StaticResource BooleanToVisibility}}"
+                                  ItemsSource="{Binding ScopeChoices}" DisplayMemberPath="Label"
+                                  SelectedValuePath="Value" SelectedValue="{Binding ScopeKind, Mode=TwoWay}" />
                     </WrapPanel>
-                </Grid>
+                    <TextBlock Text="{Binding ModeGuide}" TextWrapping="Wrap" />
+                    <StackPanel Visibility="{Binding IsFolderScope, Converter={StaticResource BooleanToVisibility}}">
+                        <ListBox x:Name="RootList" Height="56" Margin="0,4"
+                                 AutomationProperties.AutomationId="InspectionRoots"
+                                 AutomationProperties.Name="Carpetas elegidas"
+                                 ScrollViewer.HorizontalScrollBarVisibility="Auto" ItemsSource="{Binding Roots}" />
+                        <WrapPanel>
+                            <Button Content="Agregar _carpetas…" Click="AddRoots_Click"
+                                    AutomationProperties.AutomationId="InspectionAddRoots" />
+                            <Button Content="Quitar raíz activa" Click="RemoveRoot_Click"
+                                    AutomationProperties.AutomationId="InspectionRemoveRoot">
+                                <Button.Style>
+                                    <Style TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding SelectedItem, ElementName=RootList}" Value="{x:Null}">
+                                                <Setter Property="IsEnabled" Value="False" />
+                                            </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </Button.Style>
+                            </Button>
+                        </WrapPanel>
+                    </StackPanel>
+                    <StackPanel Visibility="{Binding IsVolumeScope, Converter={StaticResource BooleanToVisibility}}">
+                        <Label Content="_Unidades (por ejemplo: C:\; D:\)" Target="{Binding ElementName=VolumeInput}" />
+                        <TextBox x:Name="VolumeInput" MaxLength="512"
+                                 AutomationProperties.AutomationId="InspectionVolumeInput"
+                                 AutomationProperties.Name="Letras de unidad separadas por punto y coma"
+                                 Text="{Binding VolumeInput, UpdateSourceTrigger=PropertyChanged}" />
+                    </StackPanel>
+                    <StackPanel Visibility="{Binding CanChooseScope, Converter={StaticResource BooleanToVisibility}}">
+                        <Button Content="_Revisar alcance" HorizontalAlignment="Left"
+                                Command="{Binding PrepareScopeCommand}" AutomationProperties.AutomationId="InspectionPreviewScope" />
+                        <ListBox MaxHeight="66" ItemsSource="{Binding EffectiveScope}"
+                                 AutomationProperties.AutomationId="InspectionEffectiveScope"
+                                 AutomationProperties.Name="Alcance verificado y omisiones"
+                                 ScrollViewer.HorizontalScrollBarVisibility="Auto" />
+                    </StackPanel>
+                </StackPanel>
             </GroupBox>
             <GroupBox Grid.Column="1" Header="Protecciones adicionales (esta sesión)" Padding="6" Margin="0,0,0,4">
                 <Grid>

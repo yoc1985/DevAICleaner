@@ -268,7 +268,8 @@ internal sealed class WindowsNode : IDisposable
     {
         if (((FileAttributes)attributes & FileAttributes.ReparsePoint) != 0)
             throw new ScanIoException(SkipReason.ReparsePoint);
-        // A pinned volume directory can carry the System bit. It is never a scan root or an item.
+        // A pinned volume directory can carry the System bit. Only a verified manual plan
+        // may traverse that root; the directory itself is never a candidate.
         var mask = Parent is null || metadataOnly ? UnsafeAttributes & ~FileAttributes.System : UnsafeAttributes;
         if (((FileAttributes)attributes & mask) != 0)
             throw new ScanIoException(SkipReason.UnsafeFile);

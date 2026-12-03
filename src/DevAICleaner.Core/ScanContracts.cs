@@ -92,6 +92,37 @@ public sealed class CleanItem
 
 public readonly record struct ScanProgress(int EntriesVisited, int CandidatesFound, TimeSpan Elapsed);
 
+public enum ManualScopeKind { Folders, Volumes, WholeComputer }
+
+/// <summary>Local inspection only. Selections are folders or DOS volume roots, never agent grants.</summary>
+public sealed class ManualScanRequest
+{
+    public ManualScanRequest(CleanMode mode, ManualScopeKind scope, IEnumerable<string>? selections = null,
+        ScanSettings? settings = null, ScanLimits? limits = null)
+    {
+        if (!Enum.IsDefined(mode))
+            throw new ArgumentOutOfRangeException(nameof(mode));
+        if (!Enum.IsDefined(scope))
+            throw new ArgumentOutOfRangeException(nameof(scope));
+        Selections = selections is null ? [] : [.. selections.Take(129)];
+        if (scope == ManualScopeKind.WholeComputer ? !Selections.IsEmpty : Selections.Length is 0 or > 128)
+            throw new ArgumentException("Supply 1–128 explicit selections, or none for the whole computer.", nameof(selections));
+        Mode = mode;
+        Scope = scope;
+        Settings = settings;
+        Limits = limits ?? ScanLimits.Default;
+    }
+
+    public CleanMode Mode { get; }
+    public ManualScopeKind Scope { get; }
+    public ImmutableArray<string> Selections { get; }
+    public ScanSettings? Settings { get; }
+    public ScanLimits Limits { get; }
+}
+
+public readonly record struct ManualRootSelection(string Selection, string? SearchPath, SkipReason? Omission);
+public readonly record struct ManualScanProgress(ScanProgress Totals, string? Selection, int RootIndex, int RootCount);
+
 public sealed class ScanResult
 {
     internal ScanResult(ScanStatus status, ImmutableArray<CleanItem> items, ImmutableDictionary<SkipReason, int> omissions,

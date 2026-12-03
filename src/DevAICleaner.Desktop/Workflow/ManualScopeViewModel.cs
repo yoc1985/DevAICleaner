@@ -1,0 +1,133 @@
+using System.Collections.Immutable;
+using CommunityToolkit.Mvvm.Input;
+using DevAICleaner.Core;
+using DevAICleaner.Windows.Scanning;
+
+namespace DevAICleaner.Desktop.Workflow;
+
+internal sealed partial class InspectionViewModel
+{
+    private readonly WindowsScanner? manualScanner;
+    private ManualScopeKind scopeKind;
+    private string volumeInput = "";
+    private ManualScanPreparation? prepared;
+    private bool preparing;
+    private string? volumeProgress;
+
+    public AsyncRelayCommand PrepareScopeCommand { get; }
+    public bool CanChooseScope => manualScanner is not null;
+    public bool IsFolderScope => ScopeKind == ManualScopeKind.Folders;
+    public bool IsVolumeScope => ScopeKind == ManualScopeKind.Volumes;
+
+    public IReadOnlyList<InspectionOption<ManualScopeKind>> ScopeChoices { get; } =
+        [new(ManualScopeKind.Folders, "Carpetas"), new(ManualScopeKind.Volumes, "Unidades"),
+            new(ManualScopeKind.WholeComputer, "Toda la PC")];
+
+    public ManualScopeKind ScopeKind
+    {
+        get => scopeKind;
+        set
+        {
+            if (disposed || !CanChooseScope || !Enum.IsDefined(value) || scopeKind == value)
+                return;
+            scopeKind = value;
+            roots = [];
+            volumeInput = "";
+            ResetScope("Alcance cambiado. Revíselo antes de analizar.");
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(Roots));
+            OnPropertyChanged(nameof(VolumeInput));
+            OnPropertyChanged(nameof(IsFolderScope));
+            OnPropertyChanged(nameof(IsVolumeScope));
+            OnPropertyChanged(nameof(ModeGuide));
+        }
+    }
+
+    public string VolumeInput
+    {
+        get => volumeInput;
+        set
+        {
+            if (disposed || !IsVolumeScope || !SetProperty(ref volumeInput, value ?? ""))
+                return;
+            ResetScope("Unidades actualizadas. Revise el alcance antes de analizar.");
+        }
+    }
+
+    public ImmutableArray<string> EffectiveScope => prepared is null ? [] :
+        [.. prepared.Roots.Select(root => root.Omission is { } omission
+            ? $"{root.Selection} — omitida: {InspectionText.For(omission)}"
+            : root.Selection.Equals(root.SearchPath, StringComparison.OrdinalIgnoreCase)
+                ? root.Selection : $"{root.Selection} → {root.SearchPath}")];
+
+    private string[] VolumeSelections() => VolumeInput.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+    private bool CanPrepareScope() => !disposed && CanChooseScope && !IsScanning && !preparing &&
+        (IsFolderScope ? !Roots.IsEmpty : !IsVolumeScope || VolumeSelections().Length is > 0 and <= 128);
+
+    private async Task PrepareScopeAsync(CancellationToken token)
+    {
+        if (!CanPrepareScope() || manualScanner is null)
+            return;
+        var current = ++generation;
+        var request = new ManualScanRequest(Mode, ScopeKind, IsFolderScope ? Roots : IsVolumeScope ? VolumeSelections() : null,
+            sessionSettings);
+        preparing = true;
+        prepared = null;
+        ClearSnapshot();
+        NotifyEffectiveScope();
+        StatusText = "Verificando el alcance, sin buscar archivos…";
+        try
+        {
+            var preview = await manualScanner.PrepareManualAsync(request, token);
+            if (current != generation || token.IsCancellationRequested)
+                return;
+            prepared = preview;
+            StatusText = preview.Status switch
+            {
+                ScanStatus.Complete => "Alcance verificado. Pulse Analizar para iniciar la inspección.",
+                ScanStatus.Partial => "Alcance con omisiones. Revise la lista antes de analizar.",
+                _ when preview.Failure is { } reason => $"{InspectionText.For(reason)}.",
+                _ => "No hay carpetas o unidades que se puedan inspeccionar en este alcance."
+            };
+        }
+        catch (Exception)
+        {
+            if (current == generation)
+                StatusText = "No se pudo verificar el alcance. No se inició ningún análisis.";
+        }
+        finally
+        {
+            if (current == generation)
+            {
+                preparing = false;
+                NotifyEffectiveScope();
+            }
+        }
+    }
+
+    private void InvalidateManualScope()
+    {
+        if (preparing)
+        {
+            preparing = false;
+            PrepareScopeCommand.Cancel();
+        }
+        prepared = null;
+        NotifyEffectiveScope();
+    }
+
+    private void NotifyEffectiveScope()
+    {
+        OnPropertyChanged(nameof(EffectiveScope));
+        PrepareScopeCommand.NotifyCanExecuteChanged();
+        AnalyzeCommand.NotifyCanExecuteChanged();
+    }
+
+    private void SetVolumeProgress(ManualScanProgress value)
+    {
+        volumeProgress = value is { Selection: not null, RootCount: > 0 }
+            ? $"Unidad {value.RootIndex:N0}/{value.RootCount:N0}: {value.Selection}" : null;
+        Progress = value.Totals;
+        OnPropertyChanged(nameof(ProgressText));
+    }
+}

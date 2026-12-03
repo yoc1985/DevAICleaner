@@ -81,14 +81,17 @@ internal sealed class ScanEnvironment(ScanProtectionContext? context, Action che
         }
     }
 
-    internal NodeChain OpenRoot(ScanPath path, ProtectionPolicy protection, ImmutableArray<CleanMode> modes)
+    internal NodeChain OpenRoot(ScanPath path, ProtectionPolicy protection, ImmutableArray<CleanMode> modes,
+        FileIdentity? expectedVolumeRoot = null)
     {
         var volume = ResolveVolume(path.Drive);
+        if (expectedVolumeRoot is { } expected && volume != expected.VolumeId)
+            throw new ScanIoException(SkipReason.ObjectChanged);
         foreach (var mode in modes)
             if (protection.CheckRoot(new(volume, path.Parts), mode) is { } rejected)
                 throw new ScanIoException(rejected);
 
-        var chain = NodeChain.Open(path, volume, checkpoint);
+        var chain = NodeChain.Open(path, volume, checkpoint, expectedVolumeRoot);
         try
         {
             var root = chain.Leaf;
@@ -98,7 +101,7 @@ internal sealed class ScanEnvironment(ScanProtectionContext? context, Action che
             {
                 if (chain.Nodes.Any(node => protection.IsHiddenScanComponent(node, mode)))
                     throw new ScanIoException(SkipReason.UnsafeFile);
-                if (protection.CheckRoot(new(volume, root.FullPath[3..].Split('\\')), mode) is { } rejected)
+                if (protection.CheckRoot(PhysicalPath.Of(root), mode) is { } rejected)
                     throw new ScanIoException(rejected);
             }
             return chain;

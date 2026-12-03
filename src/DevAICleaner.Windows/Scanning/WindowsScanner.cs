@@ -214,7 +214,7 @@ internal sealed record ScopedTraversal(EffectiveScanPolicy Policy, Action Requir
     Action BeforeTraversal, Action BeforeEntryOpen);
 
 internal sealed partial class ScanOperation(ScanRequest request, ScanProtectionContext? context, TimeProvider clock,
-    Func<bool> isStopped, IProgress<ScanProgress> progress, ScopedTraversal? scoped = null)
+    Func<bool> isStopped, IProgress<ScanProgress> progress, ScopedTraversal? scoped = null, ManualTraversal? manual = null)
 {
     private readonly long started = clock.GetTimestamp();
     private readonly List<CleanItem> items = [];
@@ -223,11 +223,14 @@ internal sealed partial class ScanOperation(ScanRequest request, ScanProtectionC
     private readonly HashSet<FileIdentity> traversedRoots = [];
     private ScanEnvironment environment = null!;
     private int visited;
+    private int candidatesAccepted;
     private long bytes;
     private ScanStatus status = ScanStatus.Complete;
     private ScanCatalog catalog = null!;
     private ScanRule rule = null!;
     private ProtectionPolicy protection = null!;
+    private ManualSearchRoot? activeManualRoot;
+    private int manualRootIndex;
 
     internal ScanResult Run()
     {
@@ -239,11 +242,14 @@ internal sealed partial class ScanOperation(ScanRequest request, ScanProtectionC
             catalog = policy.Catalog;
             rule = catalog.For(request.Mode);
             protection = policy.Protection;
-            foreach (var path in ParseRoots().OrderBy(path => path.Parts.Length))
-            {
-                Checkpoint();
-                ScanRoot(path);
-            }
+            if (manual is not null)
+                RunManualRoots(manual, policy);
+            else
+                foreach (var path in ParseRoots().OrderBy(path => path.Parts.Length))
+                {
+                    Checkpoint();
+                    ScanRoot(path);
+                }
             Checkpoint();
         }
         catch (ScanPolicyException ex)
@@ -259,9 +265,55 @@ internal sealed partial class ScanOperation(ScanRequest request, ScanProtectionC
             status = ex.Reason == SkipReason.Cancelled ? ScanStatus.Cancelled : ScanStatus.Partial;
         }
 
+        if (manual is not null)
+        {
+            // Some roots may have lost their observations. Recompute rather than subtract
+            // from a potentially saturated running estimate.
+            bytes = 0;
+            foreach (var item in items)
+                bytes += Math.Min(item.EstimatedBytes, long.MaxValue - bytes);
+        }
         var final = ProgressSnapshot();
         ReportProgress(final);
         return new(status, [.. items], omissions.ToImmutableDictionary(), final, bytes);
+    }
+
+    private void RunManualRoots(ManualTraversal traversal, EffectiveScanPolicy policy)
+    {
+        if (!traversal.Policy.SameAs(policy))
+            throw new ScanPolicyException(SkipReason.ProtectionUnavailable);
+        foreach (var selection in traversal.Preview)
+            if (selection.Omission is { } omission)
+            {
+                Record(omission);
+                if (WindowsScanner.IsIncompleteSelection(omission))
+                    status = ScanStatus.Partial;
+            }
+
+        var inspected = new List<ManualSegment>(traversal.Roots.Length);
+        foreach (var root in traversal.Roots)
+        {
+            Checkpoint();
+            activeManualRoot = root;
+            manualRootIndex++;
+            ReportProgress(ProgressSnapshot());
+            var first = items.Count;
+            try
+            {
+                if (ScanRoot(root.Target.Path))
+                    inspected.Add(new(root, first, items.Count - first));
+            }
+            catch (StopScan ex) when (ex.Reason is SkipReason.EntryLimit or SkipReason.CandidateLimit)
+            {
+                // Stop enumeration globally, but still validate observed roots within the
+                // remaining time budget before publishing the partial result.
+                inspected.Add(new(root, first, items.Count - first));
+                Record(ex.Reason);
+                status = ScanStatus.Partial;
+                break;
+            }
+        }
+        RecheckManualRoots(inspected);
     }
 
     private IEnumerable<ScanPath> ParseRoots()
@@ -280,19 +332,21 @@ internal sealed partial class ScanOperation(ScanRequest request, ScanProtectionC
         }
     }
 
-    private void ScanRoot(ScanPath path)
+    private bool ScanRoot(ScanPath path)
     {
+        var firstItem = items.Count;
         try
         {
+            using var source = OpenDistinctManualSource(activeManualRoot);
             using var chain = OpenScanRoot(path);
             var root = chain.Leaf;
             if (chain.Nodes.Any(n => traversedRoots.Contains(n.Identity)))
             {
                 Record(SkipReason.DuplicateRoot);
-                return;
+                return true;
             }
             if (!CheckGitAncestors(chain))
-                return;
+                return true;
 
             using var git = OpenRootGit(root);
             traversedRoots.Add(root.Identity);
@@ -314,19 +368,85 @@ internal sealed partial class ScanOperation(ScanRequest request, ScanProtectionC
                 ScopedCheckpoint();
                 root.GuardChain();
                 ScopedCheckpoint();
-                if (Native.ResolveVolume(path.Drive) != root.Identity.VolumeId)
+                if (activeManualRoot is { } prepared)
+                {
+                    prepared.Target.Match(root, Checkpoint);
+                    if (source is not null)
+                        prepared.Source.Match(source.Leaf, Checkpoint);
+                }
+                else if (Native.ResolveVolume(path.Drive) != root.Identity.VolumeId)
                     throw new ScanIoException(SkipReason.ObjectChanged);
             }
             catch (ScanIoException) when (scoped is not null) { throw new ScopeStaleException(); }
+            return true;
         }
         catch (ScanIoException ex)
         {
+            if (activeManualRoot is not null)
+            {
+                for (var index = firstItem; index < items.Count; index++)
+                    published.Remove(items[index].Identity);
+                items.RemoveRange(firstItem, items.Count - firstItem);
+                status = ScanStatus.Partial;
+            }
             Record(ex.Reason);
+            return false;
+        }
+    }
+
+    private readonly record struct ManualSegment(ManualSearchRoot Root, int Start, int Count);
+
+    private void RecheckManualRoots(List<ManualSegment> inspected)
+    {
+        // Check roots again before publication, not just at the end of each turn. Work backwards
+        // so removing a stale volume's rows cannot invalidate the remaining segment offsets.
+        for (var index = inspected.Count - 1; index >= 0; index--)
+        {
+            Checkpoint();
+            var segment = inspected[index];
+            try
+            {
+                using var source = OpenDistinctManualSource(segment.Root);
+                using var target = OpenManualAnchor(segment.Root.Target, request.Mode);
+            }
+            catch (ScanIoException ex)
+            {
+                items.RemoveRange(segment.Start, segment.Count);
+                Record(ex.Reason);
+                status = ScanStatus.Partial;
+            }
+        }
+    }
+
+    private NodeChain? OpenDistinctManualSource(ManualSearchRoot? root) =>
+        root is not null && !ReferenceEquals(root.Source, root.Target)
+            ? OpenManualAnchor(root.Source, root.SourceMode) : null;
+
+    private NodeChain OpenManualAnchor(ManualRootAnchor anchor, CleanMode mode)
+    {
+        NodeChain? chain = null;
+        try
+        {
+            chain = ManualRootAnchor.Open(environment, protection, anchor.Path, mode, Checkpoint, anchor.VolumeRoot);
+            anchor.Match(chain.Leaf, Checkpoint);
+            return chain;
+        }
+        catch (ScanIoException)
+        {
+            chain?.Dispose();
+            throw new ScanIoException(SkipReason.ObjectChanged);
+        }
+        catch
+        {
+            chain?.Dispose();
+            throw;
         }
     }
 
     private NodeChain OpenScanRoot(ScanPath path)
     {
+        if (activeManualRoot is { } root)
+            return OpenManualAnchor(root.Target, request.Mode);
         NodeChain? chain = null;
         try
         {
@@ -519,7 +639,7 @@ internal sealed partial class ScanOperation(ScanRequest request, ScanProtectionC
 
     private void ScopedCheckpoint()
     {
-        if (scoped is not null)
+        if (scoped is not null || manual is not null)
             Checkpoint();
     }
 
@@ -541,18 +661,24 @@ internal sealed partial class ScanOperation(ScanRequest request, ScanProtectionC
             Record(SkipReason.DuplicateObject);
             return;
         }
-        if (items.Count >= request.Limits.MaxCandidates)
+        if (candidatesAccepted >= request.Limits.MaxCandidates)
             throw new StopScan(SkipReason.CandidateLimit);
+        candidatesAccepted++;
         published.Add(node.Identity);
         items.Add(new(node.FullPath, rule, kind, node.Identity, node.Initial.Size,
             node.Initial.LastWriteUtc, snapshot, inspectionReason));
         bytes = node.Initial.Size > long.MaxValue - bytes ? long.MaxValue : bytes + node.Initial.Size;
         if (scoped is null)
-            progress.Report(ProgressSnapshot());
+            ReportProgress(ProgressSnapshot());
     }
 
-    private void ReportProgress(ScanProgress snapshot) =>
-        progress.Report(scoped is null ? snapshot : snapshot with { CandidatesFound = 0 });
+    private void ReportProgress(ScanProgress snapshot)
+    {
+        if (manual is not null)
+            manual.Report(new(snapshot, activeManualRoot?.Label, manualRootIndex, manual.Roots.Length));
+        else
+            progress.Report(scoped is null ? snapshot : snapshot with { CandidatesFound = 0 });
+    }
 
     private ScanProgress ProgressSnapshot() => new(visited, items.Count, clock.GetElapsedTime(started));
 
