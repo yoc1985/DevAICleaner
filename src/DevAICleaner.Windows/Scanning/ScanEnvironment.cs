@@ -47,14 +47,7 @@ internal sealed class ScanEnvironment(ScanProtectionContext? context, Action che
             throw new ScanPolicyException(SkipReason.CatalogUnavailable);
         }
 
-        ScopedCheckpoint();
-        ScanProtectionContext host;
-        try { host = context ?? ScanProtectionContext.Resolve(checkpoint); }
-        catch (Exception ex) when (ex is ScanIoException or ArgumentException or IOException
-            or UnauthorizedAccessException or SecurityException)
-        {
-            throw new ScanPolicyException(SkipReason.ProtectionUnavailable, IoReason(ex));
-        }
+        var host = ResolveHost();
 
         ScopedCheckpoint();
         ScanSettings stored;
@@ -78,6 +71,17 @@ internal sealed class ScanEnvironment(ScanProtectionContext? context, Action che
         catch (ScanIoException ex)
         {
             throw new ScanPolicyException(SkipReason.ProtectionUnavailable, ex.Reason);
+        }
+    }
+
+    internal ScanProtectionContext ResolveHost()
+    {
+        ScopedCheckpoint();
+        try { return context ?? ScanProtectionContext.Resolve(checkpoint); }
+        catch (Exception ex) when (ex is ScanIoException or ArgumentException or IOException
+            or UnauthorizedAccessException or SecurityException)
+        {
+            throw new ScanPolicyException(SkipReason.ProtectionUnavailable, IoReason(ex));
         }
     }
 
