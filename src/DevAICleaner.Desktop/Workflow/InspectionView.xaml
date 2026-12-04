@@ -283,8 +283,9 @@
                 <StackPanel Grid.Column="1" Margin="0,0,12,0"
                             Visibility="{Binding CanReviewRecycle, Converter={StaticResource BooleanToVisibility}, FallbackValue=Collapsed}">
                     <Button Content="Mover a Papelera…" Command="{Binding RecycleCommand}" HorizontalAlignment="Left"
-                            IsDefault="False" AutomationProperties.AutomationId="InspectionRecycle" />
-                    <TextBlock TextWrapping="Wrap" Text="Revise todos los archivos marcados antes de moverlos a la Papelera." />
+                            IsDefault="False" AutomationProperties.AutomationId="InspectionRecycle"
+                            AutomationProperties.HelpText="Abre una confirmación con las rutas completas de todos los archivos marcados." />
+                    <TextBlock TextWrapping="Wrap" Text="Revise la selección marcada. No elimina permanentemente." />
                 </StackPanel>
                 <StackPanel Grid.Column="2"
                             Visibility="{Binding CanReviewPermanentDelete, Converter={StaticResource BooleanToVisibility}, FallbackValue=Collapsed}">

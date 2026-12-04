@@ -11,7 +11,7 @@ internal interface IManualCleanupOperation
     string? ReviewRefusal(ManualScanPlan plan, CleanItem item);
 
     // Revalidate this original observation against current native policy/identity.
-    // Use the one-shot dispatcher gate to initiate the actual commit, not to reserve it.
+    // Use the one-shot dispatcher gate at the actual commit boundary, not to reserve it.
     // Complete only after the operation settles, even if the UI requests a stop.
     Task<CleanupFileResult> ExecuteAsync(ManualScanPlan plan, CleanItem item, CleanupItemAdmission admission);
 }
@@ -24,7 +24,8 @@ internal sealed class CleanupItemAdmission(CancellationToken cancellationToken, 
 {
     internal CancellationToken CancellationToken { get; } = cancellationToken;
 
-    // Invoke only the actual synchronous disposition on the inspection dispatcher.
+    // The dispatcher turn either invokes synchronous permanent disposition, or
+    // authorizes S_OK from the immediate Shell PreDeleteItem callback on its own STA.
     // This is not a reservation. Validation and settlement stay in ExecuteAsync.
     internal bool TryCommit(Action disposition) => commit(disposition);
 }
