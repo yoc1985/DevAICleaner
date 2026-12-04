@@ -12,15 +12,23 @@ namespace DevAICleaner.Desktop;
 
 public partial class MainWindow : Window
 {
-    public MainWindow() : this(new WindowsScanner(), DetectionCatalogStore.ForCurrentUser, testPresenter: null) { }
+    public MainWindow() : this(new WindowsScanner(), DetectionCatalogStore.ForCurrentUser,
+        testPresenter: null, includeRecycle: true) { }
 
     internal static MainWindow CreateForPermanentCleanupFixture(ScanProtectionContext fixture,
         Func<DetectionCatalogStore> createStore, Func<CleanupReviewBinding, bool> testPresenter) =>
-        new(WindowsScanner.CreateIsolatedPermanentScanner(fixture, TimeProvider.System), createStore, testPresenter);
+        new(WindowsScanner.CreateIsolatedPermanentScanner(fixture, TimeProvider.System), createStore,
+            testPresenter, includeRecycle: false);
+
+    internal static MainWindow CreateForRecycleCleanupFixture(ScanProtectionContext fixture,
+        Func<DetectionCatalogStore> createStore, Func<CleanupReviewBinding, bool> testPresenter) =>
+        new(WindowsScanner.CreateIsolatedPermanentScanner(fixture, TimeProvider.System), createStore,
+            testPresenter, includeRecycle: true);
 
     private MainWindow(WindowsScanner scanner, Func<DetectionCatalogStore> createStore,
-        Func<CleanupReviewBinding, bool>? testPresenter)
-        : this(scanner, createStore, source => new InspectionView(source, recycle: null,
+        Func<CleanupReviewBinding, bool>? testPresenter, bool includeRecycle)
+        : this(scanner, createStore, source => new InspectionView(source,
+            recycle: includeRecycle ? new RecycleCleanupOperation(source) : null,
             permanentDelete: new PermanentCleanupOperation(source), testPresenter)) { }
 
     internal MainWindow(WindowsScanner scanner, Func<DetectionCatalogStore> createStore)
