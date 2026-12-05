@@ -188,6 +188,52 @@ Los puntos de integración compartidos pertenecen al orquestador. C5 es dueño d
 
 **Pendiente:** revisión interactiva de la versión integrada con F5, foco y navegación por teclado, alto contraste y emparejamiento/revocación con un cliente local real. No se verificó un escaneo de toda la máquina real. Para habilitar C2–C4 queda pendiente demostrar las garantías descritas arriba; ninguna acción destructiva está habilitada y el diálogo de borrado permanente no forma parte de la versión integrada. No hubo elevación, limpieza de datos reales, push, PR ni publicación.
 
+## Diagnóstico y selección manual ampliada
+
+**Base:** `main` local limpio en `9d34045`. Las acciones manuales existentes siguen rigiéndose por [Limpieza real](PLAN-limpieza-real.md). Este plan no registra su aceptación interactiva ni abre la fase MCP.
+
+### Objetivo y aprobación del propietario (literal, 2026-12-05 UTC)
+
+> vamos a mejorar el proyecto. tienes permiso. el objetivo es que el usuario o el mcp tenga la flexibilidad de borrar la basura y el ia slop, y dentro de los discos y proyectos liberar espacio. cuando apruebe las rutas por defecto y ademas lo que seleccione.
+> - la app debe ser un borrador seguro con libertad para que el usuario pueda elelgir todo lo que quiera
+
+Tras la propuesta de diagnóstico, selección explícita de archivos individuales no protegidos y MCP que solicita sin ejecutar:
+
+> tienes mi permiso total. eres mi orquestador y actua con propiedad. me voy a acostar y te dejo a cargo del desarrollo. adelanta y manana nos vemos
+
+### Especificaciones
+
+- **S1 — Diagnóstico sin autoridad.** Resumir el último análisis de Unidades o Toda la PC, en su modo y alcance efectivos: General solo inspecciona el temporal verificado; IA y desarrollo no ejecuta una segunda búsqueda de temporales. Conservar raíces y omisiones, incluso sin hallazgos. Mostrar solo resultados completos o parciales de la generación vigente, no afectados por filtros; limpiar el resumen cuando se invalide el análisis. Distinguir temporales, artefactos `.NET obj`, coincidencias personalizadas y otros hallazgos por tipo, regla y motivo observados, no por nombres ni por categorías editables. Agrupar por familia y carpeta contenedora observada, sin afirmar identidad de proyecto ni procedencia. Deduplicar por identidad antes de agrupar, ordenar por bytes lógicos de archivos con desempate estable y no contar carpetas como el tamaño de su contenido. No prometen espacio recuperable ni indican elegibilidad para una acción.
+- **S2 — Revisión por carpeta.** Desde un temporal de fábrica observado, «Revisar para limpiar» propone únicamente su carpeta contenedora inmediata en General → Carpetas y deja el flujo en **Revisar alcance**, sin lanzar el análisis. Solo una nueva revisión de alcance y un nuevo análisis completo conforme a la política vigente producen candidatos marcables. No reutilizar resultados, marcas ni confirmaciones del análisis amplio. Un hallazgo válido que sobreviva a un análisis parcial puede iniciar esta transición; no inferir por las omisiones agregadas por qué es parcial. Resultados cancelados, obsoletos, no verificables o de otras reglas no pueden iniciarla.
+- **S3 — Rutas aprobadas.** Proponer rutas de fábrica desactivadas para la ampliación y permitir aprobar, desactivar o agregar carpetas acotadas en unidades locales fijas compatibles: no raíces de volumen, aliases, montajes sin validar, perfiles de terceros ni rutas protegidas. Mantener el comportamiento vigente del temporal verificado. Separar las rutas aprobadas de la detección y de las concesiones MCP. Validar al cargar y usar; un fallo no amplía el alcance. Una revocación invalida el diagnóstico y las selecciones afectados. La aprobación autoriza buscar, no actuar.
+- **S4 — Dos vías manuales.** Mantener detección recomendada por regla de fábrica, y añadir una selección explícita de archivos individuales no protegidos en carpetas aprobadas aunque no coincidan con reglas. La segunda vía no se presenta como recomendación ni se mezcla con la selección masiva de bajo riesgo. Nunca declarar un archivo descartable por haber sido generado por IA. Rechazar código versionado, estado Git no comprobable, archivos protegidos, rutas ambiguas, reparse/enlaces, vínculos múltiples, objetos cambiados y permisos insuficientes. Conservar el lote exacto, la revisión por acción, la confirmación local con cancelar por defecto, el informe por archivo y el rechazo de ruta larga para Papelera. No borrar carpetas ni árboles implícitos. Si falta evidencia verificable para una clase, conservarla en solo inspección.
+- **S5 — Cobertura con evidencia.** Ampliar recomendaciones herramienta por herramienta: validar raíz, versión/contexto, regenerabilidad y exclusiones; demostrar con fixtures positivos y negativos antes de habilitar una acción. Priorizar salidas y cachés de desarrollo antes de almacenes de agentes. Nunca incluir sesiones, credenciales, configuraciones, modelos ni datos del usuario por coincidencia de nombre. El catálogo editable sigue siendo detección, no permiso.
+- **S6 — MCP posterior.** Mantener congelado el flujo nuevo hasta que el propietario acepte explícitamente Papelera y borrado en la app. Aplicar después el diseño de [solicitud MCP](PLAN-limpieza-real.md#solicitud-mcp-y-resolución-local-solo-tras-aceptación-manual): concesión revocable de carpetas por acción, solicitud acotada y con vencimiento, confirmación local exacta y sin autoridad destructiva en el cliente. No comparte las rutas manuales ni habilita selección libre para un agente.
+
+### Unidades de trabajo
+
+| Unidad | Depende de | Mapa de propiedad | Criterio de aceptación |
+|---|---|---|---|
+| DG1 — Resumen observable | — | `Desktop/Workflow/InspectionDiagnostics.cs` (nuevo), `InspectionViewModel.cs`, `InspectionView.xaml`; `Desktop.Tests/InspectionDiagnosticsTests.cs` | Resultado completo/parcial, agrupación estable, bytes estimados, omisiones, texto de disponibilidad y filas no marcables; nuevos resultados no reutilizan el resumen anterior. |
+| DG2 — Revisar carpeta | DG1 | `Desktop/Workflow/InspectionFolderReview.cs` (nuevo), `ManualScopeViewModel.cs`; `Desktop.Tests/InspectionFolderReviewTests.cs` | Composición secuencial del botón tras DG1; cambia alcance y prepara la carpeta comprobable, invalida el análisis anterior y no muta ni arrastra selecciones. |
+| DG3 — Aprobación de rutas | DG1 | `Core/ApprovedRoots/`, `Windows/ApprovedRoots/`, `Scan.Tests/ApprovedRoots/`; composición posterior con `Desktop` | Aprobación explícita, persistencia versionada, revocación, protección por identidad y rechazo al fallar la lectura. |
+| DG4 — Selección manual y ejecución | DG2, DG3 | `Core/Cleanup/`, `Windows/Scanning/WindowsManual*.cs`, `Windows/Scanning/WindowsCleanupAdmission.cs`, `Desktop/Cleanup/`, `Desktop/Workflow/InspectionCleanup.cs`; pruebas dedicadas | Dividir admisión, ejecución y composición. Probar un archivo no recomendado que se marca a mano y negativas de Git, simultaneidad, identidad, ruta protegida y caída de Papelera. Verificar rutas normales y largas por acción. |
+| DG5 — Catálogo ampliado | DG3; DG4 para actuar | `Core/RuleEditing/`, `Windows/Scanning/DevelopmentScan.cs`, `Windows/Scanning/CustomDetection.cs`, `Scan.Tests/ToolCatalog/` | Evidencia y pruebas aisladas por herramienta y versión. No convertir coincidencias genéricas, archivos versionados o estado incierto en sugerencias de borrado. |
+| DG6 — Solicitudes MCP | Aceptación manual explícita, no satisfecha | `Mcp.Contracts/`, `Mcp/`, `Desktop/AgentAccess/`; pruebas de contrato y concesión | Rechazo de alcance no compartido, expiración y revocación; no hay mutación sin confirmación local de la acción y los archivos exactos. |
+
+Las rutas de la tabla son relativas a los proyectos `src/DevAICleaner.*` y `tests/DevAICleaner.*`. La composición compartida se asigna secuencialmente. Cada unidad entrega pruebas con datos sintéticos, evidencia RED/GREEN y revisión independiente cuando toca la política, el consentimiento o la ejecución. Los resultados se integran solo en `main` local. No usar datos reales, elevar privilegios, publicar ni habilitar MCP en esta etapa.
+
+### Revisión del diseño
+
+- La crítica independiente de `9d34045` exigió precisar tres límites de DG1: alcance de un solo modo, evidencia disponible por observación y vigencia por generación. S1 y el brief incorporan esas correcciones; se verificarán en el candidato. S2 recoge que el salto solo prepara la selección para revisión. Antes de que DG4 habilite limpieza en repositorios, deberá probar una política Git adicional (incluye `HEAD`, índice, worktrees y cambios detectados al actuar); hasta entonces, siguen solo para inspección. Para DG3, persistir una ruta no cambia el recorrido de General: el cambio de política manual y su composición se revisan aparte sin ampliar la política del agente.
+- Se descartan: borrar desde la instantánea amplia, otorgar permiso destructivo con patrones personalizados y clasificar archivos como «basura de IA» por nombre o procedencia inferida.
+
+### Verificación de DG1
+
+- **Candidato verificado:** `67fd46e` (mismo código y pruebas en `6e51995`). El resumen de **Unidades** y **Toda la PC** distingue raíces previstas, cobertura parcial y omisiones; agrupa los hallazgos observados sin convertirlos en una selección para limpiar. No agrega un botón de acción ni amplía la búsqueda.
+- **Evidencia:** la primera revisión independiente detectó cuatro problemas nuevos en cobertura, clasificación, vigencia y lectura de rutas largas. [La segunda revisión](../ingenium/reports/DG/DG1-verification.md) confirmó su corrección con 62 pruebas focalizadas y 10 escenarios independientes. La solución candidata restauró desde caché, compiló sin errores ni advertencias y pasó las **460 pruebas** sin fallos ni omisiones. No se verificaron F5, teclado real ni alto contraste. No se escanearon datos reales ni se habilitó el nuevo flujo MCP.
+- **Siguiente bloque:** DG2 lleva un temporal observado a la revisión normal de su carpeta. No reutiliza el análisis amplio ni inicia limpieza.
+
 ## Arranque en Visual Studio
 
 **No es necesario crear el proyecto a mano.** La solución y el proyecto WPF de U1 están en este repositorio. `global.json` selecciona el SDK estable 11.0.100 y permite parches de esa misma banda. El proyecto conserva el destino `net10.0-windows` y C# 14.
