@@ -1,0 +1,134 @@
+using System.Collections.Immutable;
+using System.IO;
+using DevAICleaner.Core;
+
+namespace DevAICleaner.Desktop.Workflow;
+
+internal enum InspectionFamily { Other, Custom, Dotnet, FactoryTemporary }
+
+internal sealed record InspectionDiagnosticGroup(InspectionFamily Family, string? Folder,
+    int FileCount, int DirectoryCount, long ObservedBytes)
+{
+    internal string Describe(ScanStatus status)
+    {
+        var family = Family switch
+        {
+            InspectionFamily.FactoryTemporary => "Temporales de la regla de fábrica",
+            InspectionFamily.Dotnet => "Artefactos .NET obj observados",
+            InspectionFamily.Custom => "Coincidencias de reglas personalizadas",
+            _ => "Otros hallazgos de inspección"
+        };
+        var availability = Family != InspectionFamily.FactoryTemporary
+            ? "Solo inspección; sin acción de limpieza."
+            : status == ScanStatus.Complete
+                ? "Solo inspección aquí. Cualquier limpieza requiere una nueva revisión de la carpeta, sin garantía de disponibilidad."
+                : "Solo inspección. Este resultado parcial no habilita acciones de limpieza.";
+        return $"{family} · {Folder ?? "Carpeta contenedora no identificada"}\n"
+            + $"{FileCount:N0} archivos · {DirectoryCount:N0} carpetas observadas · {ObservedBytes:N0} bytes lógicos. {availability}";
+    }
+}
+
+// Frozen, display-only data: no original scanner objects, commands, or cleanup eligibility.
+internal sealed record InspectionDiagnosis(CleanMode Mode, ManualScopeKind Scope, ScanStatus Status,
+    ImmutableArray<ManualRootSelection> Roots, ImmutableArray<ScanOmission> Omissions,
+    ImmutableArray<InspectionDiagnosticGroup> Groups, int FileCount, long ObservedBytes)
+{
+    public ImmutableArray<string> Lines
+    {
+        get
+        {
+            var mode = Mode == CleanMode.General
+                ? "General: el alcance previsto se limita al temporal verificado del usuario actual."
+                : "IA y desarrollo: no incluye un análisis adicional del modo General.";
+            var scope = Scope == ManualScopeKind.Volumes ? "Unidades" : "Toda la PC";
+            var status = Status == ScanStatus.Complete ? "Análisis completo" : "Análisis parcial (solo inspección)";
+            return
+            [
+                $"{status} · {scope} · {mode}",
+                $"Análisis sin filtros de la tabla: {FileCount:N0} archivos observados · {ObservedBytes:N0} bytes lógicos de archivos. "
+                    + "No indican espacio recuperable. Las carpetas no aportan bytes.",
+                "Raíces previstas al revisar el alcance:",
+                .. Roots.Select(root => root.Omission is { } omission
+                    ? $"{root.Selection} — omitida: {InspectionText.For(omission)}"
+                    : $"{root.Selection} — raíz prevista: {root.SearchPath}"),
+                .. Status == ScanStatus.Partial
+                    ? new[] { "Cobertura no confirmada: no se sabe qué raíces previstas se recorrieron por completo." } : [],
+                Omissions.IsEmpty ? "Omisiones del análisis: ninguna registrada." : "Omisiones globales del análisis (no por grupo):",
+                .. Omissions.Select(omission => omission.Text),
+                .. Groups.IsEmpty ? new[] { "No se registraron hallazgos en este análisis." }
+                    : Groups.Select(group => group.Describe(Status))
+            ];
+        }
+    }
+
+    internal static InspectionDiagnosis FromObservations(CleanMode mode, ManualScopeKind scope, ScanStatus status,
+        ImmutableArray<ManualRootSelection> roots, ImmutableArray<ScanOmission> omissions,
+        ImmutableArray<InspectionObservation> observations)
+    {
+        var groups = new Dictionary<(InspectionFamily, string?), InspectionDiagnosticGroup>(new LocationComparer());
+        var seen = new HashSet<FileIdentity>();
+        var fileCount = 0;
+        var bytes = 0L;
+        // Use a stable observed path for aliases before bucketing by family and lexical parent.
+        // A directory observation never preempts a file or contributes file bytes.
+        foreach (var (item, family) in observations.Select(item => (Item: item, Family: Classify(item)))
+            .OrderBy(entry => entry.Item.IsDirectory)
+            .ThenBy(entry => entry.Item.FullPath, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(entry => entry.Item.FullPath, StringComparer.Ordinal)
+            .ThenBy(entry => entry.Family)
+            .ThenByDescending(entry => entry.Item.EstimatedBytes))
+        {
+            if (!seen.Add(item.Identity))
+                continue;
+            var folder = Path.GetDirectoryName(item.FullPath);
+            var key = (family, folder);
+            var group = groups.GetValueOrDefault(key) ?? new(family, folder, 0, 0, 0);
+            if (item.IsDirectory)
+            {
+                groups[key] = group with { DirectoryCount = group.DirectoryCount + 1 };
+                continue;
+            }
+            ++fileCount;
+            bytes = AddBytes(bytes, item.EstimatedBytes);
+            groups[key] = group with { FileCount = group.FileCount + 1, ObservedBytes = AddBytes(group.ObservedBytes, item.EstimatedBytes) };
+        }
+
+        return new(mode, scope, status, roots, omissions,
+            [.. groups.Values.OrderByDescending(group => group.ObservedBytes).ThenBy(group => group.Family)
+                .ThenBy(group => group.Folder, StringComparer.OrdinalIgnoreCase).ThenBy(group => group.Folder, StringComparer.Ordinal)],
+            fileCount, bytes);
+    }
+
+    private static long AddBytes(long sum, long bytes) => sum + Math.Min(Math.Max(0L, bytes), long.MaxValue - sum);
+
+    private static InspectionFamily Classify(InspectionObservation item)
+    {
+        var original = item.Original;
+        if (original is not null && (original.FullPath != item.FullPath || original.Identity != item.Identity ||
+            original.Rule.Id != item.RuleId || original.Kind != item.Kind || original.InspectionReason != item.InspectionReason))
+            return InspectionFamily.Other;
+
+        return item switch
+        {
+            { Kind: CandidateKind.StaleUserTemporaryFile, RuleId: "user_temp_files", InspectionReason: null,
+                Original: { IsDirectory: false } temp }
+                when ReferenceEquals(temp.Rule, ScanCatalog.Factory.General) => InspectionFamily.FactoryTemporary,
+            { Kind: CandidateKind.InspectionOnly, InspectionReason: SkipReason.CustomRuleInspection }
+                when Guid.TryParseExact(item.RuleId, "D", out var id) && id != Guid.Empty && id.ToString("D") == item.RuleId
+                => InspectionFamily.Custom,
+            { Kind: CandidateKind.InspectionOnly, RuleId: "dotnet_obj", IsDirectory: false,
+                InspectionReason: SkipReason.ArtifactProvenanceUnverified or SkipReason.GitUnverified }
+                when original is null || ReferenceEquals(original.Rule, ScanCatalog.Factory.Development) => InspectionFamily.Dotnet,
+            _ => InspectionFamily.Other
+        };
+    }
+
+    private sealed class LocationComparer : IEqualityComparer<(InspectionFamily Family, string? Folder)>
+    {
+        public bool Equals((InspectionFamily Family, string? Folder) x, (InspectionFamily Family, string? Folder) y) =>
+            x.Family == y.Family && StringComparer.OrdinalIgnoreCase.Equals(x.Folder, y.Folder);
+
+        public int GetHashCode((InspectionFamily Family, string? Folder) key) =>
+            HashCode.Combine(key.Family, key.Folder is null ? 0 : StringComparer.OrdinalIgnoreCase.GetHashCode(key.Folder));
+    }
+}
