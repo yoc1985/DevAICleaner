@@ -1,0 +1,65 @@
+<UserControl x:Class="DevAICleaner.Desktop.ApprovedRoots.ApprovedRootsView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xml:lang="es">
+    <ScrollViewer x:Name="Viewport" AutomationProperties.AutomationId="ApprovedRootViewport"
+                  VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+        <StackPanel Margin="16">
+            <TextBlock Text="Carpetas aprobadas" FontSize="20" FontWeight="SemiBold"
+                       AutomationProperties.HeadingLevel="Level1" />
+            <TextBlock TextWrapping="Wrap" Margin="0,6,0,8"
+                       Text="Guarde solo carpetas locales en unidades fijas NTFS que IA y desarrollo pueda inspeccionar. Aprobar no analiza archivos, no cambia qué se puede limpiar, no amplía General y no comparte carpetas por MCP. Puede elegir carpetas en Inspección manual sin guardarlas." />
+            <TextBlock TextWrapping="Wrap" FontWeight="SemiBold" Text="{Binding TempText}"
+                       AutomationProperties.AutomationId="ApprovedRootGeneralTemp" />
+            <TextBlock TextWrapping="Wrap" Margin="0,4,0,8"
+                       Text="La sugerencia temporal es informativa: no se puede guardar ni usar desde esta lista. Para elegir una carpeta temporal, utilice Inspección manual → Limpieza general → Carpetas." />
+            <WrapPanel Margin="0,0,0,6">
+                <Button Padding="8,4" Margin="0,0,8,4" Content="Ac_tualizar" Command="{Binding RefreshCommand}"
+                        AutomationProperties.Name="Actualizar carpetas aprobadas" AutomationProperties.AutomationId="ApprovedRootRefresh" />
+                <Button Padding="8,4" Margin="0,0,8,4" Content="_Elegir carpeta…" Command="{Binding PickCommand}"
+                        AutomationProperties.Name="Elegir carpeta" AutomationProperties.AutomationId="ApprovedRootPick" />
+                <Button Padding="8,4" Margin="0,0,8,4" Content="_Aprobar carpeta" Command="{Binding ApproveCommand}"
+                        AutomationProperties.Name="Aprobar carpeta" AutomationProperties.AutomationId="ApprovedRootApprove" />
+            </WrapPanel>
+            <TextBlock Text="{Binding PendingText}" TextWrapping="Wrap"
+                       AutomationProperties.AutomationId="ApprovedRootPending" Margin="0,0,0,8" />
+            <Label Content="Carpetas guardadas" Target="{Binding ElementName=SavedFolders}" Padding="0,2" />
+            <ListBox x:Name="SavedFolders" ItemsSource="{Binding Rows}" SelectedItem="{Binding SelectedRow, Mode=TwoWay}"
+                     Height="178" HorizontalContentAlignment="Stretch" SelectionMode="Single" Focusable="True" IsTabStop="True"
+                      ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                      AutomationProperties.Name="Carpetas guardadas" AutomationProperties.AutomationId="ApprovedRootRows">
+                <ListBox.ItemContainerStyle>
+                    <Style TargetType="ListBoxItem">
+                        <Setter Property="AutomationProperties.Name" Value="{Binding Path}" />
+                        <Setter Property="AutomationProperties.ItemStatus" Value="No verificable · se puede quitar la aprobación" />
+                        <Style.Triggers>
+                            <DataTrigger Binding="{Binding IsVerified}" Value="True">
+                                <Setter Property="AutomationProperties.ItemStatus" Value="Verificada para inspección" />
+                            </DataTrigger>
+                        </Style.Triggers>
+                    </Style>
+                </ListBox.ItemContainerStyle>
+                <ListBox.ItemTemplate>
+                    <DataTemplate>
+                        <StackPanel Margin="3">
+                            <TextBlock Text="{Binding Path}" TextWrapping="Wrap" />
+                            <TextBlock Text="{Binding Path=(AutomationProperties.ItemStatus), RelativeSource={RelativeSource AncestorType=ListBoxItem}}" />
+                        </StackPanel>
+                    </DataTemplate>
+                </ListBox.ItemTemplate>
+            </ListBox>
+            <WrapPanel Margin="0,8,0,4">
+                <Button Padding="8,4" Margin="0,0,8,4" Content="_Usar en inspección" Command="{Binding UseCommand}"
+                        AutomationProperties.Name="Usar en inspección" AutomationProperties.AutomationId="ApprovedRootUse" />
+                <Button Padding="8,4" Margin="0,0,8,4" Content="_Quitar aprobación" Command="{Binding RevokeCommand}"
+                        AutomationProperties.Name="Quitar aprobación" AutomationProperties.AutomationId="ApprovedRootRevoke" />
+            </WrapPanel>
+            <TextBlock TextWrapping="Wrap" Margin="0,0,0,6"
+                       Text="Usar prepara una sola carpeta en IA y desarrollo → Carpetas. Cargue las preferencias en Rutas y reglas de búsqueda si aún no están disponibles. Luego pulse Revisar alcance y Analizar por separado." />
+            <TextBlock TextWrapping="Wrap" Margin="0,0,0,8"
+                       Text="Quitar una aprobación no modifica la carpeta. Los cambios de otra instancia se comprueban al actualizar, al usar y antes y después de revisar o analizar un alcance guardado. No se supervisan continuamente." />
+            <TextBlock x:Name="StatusLine" Text="{Binding StatusText}" TextWrapping="Wrap"
+                       AutomationProperties.LiveSetting="Polite" AutomationProperties.AutomationId="ApprovedRootStatus" />
+        </StackPanel>
+    </ScrollViewer>
+</UserControl>
