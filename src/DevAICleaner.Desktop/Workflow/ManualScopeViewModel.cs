@@ -30,17 +30,27 @@ internal sealed partial class InspectionViewModel
         {
             if (disposed || !CanChooseScope || !Enum.IsDefined(value) || scopeKind == value)
                 return;
-            scopeKind = value;
-            roots = [];
-            volumeInput = "";
+            SetScopeSelection(value, []);
             ResetScope("Alcance cambiado. Revíselo antes de analizar.");
-            OnPropertyChanged();
-            OnPropertyChanged(nameof(Roots));
-            OnPropertyChanged(nameof(VolumeInput));
-            OnPropertyChanged(nameof(IsFolderScope));
-            OnPropertyChanged(nameof(IsVolumeScope));
-            OnPropertyChanged(nameof(ModeGuide));
+            NotifyScopeSelection();
         }
+    }
+
+    private void SetScopeSelection(ManualScopeKind kind, ImmutableArray<string> folders)
+    {
+        scopeKind = kind;
+        roots = folders;
+        volumeInput = "";
+    }
+
+    private void NotifyScopeSelection()
+    {
+        OnPropertyChanged(nameof(ScopeKind));
+        OnPropertyChanged(nameof(Roots));
+        OnPropertyChanged(nameof(VolumeInput));
+        OnPropertyChanged(nameof(IsFolderScope));
+        OnPropertyChanged(nameof(IsVolumeScope));
+        OnPropertyChanged(nameof(ModeGuide));
     }
 
     public string VolumeInput
@@ -48,9 +58,12 @@ internal sealed partial class InspectionViewModel
         get => volumeInput;
         set
         {
-            if (disposed || !IsVolumeScope || !SetProperty(ref volumeInput, value ?? ""))
+            var next = value ?? "";
+            if (disposed || !IsVolumeScope || volumeInput == next)
                 return;
+            volumeInput = next;
             ResetScope("Unidades actualizadas. Revise el alcance antes de analizar.");
+            OnPropertyChanged();
         }
     }
 

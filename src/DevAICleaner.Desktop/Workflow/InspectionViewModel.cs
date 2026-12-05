@@ -60,6 +60,7 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
         AnalyzeCommand = new(AnalyzeAsync, CanAnalyze, supersedable);
         PrepareScopeCommand = new(token => cleanupRun is null ? PrepareScopeAsync(token) : Task.CompletedTask,
             () => cleanupRun is null && CanPrepareScope(), supersedable);
+        ReviewFolderCommand = new(ReviewDiagnosticFolderAsync, CanReviewFolder);
         SimulateCommand = new(SimulateAsync, CanSimulate, supersedable);
         OpenFolderCommand = new(OpenFolderAsync, CanOpenFolder, supersedable);
         CancelScanCommand = new(CancelScan, () => IsScanning && !cancelRequested);
@@ -67,6 +68,7 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
         ToggleFocusedCommand = new(ToggleFocused, CanToggleFocused);
         ClearSelectionCommand = new(ClearSelection, () => marks.Count != 0);
         CopyFocusedCommand = new(CopyFocusedAsync, CanCopyFocused);
+        CopyFocusedCommand.CanExecuteChanged += (_, _) => ReviewFolderCommand.NotifyCanExecuteChanged();
         ProtectFocusedCommand = new(ProtectFocused, () => FocusedRow is not null);
         this.presentCleanup = presentCleanup;
         if (manualScanner is not null && presentCleanup is not null && (recycle is not null || permanentDelete is not null))
@@ -446,6 +448,7 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
                 if (current == generation && !cancelRequested && !token.IsCancellationRequested)
                 {
                     diagnostics = next;
+                    SetFolderReviewOffer(next, current, token);
                     NotifyDiagnostics(current);
                 }
             }
@@ -481,6 +484,11 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
                 NotifySelection();
             }
             await pump;
+            if (current == generation && folderReviewOffer is not null)
+            {
+                settledDiagnosisGeneration = current;
+                ReviewFolderCommand.NotifyCanExecuteChanged();
+            }
         }
     }
 
@@ -838,27 +846,28 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
         ProtectFocusedCommand.NotifyCanExecuteChanged();
     }
 
-    private void ResetScope(string status)
+    private bool ResetScope(string status)
     {
         var current = ++generation;
         InvalidateManualScope();
         if (current != generation)
-            return;
+            return false;
         if (IsScanning)
         {
             IsScanning = false;
             if (current != generation)
-                return;
+                return false;
             AnalyzeCommand.Cancel();
         }
         if (current != generation)
-            return;
+            return false;
         ClearSnapshot();
         if (current != generation)
-            return;
+            return false;
         StatusText = status;
         AnalyzeCommand.NotifyCanExecuteChanged();
         CancelScanCommand.NotifyCanExecuteChanged();
+        return current == generation;
     }
 
     private void ClearSnapshot()
@@ -868,6 +877,7 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
         {
             // Invalidation commits before notifying observers, never after reentrant work.
             diagnostics = null;
+            SetFolderReviewOffer(null, current);
             NotifyDiagnostics(current);
             if (current != generation)
                 return;
@@ -893,6 +903,7 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
         OnPropertyChanged(nameof(Diagnostics));
         if (current == generation)
             OnPropertyChanged(nameof(HasDiagnostics));
+        NotifyFolderReview(current);
     }
 
     public void Dispose()
