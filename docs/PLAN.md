@@ -235,6 +235,16 @@ Las rutas de la tabla son relativas a los proyectos `src/DevAICleaner.*` y `test
 - **DG2 — «Revisar para limpiar»:** el candidato `603e948` (mismo código y pruebas en `277350e`) lleva un grupo de temporales observados a la revisión normal de su carpeta. No inicia automáticamente **Revisar alcance**, **Analizar** ni la limpieza. [La verificación independiente](../ingenium/reports/DG/DG2-verification.md) aprobó 85 pruebas focalizadas y cinco escenarios de revalidación; el candidato pasó las **483 pruebas** de solución sin fallos ni omisiones.
 - **Siguiente bloque (DG3):** aprobación, persistencia y revocación de rutas. Hasta ampliaciones posteriores, conserva el alcance de búsqueda y las condiciones de limpieza actuales.
 
+### DG3 — Aprobación para continuar (2026-12-05 UTC)
+
+> si lo apruebo. tienes permiso para el proximo paso
+
+Se aprueba DG3 sobre `0ad98ab`, no DG4–DG6 ni la aceptación interactiva de Papelera y borrado. La pestaña de rutas aprobadas separa **Aprobar carpeta**, **Quitar aprobación** y **Usar en inspección**. El temporal verificado se muestra como sugerencia informativa para General: la política de fábrica solo permite esa excepción en General, por lo que no se ofrece aprobar esa ruta para IA y desarrollo. No se inventan rutas de proyectos ni se cambia el tratamiento del temporal existente. Aprobar guarda una carpeta por identidad, no inicia una búsqueda. Usar vuelve a leer y verificar la ruta e inicia solo la selección normal en **IA y desarrollo → Carpetas**, para que el usuario revise y analice con el escáner vigente. No amplía General, crea permisos para una acción ni comparte rutas con MCP. La inspección manual puntual existente sigue disponible sin guardarlas.
+
+El registro versionado es independiente de las reglas y concesiones. No se resuelven enlaces, aliases de unidades o montajes sin validar. La corrupción, una versión desconocida o un fallo de lectura no restauran permisos. Una ruta desaparecida, reemplazada o ahora protegida no puede reutilizarse; se puede quitar la aprobación sin abrir esa carpeta. Quitar la aprobación en la app retira la selección y los resultados que procedan de esa ruta; una preferencia no controla selecciones manuales explícitas no derivadas del registro. Aplicar las comprobaciones vigentes antes de revisar el alcance y analizar. La protección de alcance del escáner sigue siendo la autoridad de cada búsqueda.
+
+**Verificación de DG3:** candidato `4bf30fe` (mismo código y pruebas en `8ecb4cd`). [Verificación independiente](../ingenium/reports/DG/DG3-verification.md): 146 pruebas focalizadas y 11 escenarios de revalidación; suite completa de **530 pruebas** sin fallos ni omisiones. Los cambios externos se detectan al actualizar, usar, revisar o analizar, no mediante vigilancia continua. No se verificó la interacción con el selector de Windows en el perfil real.
+
 ## Arranque en Visual Studio
 
 **No es necesario crear el proyecto a mano.** La solución y el proyecto WPF de U1 están en este repositorio. `global.json` selecciona el SDK estable 11.0.100 y permite parches de esa misma banda. El proyecto conserva el destino `net10.0-windows` y C# 14.
