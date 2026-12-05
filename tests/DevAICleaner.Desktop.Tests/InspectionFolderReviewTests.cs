@@ -265,6 +265,64 @@ public sealed class InspectionFolderReviewTests
         Assert.Null(model.Diagnostics);
     });
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task ClearingTheSelectionBeforeDiagnosisRetirementCannotStage(bool useBoundPicker) => OnSta(async () =>
+    {
+        using var fixture = new Fixture();
+        using var view = useBoundPicker ? new InspectionView(fixture.Scanner) : null;
+        using var source = view is null ? null : new HwndSource(new HwndSourceParameters("Folder review selection")
+        {
+            WindowStyle = 0, Width = 858, Height = 623
+        });
+        if (source is not null)
+            source.RootVisual = view;
+        using var standaloneModel = view is null ? fixture.CreateModel() : null;
+        var model = standaloneModel ?? Assert.IsType<InspectionViewModel>(view!.DataContext);
+        await fixture.BroadScan(model);
+        var diagnosis = Assert.IsType<InspectionDiagnosis>(model.Diagnostics);
+        var group = Assert.Single(diagnosis.Groups, group => group.Folder == fixture.Folder);
+        var originalUnits = model.VolumeInput;
+        var picker = view is null ? null : Find<ComboBox>(view, "InspectionDiagnosticFolder");
+        if (picker is null)
+            Select(model, group);
+        else
+        {
+            Find<Expander>(view!, "InspectionDiagnostics").IsExpanded = true;
+            picker.SelectedItem = group;
+            await Dispatcher.Yield(DispatcherPriority.Background);
+        }
+        Assert.Same(group, model.SelectedDiagnosticGroup);
+        Assert.True(Command(model).CanExecute(null));
+
+        var cleared = false;
+        model.PropertyChanged += (_, args) =>
+        {
+            if (args.PropertyName != nameof(InspectionViewModel.EffectiveScope) || cleared ||
+                !ReferenceEquals(diagnosis, model.Diagnostics))
+                return;
+            cleared = true;
+            Assert.Same(group, model.SelectedDiagnosticGroup);
+            if (picker is null)
+                model.SelectedDiagnosticGroup = null;
+            else
+                picker.SelectedItem = null;
+            Assert.Null(model.SelectedDiagnosticGroup);
+        };
+        await Command(model).ExecuteAsync(null);
+
+        Assert.True(cleared);
+        Assert.Equal(ManualScopeKind.Volumes, model.ScopeKind);
+        Assert.Equal(originalUnits, model.VolumeInput);
+        Assert.Empty(model.Roots);
+        Assert.Null(model.Diagnostics);
+        Assert.Empty(model.EffectiveScope);
+        Assert.False(model.AnalyzeCommand.CanExecute(null));
+        Assert.False(Command(model).CanExecute(null));
+        AssertNoActions(model);
+    });
+
     [Fact]
     public Task CopyInProgressCannotOverlapFolderStaging() => OnSta(async () =>
     {
@@ -432,6 +490,9 @@ public sealed class InspectionFolderReviewTests
         Assert.Same(Command(model), shortcut.Command);
         await Command(model).ExecuteAsync(shortcut.CommandParameter);
         view.UpdateLayout();
+        Assert.Null(picker.SelectedItem);
+        Assert.Null(model.SelectedDiagnosticGroup);
+        Assert.Equal(fixture.Folder, Assert.Single(model.Roots));
         Assert.False(shortcut.IsVisible);
         Assert.False(shortcut.IsEnabled);
         var review = Find<Button>(view, "InspectionPreviewScope");

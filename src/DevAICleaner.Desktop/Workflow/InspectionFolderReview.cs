@@ -13,7 +13,7 @@ internal sealed partial class InspectionViewModel
 
     private FolderReviewOffer? folderReviewOffer;
     private InspectionDiagnosticGroup? selectedDiagnosticGroup;
-    private long diagnosticSelectionRevision;
+    private long diagnosticPickerRevision;
     private long settledDiagnosisGeneration;
     private bool checkingDiagnosticFolder;
 
@@ -31,7 +31,7 @@ internal sealed partial class InspectionViewModel
             if (ReferenceEquals(next, selectedDiagnosticGroup))
                 return;
             selectedDiagnosticGroup = next;
-            ++diagnosticSelectionRevision;
+            ++diagnosticPickerRevision;
             OnPropertyChanged();
             ReviewFolderCommand.NotifyCanExecuteChanged();
         }
@@ -58,18 +58,19 @@ internal sealed partial class InspectionViewModel
             selectedDiagnosticGroup?.Folder is not { } folder)
             return;
 
-        var selection = diagnosticSelectionRevision;
+        var selection = diagnosticPickerRevision;
         checkingDiagnosticFolder = true;
         try
         {
             if (!await CheckPreferencesAsync(token) || token.IsCancellationRequested ||
                 !CanStageDiagnosticFolder() || !ReferenceEquals(offer, folderReviewOffer) ||
-                selection != diagnosticSelectionRevision)
+                selection != diagnosticPickerRevision)
                 return;
 
-            // Invalidation can notify code that supersedes the transition. Do not write
-            // any new scope inputs until those callbacks have finished and we still own it.
-            if (!ResetScope("Revise el alcance de la carpeta antes de analizar.") ||
+            // Invalidation can notify code that edits the scope or clears the picker
+            // before the offer is retired. Neither edit may be overwritten here.
+            if (!ResetScope("Revise el alcance antes de analizar.") ||
+                selection != diagnosticPickerRevision ||
                 token.IsCancellationRequested || offer.ScanToken.IsCancellationRequested ||
                 !FolderReviewIdle || !PreferencesReady ||
                 !ReferenceEquals(offer.Preferences, preferences?.Snapshot))
@@ -88,8 +89,9 @@ internal sealed partial class InspectionViewModel
 
     private void SetFolderReviewOffer(InspectionDiagnosis? diagnosis, long current, CancellationToken scanToken = default)
     {
+        // The offer belongs to the scan generation. Its own retirement clears the
+        // selection before notifying bindings and is not an edit from the picker.
         selectedDiagnosticGroup = null;
-        ++diagnosticSelectionRevision;
         folderReviewOffer = diagnosis is { Mode: CleanMode.General, Status: ScanStatus.Complete or ScanStatus.Partial,
             Scope: ManualScopeKind.Volumes or ManualScopeKind.WholeComputer }
             ? new(diagnosis, current, preferences?.Snapshot, scanToken, [.. diagnosis.Groups.Where(IsReviewableFolderGroup)])
