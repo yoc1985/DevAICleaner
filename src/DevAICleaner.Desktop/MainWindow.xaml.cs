@@ -2,9 +2,11 @@ using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
 using DevAICleaner.Desktop.AgentAccess;
+using DevAICleaner.Desktop.ApprovedRoots;
 using DevAICleaner.Desktop.Cleanup;
 using DevAICleaner.Desktop.RuleEditor;
 using DevAICleaner.Desktop.Workflow;
+using DevAICleaner.Windows.ApprovedRoots;
 using DevAICleaner.Windows.RuleEditing;
 using DevAICleaner.Windows.Scanning;
 
@@ -13,7 +15,7 @@ namespace DevAICleaner.Desktop;
 public partial class MainWindow : Window
 {
     public MainWindow() : this(new WindowsScanner(), DetectionCatalogStore.ForCurrentUser,
-        testPresenter: null, includeRecycle: true) { }
+        testPresenter: null, includeRecycle: true, createApprovedRoots: ApprovedRootRegistry.ForCurrentUser) { }
 
     internal static MainWindow CreateForPermanentCleanupFixture(ScanProtectionContext fixture,
         Func<DetectionCatalogStore> createStore, Func<CleanupReviewBinding, bool> testPresenter) =>
@@ -26,16 +28,17 @@ public partial class MainWindow : Window
             testPresenter, includeRecycle: true);
 
     private MainWindow(WindowsScanner scanner, Func<DetectionCatalogStore> createStore,
-        Func<CleanupReviewBinding, bool>? testPresenter, bool includeRecycle)
+        Func<CleanupReviewBinding, bool>? testPresenter, bool includeRecycle,
+        Func<ApprovedRootRegistry>? createApprovedRoots = null)
         : this(scanner, createStore, source => new InspectionView(source,
             recycle: includeRecycle ? new RecycleCleanupOperation(source) : null,
-            permanentDelete: new PermanentCleanupOperation(source), testPresenter)) { }
+            permanentDelete: new PermanentCleanupOperation(source), testPresenter), createApprovedRoots) { }
 
     internal MainWindow(WindowsScanner scanner, Func<DetectionCatalogStore> createStore)
         : this(scanner, createStore, source => new InspectionView(source)) { }
 
     private MainWindow(WindowsScanner scanner, Func<DetectionCatalogStore> createStore,
-        Func<WindowsScanner, InspectionView> createInspection)
+        Func<WindowsScanner, InspectionView> createInspection, Func<ApprovedRootRegistry>? createApprovedRoots = null)
     {
         InitializeComponent();
         var inspection = createInspection(scanner);
@@ -69,6 +72,22 @@ public partial class MainWindow : Window
         tabs.Items.Add(manualTab);
         tabs.Items.Add(agentTab);
         tabs.Items.Add(editorTab);
+        ApprovedRootsView? approved = null;
+        if (createApprovedRoots is not null)
+        {
+            var approvedTab = new TabItem { Header = "_Carpetas aprobadas" };
+            AutomationProperties.SetAutomationId(approvedTab, "ApprovedRootTab");
+            approved = new(createApprovedRoots, model,
+                () => ReferenceEquals(tabs.SelectedItem, approvedTab) && ReferenceEquals(inspection.DataContext, model),
+                () => tabs.SelectedItem = manualTab);
+            approvedTab.Content = approved;
+            tabs.Items.Add(approvedTab);
+            tabs.SelectionChanged += (_, args) =>
+            {
+                if (ReferenceEquals(args.Source, tabs) && args.RemovedItems.Contains(approvedTab))
+                    approved.RetireView();
+            };
+        }
         tabs.SelectedItem = agentTab;
         Content = tabs;
 
@@ -80,6 +99,7 @@ public partial class MainWindow : Window
             inspection.DataContextChanged -= OnInspectionContextChanged;
             editor.PreferencesChanged -= OnEditorPreferencesChanged;
             preferences.Changed -= OnPreferencesChanged;
+            approved?.Dispose();
             preferences.Close();
             agent.Dispose();
             inspection.Dispose();
@@ -91,8 +111,12 @@ public partial class MainWindow : Window
                 agent.InvalidateProtections();
         }
 
-        void OnInspectionContextChanged(object sender, DependencyPropertyChangedEventArgs args) =>
+        void OnInspectionContextChanged(object sender, DependencyPropertyChangedEventArgs args)
+        {
+            approved?.RetireView();
+            model.RetireDetachedSavedRoot();
             agent.InvalidateProtections();
+        }
 
         void OnEditorPreferencesChanged(object? sender, RuleEditorPreferencesEventArgs args) =>
             preferences.Update(args);

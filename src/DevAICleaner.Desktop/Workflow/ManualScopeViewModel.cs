@@ -38,6 +38,7 @@ internal sealed partial class InspectionViewModel
 
     private void SetScopeSelection(ManualScopeKind kind, ImmutableArray<string> folders)
     {
+        savedScope = null;
         scopeKind = kind;
         roots = folders;
         volumeInput = "";
@@ -87,18 +88,30 @@ internal sealed partial class InspectionViewModel
         preparing = true;
         prepared = null;
         ClearSnapshot();
+        if (current != generation)
+            return;
         NotifyEffectiveScope();
+        if (current != generation)
+            return;
         StatusText = "Verificando el alcance, sin buscar archivos…";
         try
         {
-            if (!await CheckPreferencesAsync(token) || current != generation)
+            if (current != generation || !await CheckPreferencesAsync(token) || current != generation ||
+                !await CheckSavedScopeAsync(current, token) || current != generation)
                 return;
             var preview = preferences?.Snapshot is { } snapshot
                 ? await manualScanner.PrepareCatalogManualAsync(request, snapshot.Catalog, token)
                 : await manualScanner.PrepareManualAsync(request, token);
             if (current != generation || token.IsCancellationRequested ||
-                !await CheckPreferencesAsync(token) || current != generation)
+                !await CheckPreferencesAsync(token) || current != generation ||
+                !await CheckSavedScopeAsync(current, token) || current != generation)
                 return;
+            if (savedScope is { } source && preview.Plan is not null &&
+                !manualScanner.IsApprovedRootPlan(preview.Plan, source.Selection))
+            {
+                RetireSavedScope(source);
+                return;
+            }
             prepared = preview;
             StatusText = preview.Status switch
             {

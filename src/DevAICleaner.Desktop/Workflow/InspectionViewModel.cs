@@ -1,5 +1,6 @@
 using System.Collections.Immutable;
 using System.IO;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Windows.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
@@ -113,10 +114,16 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
         {
             if (disposed || !Enum.IsDefined(value) || mode == value)
                 return;
+            var wasSaved = savedScope is not null;
+            if (wasSaved)
+                SetScopeSelection(ManualScopeKind.Folders, []);
             mode = value;
-            ResetScope("Modo cambiado. Revise las raíces y vuelva a analizar.");
+            if (!ResetScope("Modo cambiado. Revise las raíces y vuelva a analizar."))
+                return;
             OnPropertyChanged();
             OnPropertyChanged(nameof(ModeGuide));
+            if (wasSaved)
+                OnPropertyChanged(nameof(Roots));
         }
     }
 
@@ -142,9 +149,16 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
         OnPreferencesChanged();
     }
 
-    internal void OnPreferencesChanged() => ResetScope(PreferencesReady
-        ? "Preferencias verificadas. Revise el alcance y vuelva a analizar."
-        : "Resultados descartados. Cargue las preferencias en Rutas y reglas de búsqueda antes de continuar.");
+    internal void OnPreferencesChanged()
+    {
+        if (!PreferencesReady && savedScope is { } source)
+        {
+            RetireSavedScope(source);
+            return;
+        }
+        ResetScope(PreferencesReady ? "Preferencias verificadas. Revise el alcance y vuelva a analizar."
+            : "Resultados descartados. Cargue las preferencias en Rutas y reglas de búsqueda antes de continuar.");
+    }
 
     public string Search
     {
@@ -186,7 +200,7 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
     public ImmutableArray<InspectionRow> VisibleRows
     {
         get => visibleRows;
-        private set => SetProperty(ref visibleRows, value);
+        private set => SetScopeProperty(ref visibleRows, value);
     }
 
     public InspectionRow? FocusedRow
@@ -212,7 +226,7 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
     public bool IsScanning
     {
         get => isScanning;
-        private set => SetProperty(ref isScanning, value);
+        private set => SetScopeProperty(ref isScanning, value);
     }
 
     public ScanProgress Progress
@@ -220,7 +234,7 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
         get => progress;
         private set
         {
-            if (SetProperty(ref progress, value))
+            if (SetScopeProperty(ref progress, value))
                 OnPropertyChanged(nameof(ProgressText));
         }
     }
@@ -231,7 +245,7 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
     public string StatusText
     {
         get => statusText;
-        private set => SetProperty(ref statusText, value);
+        private set => SetScopeProperty(ref statusText, value);
     }
 
     public ImmutableArray<ScanOmission> Omissions
@@ -239,7 +253,7 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
         get => omissions;
         private set
         {
-            if (SetProperty(ref omissions, value))
+            if (SetScopeProperty(ref omissions, value))
                 OnPropertyChanged(nameof(OmissionsText));
         }
     }
@@ -286,6 +300,7 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
             StatusText = "Raíces sin cambios. Elija hasta 128 carpetas locales, no unidades completas.";
             return false;
         }
+        savedScope = null;
         ResetScope("Raíces actualizadas. Vuelva a analizar.");
         OnPropertyChanged(nameof(Roots));
         return true;
@@ -296,6 +311,7 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
         if (disposed || !IsFolderScope || !roots.Contains(path))
             return;
         roots = roots.Remove(path);
+        savedScope = null;
         ResetScope("Raíz retirada. Vuelva a analizar con las carpetas restantes.");
         OnPropertyChanged(nameof(Roots));
     }
@@ -345,6 +361,7 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
 
     private void RefreshFilters()
     {
+        var current = generation;
         var now = clock.GetUtcNow();
         var age = TimeSpan.FromDays(MinimumAgeDays);
         var term = Search.Trim();
@@ -363,8 +380,11 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
         visible = view.ToHashSet();
         if (FocusedRow is { } focused && !visible.Contains(focused))
             FocusedRow = null;
+        if (current != generation)
+            return;
         VisibleRows = view;
-        NotifySelection();
+        if (current == generation)
+            NotifySelection();
     }
 
     private bool CanAnalyze() => !disposed && PreferencesReady && !IsScanning && cleanupRun is null &&
@@ -392,6 +412,8 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
         AnalyzeCommand.NotifyCanExecuteChanged();
         PrepareScopeCommand.NotifyCanExecuteChanged();
         CancelScanCommand.NotifyCanExecuteChanged();
+        if (current != generation)
+            return;
 
         var mailbox = new ProgressMailbox();
         using var stopProgress = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -402,8 +424,13 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
             if (current != generation)
                 return;
             token.ThrowIfCancellationRequested();
-            if (!ready)
+            if (!ready || !await CheckSavedScopeAsync(current, token) || current != generation)
                 return;
+            if (savedScope is { } source && manualScanner?.IsApprovedRootPlan(plan, source.Selection) != true)
+            {
+                RetireSavedScope(source);
+                return;
+            }
             InspectionResult result;
             if (plan is not null && manualScanner is not null)
             {
@@ -415,19 +442,29 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
             if (current != generation || (preferences is not null &&
                 (!await CheckPreferencesAsync(CancellationToken.None) || current != generation)))
                 return;
+            if (!await CheckSavedScopeAsync(current, CancellationToken.None) || current != generation)
+                return;
             var stopped = token.IsCancellationRequested || result.Status == ScanStatus.Cancelled;
             var complete = !stopped && result.Status == ScanStatus.Complete;
             completeRequest = complete ? request : null;
             completePlan = complete && folderScope ? plan : null;
             rows = result.Items.Select(item => new InspectionRow(item, complete, inspectionOnlyScope: !folderScope)).ToImmutableArray();
             OnPropertyChanged(nameof(CategoryChoices));
+            if (current != generation)
+                return;
             var reported = result.Omissions;
             if (stopped && !reported.ContainsKey(SkipReason.Cancelled))
                 reported = reported.Add(SkipReason.Cancelled, 1);
             var scanOmissions = reported.OrderBy(report => report.Key).Select(report => new ScanOmission(report.Key, report.Value)).ToImmutableArray();
             Omissions = scanOmissions;
+            if (current != generation)
+                return;
             Progress = result.Progress;
+            if (current != generation)
+                return;
             RefreshFilters();
+            if (current != generation)
+                return;
             StatusText = stopped ? "Análisis cancelado. Los resultados disponibles son solo para inspección."
                 : result.Status switch
                 {
@@ -846,7 +883,7 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
         ProtectFocusedCommand.NotifyCanExecuteChanged();
     }
 
-    private bool ResetScope(string status)
+    private bool ResetScope(string? status)
     {
         var current = ++generation;
         InvalidateManualScope();
@@ -864,9 +901,25 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
         ClearSnapshot();
         if (current != generation)
             return false;
-        StatusText = status;
+        if (status is not null)
+            StatusText = status;
         AnalyzeCommand.NotifyCanExecuteChanged();
         CancelScanCommand.NotifyCanExecuteChanged();
+        return current == generation;
+    }
+
+    private bool SetScopeProperty<T>(ref T field, T value, [CallerMemberName] string? propertyName = null)
+    {
+        if (EqualityComparer<T>.Default.Equals(field, value))
+            return false;
+        var current = generation;
+        OnPropertyChanging(propertyName);
+        // A synchronous binding/observer may have invalidated the saved scope before
+        // the assignment. Never re-publish data belonging to the retired generation.
+        if (current != generation)
+            return false;
+        field = value;
+        OnPropertyChanged(propertyName);
         return current == generation;
     }
 
@@ -911,6 +964,7 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
         if (disposed)
             return;
         disposed = true;
+        savedScope = null;
         ResetScope("Área de inspección cerrada.");
     }
 }
