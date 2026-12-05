@@ -38,7 +38,7 @@ internal sealed record InspectionDiagnosis(CleanMode Mode, ManualScopeKind Scope
         get
         {
             var mode = Mode == CleanMode.General
-                ? "General: solo se inspecciona el temporal verificado del usuario actual."
+                ? "General: el alcance previsto se limita al temporal verificado del usuario actual."
                 : "IA y desarrollo: no incluye un análisis adicional del modo General.";
             var scope = Scope == ManualScopeKind.Volumes ? "Unidades" : "Toda la PC";
             var status = Status == ScanStatus.Complete ? "Análisis completo" : "Análisis parcial (solo inspección)";
@@ -47,10 +47,12 @@ internal sealed record InspectionDiagnosis(CleanMode Mode, ManualScopeKind Scope
                 $"{status} · {scope} · {mode}",
                 $"Análisis sin filtros de la tabla: {FileCount:N0} archivos observados · {ObservedBytes:N0} bytes lógicos de archivos. "
                     + "No indican espacio recuperable. Las carpetas no aportan bytes.",
-                "Raíces al revisar el alcance:",
+                "Raíces previstas al revisar el alcance:",
                 .. Roots.Select(root => root.Omission is { } omission
                     ? $"{root.Selection} — omitida: {InspectionText.For(omission)}"
-                    : $"{root.Selection} — raíz de búsqueda: {root.SearchPath}"),
+                    : $"{root.Selection} — raíz prevista: {root.SearchPath}"),
+                .. Status == ScanStatus.Partial
+                    ? new[] { "Cobertura no confirmada: no se sabe qué raíces previstas se recorrieron por completo." } : [],
                 Omissions.IsEmpty ? "Omisiones del análisis: ninguna registrada." : "Omisiones globales del análisis (no por grupo):",
                 .. Omissions.Select(omission => omission.Text),
                 .. Groups.IsEmpty ? new[] { "No se registraron hallazgos en este análisis." }
@@ -99,17 +101,27 @@ internal sealed record InspectionDiagnosis(CleanMode Mode, ManualScopeKind Scope
 
     private static long AddBytes(long sum, long bytes) => sum + Math.Min(Math.Max(0L, bytes), long.MaxValue - sum);
 
-    private static InspectionFamily Classify(InspectionObservation item) => item switch
+    private static InspectionFamily Classify(InspectionObservation item)
     {
-        { Kind: CandidateKind.StaleUserTemporaryFile, RuleId: "user_temp_files", InspectionReason: null,
-            Original: { IsDirectory: false, Kind: CandidateKind.StaleUserTemporaryFile, InspectionReason: null } original }
-            when ReferenceEquals(original.Rule, ScanCatalog.Factory.General) &&
-                original.Identity == item.Identity && original.FullPath == item.FullPath => InspectionFamily.FactoryTemporary,
-        { Kind: CandidateKind.InspectionOnly, InspectionReason: SkipReason.CustomRuleInspection } => InspectionFamily.Custom,
-        { Kind: CandidateKind.InspectionOnly, RuleId: "dotnet_obj",
-            InspectionReason: SkipReason.ArtifactProvenanceUnverified or SkipReason.GitUnverified } => InspectionFamily.Dotnet,
-        _ => InspectionFamily.Other
-    };
+        var original = item.Original;
+        if (original is not null && (original.FullPath != item.FullPath || original.Identity != item.Identity ||
+            original.Rule.Id != item.RuleId || original.Kind != item.Kind || original.InspectionReason != item.InspectionReason))
+            return InspectionFamily.Other;
+
+        return item switch
+        {
+            { Kind: CandidateKind.StaleUserTemporaryFile, RuleId: "user_temp_files", InspectionReason: null,
+                Original: { IsDirectory: false } temp }
+                when ReferenceEquals(temp.Rule, ScanCatalog.Factory.General) => InspectionFamily.FactoryTemporary,
+            { Kind: CandidateKind.InspectionOnly, InspectionReason: SkipReason.CustomRuleInspection }
+                when Guid.TryParseExact(item.RuleId, "D", out var id) && id != Guid.Empty && id.ToString("D") == item.RuleId
+                => InspectionFamily.Custom,
+            { Kind: CandidateKind.InspectionOnly, RuleId: "dotnet_obj", IsDirectory: false,
+                InspectionReason: SkipReason.ArtifactProvenanceUnverified or SkipReason.GitUnverified }
+                when original is null || ReferenceEquals(original.Rule, ScanCatalog.Factory.Development) => InspectionFamily.Dotnet,
+            _ => InspectionFamily.Other
+        };
+    }
 
     private sealed class LocationComparer : IEqualityComparer<(InspectionFamily Family, string? Folder)>
     {

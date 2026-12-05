@@ -1,5 +1,6 @@
 using System.Collections.Immutable;
 using System.IO;
+using System.Text.Json;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Automation.Peers;
@@ -94,6 +95,81 @@ public sealed class InspectionDiagnosticsTests
     });
 
     [Fact]
+    public Task OversizedDiagnosisRowCanScrollFromStartToEndAtMinimumViewport() => OnSta(async () =>
+    {
+        const int width = 858, height = 623;
+        using var fixture = new Fixture(longPath: true);
+        using var view = new InspectionView(fixture.Scanner);
+        using var source = new HwndSource(new HwndSourceParameters("Long inspection diagnosis layout")
+        {
+            WindowStyle = 0, Width = width, Height = height
+        });
+        source.RootVisual = view;
+        var model = Assert.IsType<InspectionViewModel>(view.DataContext);
+        await PrepareVolumes(model, fixture);
+        await model.AnalyzeCommand.ExecuteAsync(null);
+        Assert.Equal(fixture.File, Assert.Single(model.VisibleRows).FullPath);
+        var result = Assert.IsType<InspectionDiagnosis>(model.Diagnostics);
+        Assert.Equal(ScanStatus.Complete, result.Status);
+        var group = Assert.Single(result.Groups);
+        Assert.Equal(Path.GetDirectoryName(fixture.File), group.Folder);
+
+        var viewport = new Rect(0, 0, width, height);
+        view.Measure(viewport.Size);
+        view.Arrange(viewport);
+        var diagnosis = Find<Expander>(view, "InspectionDiagnostics");
+        diagnosis.IsExpanded = true;
+        view.UpdateLayout();
+        diagnosis.BringIntoView();
+        view.UpdateLayout();
+        var details = Find<ListBox>(view, "InspectionDiagnosticsDetails");
+        var outer = Find<ScrollViewer>(view, "InspectionControls");
+        var outerClip = Assert.IsType<ScrollContentPresenter>(
+            outer.Template.FindName("PART_ScrollContentPresenter", outer));
+        AssertFits(details, outerClip, new Rect(outerClip.RenderSize));
+
+        var inner = Assert.Single(VisualDescendants(details).OfType<ScrollViewer>());
+        var clip = Assert.IsType<ScrollContentPresenter>(inner.Template.FindName("PART_ScrollContentPresenter", inner));
+        var text = group.Describe(result.Status);
+        Assert.Equal(text, details.Items[^1]);
+        details.ScrollIntoView(text);
+        view.UpdateLayout();
+        var row = Assert.IsType<ListBoxItem>(details.ItemContainerGenerator.ContainerFromItem(text));
+        var body = Assert.Single(VisualDescendants(row).OfType<TextBlock>(), block => block.Text == text);
+        Assert.True(body.ActualHeight > clip.ActualHeight, "Fixture must wrap beyond the inner viewport.");
+        inner.ScrollToBottom();
+        view.UpdateLayout();
+        var end = body.TransformToAncestor(clip).TransformBounds(new Rect(body.RenderSize));
+        Assert.True(end.Top < 0 && end.Bottom > 0 && end.Bottom <= clip.ActualHeight,
+            $"The end of the oversized row ({end}) must be readable in {clip.ActualHeight} DIPs.");
+        var previousTop = end.Top;
+        for (var line = 0; line < 100 && previousTop < 0; line++)
+        {
+            inner.LineUp();
+            view.UpdateLayout();
+            var top = body.TransformToAncestor(clip).TransformBounds(new Rect(body.RenderSize)).Top;
+            Assert.InRange(top - previousTop, double.Epsilon, clip.ActualHeight);
+            previousTop = top;
+        }
+        Assert.InRange(previousTop, 0, clip.ActualHeight);
+
+        outer.ScrollToTop();
+        view.UpdateLayout();
+        AssertFits(Find<ComboBox>(view, "InspectionMode"), outerClip, new Rect(outerClip.RenderSize));
+        foreach (var id in new[] { "InspectionPreviewScope", "InspectionAnalyze",
+                     "InspectionSearch", "InspectionSelectVisible" })
+        {
+            var control = Find<Control>(view, id);
+            control.BringIntoView();
+            view.UpdateLayout();
+            AssertFits(control, outerClip, new Rect(outerClip.RenderSize));
+        }
+        foreach (var id in new[] { "InspectionResults", "InspectionSimulate", "InspectionRecycleUnavailable",
+                     "InspectionPermanentDeleteUnavailable", "InspectionPreviewSummary" })
+            AssertFits(Find<FrameworkElement>(view, id), view, viewport);
+    });
+
+    [Fact]
     public async Task MixedProjectionUsesMetadataAndFullIdentityBeforeLexicalGrouping()
     {
         using var fixture = new Fixture();
@@ -124,17 +200,15 @@ public sealed class InspectionDiagnosticsTests
             dotnet with { FullPath = @"Q:\alpha\obj\output.dat", Identity = second, InspectionReason = SkipReason.GitUnverified },
             dotnet with { FullPath = @"Q:\lookalike\obj", Identity = new(Guid.NewGuid(), 1, Guid.NewGuid()),
                 Kind = CandidateKind.RecognizedDotnetIntermediate, EstimatedBytes = 1 },
-            dotnet with { FullPath = @"Q:\custom\old.tmp", Identity = new(Guid.NewGuid(), 1, Guid.NewGuid()),
-                RuleId = "user_temp_files", InspectionReason = SkipReason.CustomRuleInspection, EstimatedBytes = long.MaxValue },
             dotnet with { FullPath = @"Q:\custom\another.tmp", Identity = new(Guid.NewGuid(), 1, Guid.NewGuid()),
-                RuleId = "custom_rule", InspectionReason = SkipReason.CustomRuleInspection, EstimatedBytes = 32 },
+                RuleId = Guid.NewGuid().ToString("D"), InspectionReason = SkipReason.CustomRuleInspection, EstimatedBytes = long.MaxValue },
             observedDirectory with { EstimatedBytes = long.MaxValue });
 
         var result = Project(observations);
         Assert.Equal(result.Groups.ToArray(), Project([.. observations.Reverse()]).Groups.ToArray());
-        Assert.Equal(7, result.FileCount);
+        Assert.Equal(6, result.FileCount);
         Assert.Equal(long.MaxValue, result.ObservedBytes);
-        Assert.Equal(new(InspectionFamily.Custom, @"Q:\custom", 2, 0, long.MaxValue), result.Groups[0]);
+        Assert.Equal(new(InspectionFamily.Custom, @"Q:\custom", 1, 0, long.MaxValue), result.Groups[0]);
         Assert.Equal(new(InspectionFamily.Dotnet, @"Q:\alpha\obj", 1, 0, 20), result.Groups[1]);
         Assert.Equal(new(InspectionFamily.Dotnet, @"Q:\project\obj", 1, 0, 20), result.Groups[2]);
         Assert.Equal(new(InspectionFamily.FactoryTemporary, fixture.Temp, 1, 0, 4), result.Groups[3]);
@@ -148,6 +222,119 @@ public sealed class InspectionDiagnosticsTests
         static InspectionDiagnosis Project(ImmutableArray<InspectionObservation> items) =>
             InspectionDiagnosis.FromObservations(CleanMode.AiDev, ManualScopeKind.WholeComputer, ScanStatus.Complete, [], [], items);
     }
+
+    [Theory]
+    [InlineData("user_temp_files", SkipReason.CustomRuleInspection, true)]
+    [InlineData("dotnet_obj", SkipReason.CustomRuleInspection, false)]
+    [InlineData("dotnet_obj", SkipReason.ArtifactProvenanceUnverified, true)]
+    [InlineData("custom_rule", SkipReason.CustomRuleInspection, false)]
+    public async Task ContradictoryOrUnknownMetadataStaysGeneric(string ruleId, SkipReason reason, bool retainOriginal)
+    {
+        using var fixture = new Fixture();
+        var customRule = DetectionRule.Create(new(CleanMode.General, RuleMatchKind.FileNamePattern, "dotnet", "*.tmp", 0, 1));
+        var prepared = await fixture.Scanner.PrepareCatalogManualAsync(
+            new(CleanMode.General, ManualScopeKind.Folders, [fixture.Temp]),
+            DetectionCatalog.Factory.WithRules([customRule]));
+        var custom = InspectionScanner.Project(Assert.Single((await fixture.Scanner.ScanManualAsync(prepared.Plan!)).Items));
+        Assert.Equal(customRule.Id, custom.RuleId);
+        Assert.Equal(InspectionFamily.Custom, Family(custom));
+        var temp = InspectionScanner.Project(Assert.Single((await fixture.Scanner.ScanAsync(
+            new(CleanMode.General, [fixture.Temp]))).Items));
+        Assert.Equal(InspectionFamily.FactoryTemporary, Family(temp));
+        Assert.Equal(InspectionFamily.Other, Family(temp with { Original = null }));
+        Assert.Equal(InspectionFamily.Other, Family(temp with { Original = custom.Original }));
+        Assert.Equal(InspectionFamily.Other, Family(custom with
+        {
+            RuleId = ruleId, InspectionReason = reason, Original = retainOriginal ? custom.Original : null
+        }));
+
+        static InspectionFamily Family(InspectionObservation item) => Assert.Single(InspectionDiagnosis.FromObservations(
+            CleanMode.General, ManualScopeKind.Volumes, ScanStatus.Complete, [], [], [item]).Groups).Family;
+    }
+
+    [Fact]
+    public async Task RealFactoryDotnetObservationRemainsSpecificAndInspectionOnly()
+    {
+        using var fixture = new Fixture();
+        var project = Path.Combine(fixture.Temp, "Sample.csproj");
+        var obj = Directory.CreateDirectory(Path.Combine(fixture.Temp, "obj")).FullName;
+        var assets = Path.Combine(obj, "project.assets.json");
+        try
+        {
+            File.WriteAllText(project, """<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>""");
+            File.WriteAllText(assets, $$$$"""
+                {
+                  "version":3, "targets":{"net10.0":{}}, "libraries":{},
+                  "projectFileDependencyGroups":{"net10.0":[]},
+                  "packageFolders":{"D:\\synthetic\\packages\\":{}},
+                  "project":{
+                    "version":"1.0.0",
+                    "restore":{
+                      "projectUniqueName":{{{{JsonSerializer.Serialize(project)}}}},
+                      "projectPath":{{{{JsonSerializer.Serialize(project)}}}},
+                      "projectName":"Sample", "projectStyle":"PackageReference",
+                      "outputPath":{{{{JsonSerializer.Serialize(obj + "\\")}}}},
+                      "packagesPath":"D:\\synthetic\\packages\\",
+                      "configFilePaths":["D:\\synthetic\\NuGet.Config"],
+                      "originalTargetFrameworks":["net10.0"],
+                      "frameworks":{"net10.0":{"targetAlias":"net10.0","projectReferences":{}}}
+                    },
+                    "frameworks":{"net10.0":{
+                      "targetAlias":"net10.0",
+                      "frameworkReferences":{"Microsoft.NETCore.App":{"privateAssets":"all"}},
+                      "runtimeIdentifierGraphPath":"D:\\synthetic\\sdk\\PortableRuntimeIdentifierGraph.json"
+                    }}
+                  }
+                }
+                """);
+            var scan = await fixture.Scanner.ScanAsync(new(CleanMode.AiDev, [fixture.Temp]));
+            Assert.Equal(ScanStatus.Complete, scan.Status);
+            var item = Assert.Single(scan.Items);
+            Assert.Equal(assets, item.FullPath);
+            Assert.Equal(CandidateKind.InspectionOnly, item.Kind);
+            Assert.Equal(SkipReason.ArtifactProvenanceUnverified, item.InspectionReason);
+            var report = InspectionDiagnosis.FromObservations(CleanMode.AiDev, ManualScopeKind.WholeComputer,
+                scan.Status, [], [], [InspectionScanner.Project(item)]);
+            var group = Assert.Single(report.Groups);
+            Assert.Equal(InspectionFamily.Dotnet, group.Family);
+            Assert.Contains("sin acción de limpieza", group.Describe(report.Status));
+        }
+        finally
+        {
+            File.Delete(assets);
+            File.Delete(project);
+            Directory.Delete(obj);
+        }
+    }
+
+    [Fact]
+    public Task LostPreparedRootRemainsAPlanNotCoverage() => OnSta(async () =>
+    {
+        using var fixture = new Fixture();
+        using var model = NewModel(fixture);
+        await PrepareVolumes(model, fixture);
+        var moved = fixture.Temp + "-moved";
+        Directory.Move(fixture.Temp, moved);
+        try { await model.AnalyzeCommand.ExecuteAsync(null); }
+        finally { Directory.Move(moved, fixture.Temp); }
+
+        var result = Assert.IsType<InspectionDiagnosis>(model.Diagnostics);
+        Assert.Equal(ScanStatus.Partial, result.Status);
+        Assert.Equal(CleanMode.General, result.Mode);
+        Assert.Equal(new ManualRootSelection(fixture.Drive, fixture.Temp, null), Assert.Single(result.Roots));
+        Assert.Equal(new ScanOmission(SkipReason.ObjectChanged, 1), Assert.Single(result.Omissions));
+        Assert.Equal(0, model.Progress.EntriesVisited);
+        Assert.Empty(model.VisibleRows);
+        Assert.Empty(result.Groups);
+        Assert.Equal(0, result.FileCount);
+        Assert.Contains("No se registraron hallazgos en este análisis.", result.Lines);
+        Assert.Contains("Omisiones globales del análisis (no por grupo):", result.Lines);
+        Assert.Contains(Assert.Single(result.Omissions).Text, result.Lines);
+        Assert.Contains(result.Lines, line => line.Contains("raíz prevista", StringComparison.Ordinal) &&
+            line.Contains(fixture.Temp, StringComparison.Ordinal));
+        Assert.Contains(result.Lines, line => line.Contains("cobertura no confirmada", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(result.Lines, line => line.Contains("nueva revisión", StringComparison.Ordinal));
+    });
 
     [Theory]
     [InlineData(true)]
@@ -185,6 +372,80 @@ public sealed class InspectionDiagnosticsTests
         }
         Assert.DoesNotContain(result.Lines, line => line.Contains("nueva revisión", StringComparison.Ordinal));
     });
+
+    [Theory]
+    [InlineData("cancel")]
+    [InlineData("mode")]
+    [InlineData("scope")]
+    public Task BeforeDiagnosisAssignmentCancellationOrSupersessionCannotPublish(string change) => OnSta(async () =>
+    {
+        using var fixture = new Fixture();
+        using var model = NewModel(fixture);
+        await PrepareVolumes(model, fixture);
+        var before = 0;
+        var published = false;
+        model.PropertyChanging += (_, args) =>
+        {
+            if (args.PropertyName != nameof(InspectionViewModel.Diagnostics) || model.Diagnostics is not null)
+                return;
+            before++;
+            Assert.StartsWith("Análisis completo.", model.StatusText);
+            Assert.Single(model.VisibleRows);
+            switch (change)
+            {
+                case "cancel": model.AnalyzeCommand.Cancel(); break;
+                case "mode": model.Mode = CleanMode.AiDev; break;
+                case "scope": model.ScopeKind = ManualScopeKind.Folders; break;
+            }
+        };
+        model.PropertyChanged += (_, args) =>
+        {
+            if (args.PropertyName == nameof(InspectionViewModel.Diagnostics) && model.Diagnostics is not null)
+                published = true;
+        };
+        await model.AnalyzeCommand.ExecuteAsync(null);
+
+        Assert.Equal(1, before);
+        Assert.False(published);
+        Assert.Null(model.Diagnostics);
+        Assert.False(model.HasDiagnostics);
+        Assert.Empty(model.ActionRows);
+        if (change != "cancel")
+        {
+            Assert.Empty(model.VisibleRows);
+            Assert.Empty(model.Omissions);
+        }
+    });
+
+    [Fact]
+    public Task SupersededPublicationDoesNotSendItsRemainingNotification() => OnSta(async () =>
+    {
+        using var fixture = new Fixture();
+        using var model = NewModel(fixture);
+        await PrepareVolumes(model, fixture);
+        var changes = new List<bool>();
+        model.PropertyChanged += (_, args) =>
+        {
+            if (args.PropertyName == nameof(InspectionViewModel.Diagnostics) && model.Diagnostics is not null)
+                model.Mode = CleanMode.AiDev;
+            if (args.PropertyName == nameof(InspectionViewModel.HasDiagnostics))
+                changes.Add(model.HasDiagnostics);
+        };
+        await model.AnalyzeCommand.ExecuteAsync(null);
+
+        Assert.Equal(CleanMode.AiDev, model.Mode);
+        Assert.Null(model.Diagnostics);
+        Assert.Equal([false], changes);
+    });
+
+    private static InspectionViewModel NewModel(Fixture fixture) =>
+        new(new InspectionScanner(fixture.Scanner), new NoPathActions(), manualScanner: fixture.Scanner);
+
+    private sealed class NoPathActions : IInspectionPathActions
+    {
+        public void Copy(string path) => throw new InvalidOperationException();
+        public void OpenFolder(string path) => throw new InvalidOperationException();
+    }
 
     [Theory]
     [InlineData("mode")]
@@ -319,10 +580,18 @@ public sealed class InspectionDiagnosticsTests
             ?? throw new InvalidOperationException("Set the isolated Desktop fixture parent."),
             $"inspection-diagnosis-{Guid.NewGuid():N}");
 
-        internal Fixture()
+        internal Fixture(bool longPath = false)
         {
             Assert.NotEqual(Path.GetPathRoot(Environment.SystemDirectory), Drive, StringComparer.OrdinalIgnoreCase);
-            Directory.CreateDirectory(Temp);
+            var folder = Temp;
+            if (longPath)
+            {
+                var segment = new string('W', (985 - Temp.Length - @"\stale.tmp".Length) / 10 - 1);
+                for (var i = 0; i < 10; i++)
+                    folder = Path.Combine(folder, segment);
+            }
+            Directory.CreateDirectory(folder);
+            File = Path.Combine(folder, "stale.tmp");
             System.IO.File.WriteAllText(Settings, """{"schemaVersion":1,"disabledRuleIds":[],"protectedPaths":[]}""");
             System.IO.File.WriteAllText(File, "1234");
             System.IO.File.SetLastWriteTimeUtc(File, DateTime.UtcNow.AddDays(-3));
@@ -330,7 +599,7 @@ public sealed class InspectionDiagnosticsTests
         }
 
         internal string Temp => Path.Combine(root, "temp");
-        internal string File => Path.Combine(Temp, "stale.tmp");
+        internal string File { get; }
         internal string Drive => Path.GetPathRoot(root)!;
         internal string Settings => Path.Combine(root, "settings.json");
         internal WindowsScanner Scanner { get; }
@@ -342,6 +611,8 @@ public sealed class InspectionDiagnosticsTests
             var observed = Path.Combine(Temp, "observed");
             if (Directory.Exists(observed))
                 Directory.Delete(observed);
+            for (var folder = Path.GetDirectoryName(File)!; folder != Temp; folder = Path.GetDirectoryName(folder)!)
+                Directory.Delete(folder);
             Directory.Delete(Temp);
             Directory.Delete(root);
         }
@@ -353,6 +624,11 @@ public sealed class InspectionDiagnosticsTests
     private static IEnumerable<DependencyObject> Descendants(DependencyObject root) =>
         LogicalTreeHelper.GetChildren(root).OfType<DependencyObject>()
             .SelectMany(child => Descendants(child).Prepend(child));
+
+    private static IEnumerable<DependencyObject> VisualDescendants(DependencyObject root) =>
+        Enumerable.Range(0, VisualTreeHelper.GetChildrenCount(root))
+            .Select(index => VisualTreeHelper.GetChild(root, index))
+            .SelectMany(child => VisualDescendants(child).Prepend(child));
 
     private static void AssertFits(FrameworkElement element, Visual ancestor, Rect viewport)
     {

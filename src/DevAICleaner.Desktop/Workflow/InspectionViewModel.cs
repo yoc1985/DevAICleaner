@@ -245,16 +245,7 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
     public string OmissionsText => Omissions.IsEmpty ? "Omisiones: ninguna registrada"
         : $"Omisiones: {Omissions.Sum(omission => (long)omission.Count):N0} ({Omissions.Length:N0} motivos)";
 
-    public InspectionDiagnosis? Diagnostics
-    {
-        get => diagnostics;
-        private set
-        {
-            if (SetProperty(ref diagnostics, value))
-                OnPropertyChanged(nameof(HasDiagnostics));
-        }
-    }
-
+    public InspectionDiagnosis? Diagnostics => diagnostics;
     public bool HasDiagnostics => Diagnostics is not null;
 
     public SimulationPreview? Preview
@@ -389,8 +380,12 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
         var request = plan is null && folderScope ? new ScanRequest(scanMode, Roots, sessionSettings) : null;
         var current = ++generation;
         IsScanning = true;
+        if (current != generation)
+            return;
         cancelRequested = false;
         ClearSnapshot();
+        if (current != generation)
+            return;
         StatusText = "Analizando el alcance seleccionado…";
         AnalyzeCommand.NotifyCanExecuteChanged();
         PrepareScopeCommand.NotifyCanExecuteChanged();
@@ -443,8 +438,16 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
             if (current == generation && !stopped && !cancelRequested && !token.IsCancellationRequested &&
                 !folderScope && preparation is not null && result.Status is ScanStatus.Complete or ScanStatus.Partial)
             {
-                Diagnostics = InspectionDiagnosis.FromObservations(scanMode, scope, result.Status,
+                var next = InspectionDiagnosis.FromObservations(scanMode, scope, result.Status,
                     preparation.Roots, scanOmissions, result.Items);
+                OnPropertyChanging(nameof(Diagnostics));
+                // A notification can cancel this scan or start a new generation. No callbacks
+                // between checking ownership and replacing the diagnosis.
+                if (current == generation && !cancelRequested && !token.IsCancellationRequested)
+                {
+                    diagnostics = next;
+                    NotifyDiagnostics(current);
+                }
             }
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
@@ -460,7 +463,8 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
             if (current == generation)
             {
                 ClearSnapshot();
-                StatusText = "No se pudo terminar el análisis. Revise el alcance e inténtelo de nuevo.";
+                if (current == generation)
+                    StatusText = "No se pudo terminar el análisis. Revise el alcance e inténtelo de nuevo.";
             }
         }
         finally
@@ -836,14 +840,22 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
 
     private void ResetScope(string status)
     {
-        ++generation;
+        var current = ++generation;
         InvalidateManualScope();
+        if (current != generation)
+            return;
         if (IsScanning)
         {
             IsScanning = false;
+            if (current != generation)
+                return;
             AnalyzeCommand.Cancel();
         }
+        if (current != generation)
+            return;
         ClearSnapshot();
+        if (current != generation)
+            return;
         StatusText = status;
         AnalyzeCommand.NotifyCanExecuteChanged();
         CancelScanCommand.NotifyCanExecuteChanged();
@@ -851,7 +863,15 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
 
     private void ClearSnapshot()
     {
-        Diagnostics = null;
+        var current = generation;
+        if (diagnostics is not null)
+        {
+            // Invalidation commits before notifying observers, never after reentrant work.
+            diagnostics = null;
+            NotifyDiagnostics(current);
+            if (current != generation)
+                return;
+        }
         InvalidateCleanup();
         completeRequest = null;
         completePlan = null;
@@ -866,6 +886,13 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
         OnPropertyChanged(nameof(ProgressText));
         RefreshFilters();
         ShowSimulationText("Marque elementos y pulse Simular para revalidar la selección.");
+    }
+
+    private void NotifyDiagnostics(long current)
+    {
+        OnPropertyChanged(nameof(Diagnostics));
+        if (current == generation)
+            OnPropertyChanged(nameof(HasDiagnostics));
     }
 
     public void Dispose()

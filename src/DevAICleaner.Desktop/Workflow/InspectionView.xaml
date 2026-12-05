@@ -172,6 +172,7 @@
                                  FocusVisualStyle="{StaticResource KeyboardFocus}"
                                  ScrollViewer.HorizontalScrollBarVisibility="Disabled"
                                  ScrollViewer.CanContentScroll="True"
+                                 VirtualizingPanel.ScrollUnit="Pixel"
                                  VirtualizingPanel.VirtualizationMode="Recycling"
                                  AutomationProperties.AutomationId="InspectionDiagnosticsDetails"
                                  AutomationProperties.Name="Detalles del diagnóstico en solo lectura">
