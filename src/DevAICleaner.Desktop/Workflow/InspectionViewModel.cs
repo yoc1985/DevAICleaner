@@ -320,9 +320,10 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
     {
         if (disposed)
             return false;
+        string canonical;
         try
         {
-            var canonical = ValidatePath(path, allowVolume: true);
+            canonical = ValidatePath(path, allowVolume: true);
             if (ProtectedPaths.Contains(canonical, StringComparer.OrdinalIgnoreCase))
             {
                 StatusText = "La ruta ya está protegida para esta sesión.";
@@ -335,7 +336,14 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
             StatusText = "No se agregó la protección. La ruta o la lista de protecciones no es válida.";
             return false;
         }
-        ResetScope("Ruta protegida para esta sesión. Resultados descartados; vuelva a analizar.");
+        // Both paths use validated DOS syntax. This is a known refusal, not an admission:
+        // a protected descendant does not disqualify the root, and review still checks policy.
+        if (savedScope is { } source &&
+            (source.Selection.Path.Equals(canonical, StringComparison.OrdinalIgnoreCase) ||
+             source.Selection.Path.StartsWith(canonical[^1] == '\\' ? canonical : canonical + "\\", StringComparison.OrdinalIgnoreCase)))
+            RetireSavedScope(source);
+        else
+            ResetScope("Ruta protegida para esta sesión. Resultados descartados; vuelva a analizar.");
         OnPropertyChanged(nameof(ProtectedPaths));
         return true;
     }

@@ -197,7 +197,7 @@ internal sealed class ApprovedRootsViewModel : ObservableObject, IDisposable
                     StatusText = "No se preparó la carpeta. La ruta o la lista cambió; compruebe el estado actual.";
                 return;
             }
-            if (inspection.StageSavedRoot(pair.Store, pair.Selection, revision, OwnsRow) && OwnsRow())
+            if (inspection.StageSavedRoot(pair.Store, pair.Selection, revision, OwnsRow))
                 showInspection();
         });
     }

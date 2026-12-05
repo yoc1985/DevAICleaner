@@ -27,16 +27,36 @@ internal sealed partial class InspectionViewModel
         mode = CleanMode.AiDev;
         SetScopeSelection(ManualScopeKind.Folders, [selection.Path]);
         var source = savedScope = new(registry, selection);
-        if (modeChanged)
-            OnPropertyChanged(nameof(Mode));
-        if (!ReferenceEquals(savedScope, source) || generation != revision + 1)
+        try
+        {
+            if (modeChanged)
+                OnPropertyChanged(nameof(Mode));
+            if (!ContinueHandoff())
+                return false;
+            NotifyScopeSelection();
+            if (!ContinueHandoff())
+                return false;
+            NotifyEffectiveScope();
+            if (!ContinueHandoff())
+                return false;
+            StatusText = "Carpeta aprobada seleccionada. Revise el alcance antes de analizar.";
+            return ContinueHandoff();
+        }
+        catch
+        {
+            RetireSavedScope(source);
+            throw;
+        }
+
+        bool ContinueHandoff()
+        {
+            // Synchronous notifications can retire the picker or change its row. Roll
+            // back only this publication, never an independent scope installed by a callback.
+            if (ownsRequest() && ReferenceEquals(savedScope, source) && generation == revision + 1)
+                return true;
+            RetireSavedScope(source);
             return false;
-        NotifyScopeSelection();
-        NotifyEffectiveScope();
-        if (!ReferenceEquals(savedScope, source) || generation != revision + 1)
-            return false;
-        StatusText = "Carpeta aprobada seleccionada. Revise el alcance antes de analizar.";
-        return ReferenceEquals(savedScope, source) && generation == revision + 1;
+        }
     }
 
     internal void RevokeSavedRoot(ApprovedRootRow row)

@@ -26,24 +26,24 @@
             <Label Content="Carpetas guardadas" Target="{Binding ElementName=SavedFolders}" Padding="0,2" />
             <ListBox x:Name="SavedFolders" ItemsSource="{Binding Rows}" SelectedItem="{Binding SelectedRow, Mode=TwoWay}"
                      Height="178" HorizontalContentAlignment="Stretch" SelectionMode="Single" Focusable="True" IsTabStop="True"
-                     ScrollViewer.HorizontalScrollBarVisibility="Disabled"
-                     AutomationProperties.Name="Carpetas guardadas" AutomationProperties.AutomationId="ApprovedRootRows">
+                      ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                      AutomationProperties.Name="Carpetas guardadas" AutomationProperties.AutomationId="ApprovedRootRows">
+                <ListBox.ItemContainerStyle>
+                    <Style TargetType="ListBoxItem">
+                        <Setter Property="AutomationProperties.Name" Value="{Binding Path}" />
+                        <Setter Property="AutomationProperties.ItemStatus" Value="No verificable · se puede quitar la aprobación" />
+                        <Style.Triggers>
+                            <DataTrigger Binding="{Binding IsVerified}" Value="True">
+                                <Setter Property="AutomationProperties.ItemStatus" Value="Verificada para inspección" />
+                            </DataTrigger>
+                        </Style.Triggers>
+                    </Style>
+                </ListBox.ItemContainerStyle>
                 <ListBox.ItemTemplate>
                     <DataTemplate>
                         <StackPanel Margin="3">
                             <TextBlock Text="{Binding Path}" TextWrapping="Wrap" />
-                            <TextBlock>
-                                <TextBlock.Style>
-                                    <Style TargetType="TextBlock">
-                                        <Setter Property="Text" Value="No verificable · se puede quitar la aprobación" />
-                                        <Style.Triggers>
-                                            <DataTrigger Binding="{Binding IsVerified}" Value="True">
-                                                <Setter Property="Text" Value="Verificada para inspección" />
-                                            </DataTrigger>
-                                        </Style.Triggers>
-                                    </Style>
-                                </TextBlock.Style>
-                            </TextBlock>
+                            <TextBlock Text="{Binding Path=(AutomationProperties.ItemStatus), RelativeSource={RelativeSource AncestorType=ListBoxItem}}" />
                         </StackPanel>
                     </DataTemplate>
                 </ListBox.ItemTemplate>
