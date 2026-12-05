@@ -162,6 +162,32 @@
                                  AutomationProperties.AutomationId="InspectionOmissionDetails"
                                  AutomationProperties.Name="Motivos y conteos de omisiones" />
                     </Expander>
+                    <Expander Header="Diag_nóstico del análisis"
+                              Visibility="{Binding HasDiagnostics, Converter={StaticResource BooleanToVisibility}, FallbackValue=Collapsed}"
+                              AutomationProperties.AutomationId="InspectionDiagnostics"
+                              AutomationProperties.Name="Diagnóstico del análisis"
+                              AutomationProperties.HelpText="Resumen en solo lectura del análisis sin filtros de la tabla.">
+                        <ListBox MaxHeight="174" Margin="0,0,0,2" ItemsSource="{Binding Diagnostics.Lines}"
+                                 Focusable="True" IsTabStop="True"
+                                 FocusVisualStyle="{StaticResource KeyboardFocus}"
+                                 ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                                 ScrollViewer.CanContentScroll="True"
+                                 VirtualizingPanel.VirtualizationMode="Recycling"
+                                 AutomationProperties.AutomationId="InspectionDiagnosticsDetails"
+                                 AutomationProperties.Name="Detalles del diagnóstico en solo lectura">
+                            <ListBox.ItemContainerStyle>
+                                <Style TargetType="ListBoxItem">
+                                    <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                                    <Setter Property="AutomationProperties.Name" Value="{Binding}" />
+                                </Style>
+                            </ListBox.ItemContainerStyle>
+                            <ListBox.ItemTemplate>
+                                <DataTemplate>
+                                    <TextBlock Text="{Binding}" TextWrapping="Wrap" Margin="2,2,2,4" />
+                                </DataTemplate>
+                            </ListBox.ItemTemplate>
+                        </ListBox>
+                    </Expander>
                 </StackPanel>
 
                 <WrapPanel Margin="0,2,0,4">

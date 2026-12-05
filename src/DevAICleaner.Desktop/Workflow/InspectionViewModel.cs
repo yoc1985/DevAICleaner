@@ -36,6 +36,7 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
     private string simulationText = "Marque elementos y pulse Simular para revalidar la selección.";
     private SimulationPreview? preview;
     private ImmutableArray<ScanOmission> omissions = [];
+    private InspectionDiagnosis? diagnostics;
     private ImmutableArray<InspectionRow> visibleRows = [];
     private InspectionRow? focusedRow;
     private long focusRevision;
@@ -244,6 +245,18 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
     public string OmissionsText => Omissions.IsEmpty ? "Omisiones: ninguna registrada"
         : $"Omisiones: {Omissions.Sum(omission => (long)omission.Count):N0} ({Omissions.Length:N0} motivos)";
 
+    public InspectionDiagnosis? Diagnostics
+    {
+        get => diagnostics;
+        private set
+        {
+            if (SetProperty(ref diagnostics, value))
+                OnPropertyChanged(nameof(HasDiagnostics));
+        }
+    }
+
+    public bool HasDiagnostics => Diagnostics is not null;
+
     public SimulationPreview? Preview
     {
         get => preview;
@@ -368,9 +381,12 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
     {
         if (!CanAnalyze())
             return;
-        var plan = prepared?.Plan;
-        var folderScope = IsFolderScope;
-        var request = plan is null && folderScope ? new ScanRequest(Mode, Roots, sessionSettings) : null;
+        var preparation = prepared;
+        var plan = preparation?.Plan;
+        var scope = ScopeKind;
+        var scanMode = Mode;
+        var folderScope = scope == ManualScopeKind.Folders;
+        var request = plan is null && folderScope ? new ScanRequest(scanMode, Roots, sessionSettings) : null;
         var current = ++generation;
         IsScanning = true;
         cancelRequested = false;
@@ -411,7 +427,8 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
             var reported = result.Omissions;
             if (stopped && !reported.ContainsKey(SkipReason.Cancelled))
                 reported = reported.Add(SkipReason.Cancelled, 1);
-            Omissions = reported.OrderBy(report => report.Key).Select(report => new ScanOmission(report.Key, report.Value)).ToImmutableArray();
+            var scanOmissions = reported.OrderBy(report => report.Key).Select(report => new ScanOmission(report.Key, report.Value)).ToImmutableArray();
+            Omissions = scanOmissions;
             Progress = result.Progress;
             RefreshFilters();
             StatusText = stopped ? "Análisis cancelado. Los resultados disponibles son solo para inspección."
@@ -423,6 +440,12 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
                     _ when reported.ContainsKey(SkipReason.ScanBusy) => InspectionText.For(SkipReason.ScanBusy) + ".",
                     _ => "Análisis rechazado. Revise las omisiones y el alcance seleccionado."
                 };
+            if (current == generation && !stopped && !cancelRequested && !token.IsCancellationRequested &&
+                !folderScope && preparation is not null && result.Status is ScanStatus.Complete or ScanStatus.Partial)
+            {
+                Diagnostics = InspectionDiagnosis.FromObservations(scanMode, scope, result.Status,
+                    preparation.Roots, scanOmissions, result.Items);
+            }
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
@@ -828,6 +851,7 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
 
     private void ClearSnapshot()
     {
+        Diagnostics = null;
         InvalidateCleanup();
         completeRequest = null;
         completePlan = null;
