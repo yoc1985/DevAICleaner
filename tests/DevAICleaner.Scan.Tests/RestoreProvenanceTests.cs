@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -8,6 +9,13 @@ namespace DevAICleaner.Scan.Tests;
 
 public sealed class RestoreProvenanceTests : Fixture
 {
+    private const string AssetsName = "project.assets.json";
+    private static readonly string[] NoDirectoryImports =
+    [
+        "-p:ImportDirectoryBuildProps=false", "-p:ImportDirectoryBuildTargets=false",
+        "-p:ImportDirectoryPackagesProps=false"
+    ];
+
     [Fact]
     public async Task StandaloneAmbiguousAssetsWithActualProjectPathsAreNotCurrent()
     {
@@ -33,22 +41,74 @@ public sealed class RestoreProvenanceTests : Fixture
     [Fact]
     public async Task GenuineOfflinePackageFreeRestoreSetIsVisibleButNeverCurrent()
     {
-        var (project, _) = CreateProject();
+        var (project, obj) = CreateProject();
         await RestoreOffline(project);
-        var scanner = Scanner();
-        var request = Development(Root);
-        var result = await scanner.ScanAsync(request);
-        Assert.Equal(ScanStatus.Complete, result.Status);
-        Assert.Equal(5, result.Items.Length);
-        foreach (var item in result.Items)
-        {
-            Assert.Equal(CandidateKind.InspectionOnly, item.Kind);
-            Assert.Equal(SkipReason.ArtifactProvenanceUnverified, item.InspectionReason);
-            Assert.False(item.RecyclingAvailable);
-            var snapshot = await scanner.RevalidateAsync(request, item);
-            Assert.False(snapshot.IsCurrent);
-            Assert.Equal(item.InspectionReason, snapshot.Reason);
-        }
+        await AssertInspectionOnlyRestoreSet(Path.Combine(obj, AssetsName));
+    }
+
+    [Fact]
+    public async Task OfflineRestoreRegeneratesTheMovedAssetsLeafForTheNoRestoreBuild()
+    {
+        var (project, obj) = CreateProject();
+        var assets = Path.Combine(obj, AssetsName);
+        var source = Path.Combine(Root, "Library.cs");
+        var sentinel = Path.Combine(Root, "keep.txt");
+        Write(source, "public static class Library { public static int Value => 42; }");
+        Write(sentinel, "Synthetic user data; leave untouched.");
+        var protectedHashes = new[] { project, source, sentinel }.ToDictionary(path => path, HashFile);
+
+        await RestoreOffline(project);
+        AssertPackageFreeGraph(assets, project, obj);
+        var siblings = Directory.GetFiles(obj).Where(path => path != assets).ToDictionary(path => path, HashFile);
+        Assert.Equal(4, siblings.Count);
+        var saved = Path.Combine(Root, "saved-project.assets.json");
+        var originalHash = HashFile(assets);
+        File.Move(assets, saved);
+        Assert.False(File.Exists(assets), $"The original assets leaf is still at {assets}.");
+        Assert.All(siblings, entry => Assert.Equal(entry.Value, HashFile(entry.Key)));
+
+        await RestoreOffline(project);
+        Assert.True(File.Exists(assets), $"Offline restore did not regenerate {assets}.");
+        AssertPackageFreeGraph(assets, project, obj);
+        Assert.All(siblings.Keys, path => Assert.True(File.Exists(path), $"Missing restore sibling: {path}"));
+        await AssertInspectionOnlyRestoreSet(assets);
+
+        var dll = Path.Combine(Root, "bin", "Debug", "net10.0", "Example.dll");
+        Assert.False(File.Exists(dll));
+        var regeneratedHash = HashFile(assets);
+        var build = await BuildWithoutRestore(project);
+        Assert.True(build.ExitCode == 0, $"Offline build exit {build.ExitCode}: {build.Output}{build.Errors}");
+        AssertPath(assets, build.Output.Trim());
+        Assert.True(File.Exists(dll) && new FileInfo(dll).Length > 0, $"No compiled output at {dll}.");
+        Assert.Equal(regeneratedHash, HashFile(assets));
+        Assert.Equal(originalHash, HashFile(saved));
+        Assert.All(protectedHashes, entry => Assert.Equal(entry.Value, HashFile(entry.Key)));
+        Assert.Empty(Directory.EnumerateFileSystemEntries(Path.Combine(Root, "fixture-packages")));
+    }
+
+    [Fact]
+    public async Task AssetsFromAnotherEffectiveObjDoNotStandInForTheDefaultLeaf()
+    {
+        var (project, obj) = CreateProject();
+        var elsewhere = Path.Combine(Root, "alternate-obj");
+        var alternateAssets = Path.Combine(elsewhere, AssetsName);
+        var expectedAssets = Path.Combine(obj, AssetsName);
+        await RestoreOffline(project, $"-p:MSBuildProjectExtensionsPath={elsewhere}");
+
+        AssertPackageFreeGraph(alternateAssets, project, elsewhere);
+        Assert.False(File.Exists(expectedAssets), $"Alternate restore wrote the default leaf at {expectedAssets}.");
+        Directory.CreateDirectory(obj);
+        File.Copy(alternateAssets, expectedAssets);
+        await AssertNoCurrentItems(); // Genuine graph, but stale at this location.
+        File.Move(expectedAssets, Path.Combine(Root, "misplaced-project.assets.json"));
+        Assert.False(File.Exists(expectedAssets));
+
+        var build = await BuildWithoutRestore(project);
+        Assert.True(build.ExitCode != 0, $"Offline build succeeded without its default assets file: {expectedAssets}");
+        Assert.Contains($"NETSDK1004: Assets file '{expectedAssets}'", build.Output + build.Errors,
+            StringComparison.OrdinalIgnoreCase);
+        Assert.False(File.Exists(expectedAssets));
+        AssertPackageFreeGraph(alternateAssets, project, elsewhere);
     }
 
     [Theory]
@@ -101,9 +161,29 @@ public sealed class RestoreProvenanceTests : Fixture
         await AssertNoCurrentItems();
     }
 
+    private async Task AssertInspectionOnlyRestoreSet(string assets)
+    {
+        var scanner = Scanner();
+        var request = Development(Root);
+        var result = await scanner.ScanAsync(request);
+        Assert.Equal(ScanStatus.Complete, result.Status);
+        Assert.Equal(5, result.Items.Length);
+        Assert.Contains(result.Items, item => item.FullPath == assets);
+        foreach (var item in result.Items)
+        {
+            Assert.Equal(CandidateKind.InspectionOnly, item.Kind);
+            Assert.Equal(SkipReason.ArtifactProvenanceUnverified, item.InspectionReason);
+            Assert.False(item.RecyclingAvailable);
+            var snapshot = await scanner.RevalidateAsync(request, item);
+            Assert.False(snapshot.IsCurrent);
+            Assert.Equal(item.InspectionReason, snapshot.Reason);
+        }
+    }
+
     private async Task AssertNoCurrentItems()
     {
         var scan = await Scanner().ScanAsync(Development(Root));
+        Assert.Equal(ScanStatus.Complete, scan.Status);
         Assert.Empty(scan.Items);
         Assert.Equal(1, scan.Omissions[SkipReason.UnclassifiedArtifact]);
     }
@@ -115,40 +195,114 @@ public sealed class RestoreProvenanceTests : Fixture
         return (project, Path.Combine(Root, "obj"));
     }
 
-    private async Task RestoreOffline(string project)
+    private static string HashFile(string path) => Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path)));
+
+    private static void AssertPath(string expected, string actual) =>
+        Assert.Equal(Path.TrimEndingDirectorySeparator(expected), Path.TrimEndingDirectorySeparator(actual),
+            ignoreCase: true);
+
+    private void AssertPackageFreeGraph(string assets, string project, string obj)
     {
+        using var graph = JsonDocument.Parse(File.ReadAllBytes(assets));
+        var root = graph.RootElement;
+        var record = root.GetProperty("project");
+        var restore = record.GetProperty("restore");
+        AssertPath(project, restore.GetProperty("projectPath").GetString()!);
+        AssertPath(project, restore.GetProperty("projectUniqueName").GetString()!);
+        AssertPath(obj, restore.GetProperty("outputPath").GetString()!);
+        AssertPath(Path.Combine(Root, "empty-source"), Assert.Single(restore.GetProperty("sources").EnumerateObject()).Name);
+        AssertPath(Path.Combine(Root, "fixture-packages"),
+            Assert.Single(root.GetProperty("packageFolders").EnumerateObject()).Name);
+        Assert.Equal("net10.0", Assert.Single(restore.GetProperty("originalTargetFrameworks").EnumerateArray()).GetString());
+        var restoreFramework = Assert.Single(restore.GetProperty("frameworks").EnumerateObject());
+        Assert.Equal("net10.0", restoreFramework.Name);
+        Assert.Empty(restoreFramework.Value.GetProperty("projectReferences").EnumerateObject());
+        var framework = Assert.Single(record.GetProperty("frameworks").EnumerateObject());
+        Assert.Equal("net10.0", framework.Name);
+        var target = Assert.Single(root.GetProperty("targets").EnumerateObject());
+        Assert.Equal("net10.0", target.Name);
+        Assert.Empty(target.Value.EnumerateObject());
+        Assert.Empty(root.GetProperty("libraries").EnumerateObject());
+        var group = Assert.Single(root.GetProperty("projectFileDependencyGroups").EnumerateObject());
+        Assert.Equal("net10.0", group.Name);
+        Assert.Empty(group.Value.EnumerateArray());
+    }
+
+    private void CopyRepositorySdkPin()
+    {
+        var fixturePin = Path.Combine(Root, "global.json");
+        if (File.Exists(fixturePin))
+            return;
+
+        // Fixture roots are outside the checkout, so the child cannot inherit its SDK selection.
+        for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)
+        {
+            if (!File.Exists(Path.Combine(dir.FullName, "DevAICleaner.slnx")))
+                continue;
+            File.Copy(Path.Combine(dir.FullName, "global.json"), fixturePin);
+            return;
+        }
+        throw new InvalidOperationException("Run the restore provenance tests from the repository build output.");
+    }
+
+    private async Task RestoreOffline(string project, params string[] extraArgs)
+    {
+        CopyRepositorySdkPin();
         var config = Path.Combine(Root, "NuGet.Config");
         var source = Directory.CreateDirectory(Path.Combine(Root, "empty-source")).FullName;
         var packages = Directory.CreateDirectory(Path.Combine(Root, "fixture-packages")).FullName;
-        Write(config, "<configuration><packageSources><clear /></packageSources><fallbackPackageFolders><clear /></fallbackPackageFolders></configuration>");
+        if (!File.Exists(config))
+            Write(config, "<configuration><packageSources><clear /></packageSources><fallbackPackageFolders><clear /></fallbackPackageFolders></configuration>");
+        var restore = await RunFixtureDotnet(["restore", project, "--configfile", config, "--source", source,
+            "--packages", packages, "--disable-build-servers", "-p:NuGetAudit=false",
+            .. NoDirectoryImports, .. extraArgs]);
+        Assert.True(restore.ExitCode == 0, $"Offline restore exit {restore.ExitCode}: {restore.Output}{restore.Errors}");
+    }
+
+    private Task<(int ExitCode, string Output, string Errors)> BuildWithoutRestore(string project) =>
+        RunFixtureDotnet(["build", project, "--no-restore", "--disable-build-servers",
+            "-t:Build", "-v:quiet", "-getProperty:ProjectAssetsFile", .. NoDirectoryImports]);
+
+    private async Task<(int ExitCode, string Output, string Errors)> RunFixtureDotnet(string[] args)
+    {
         var start = new ProcessStartInfo(Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") ?? "dotnet.exe")
         {
             WorkingDirectory = Root, UseShellExecute = false, CreateNoWindow = true,
             RedirectStandardOutput = true, RedirectStandardError = true,
             StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8
         };
-        foreach (var arg in new[] { "restore", project, "--configfile", config, "--source", source,
-            "--packages", packages, "--disable-build-servers", "-p:NuGetAudit=false",
-            "-p:ImportDirectoryBuildProps=false", "-p:ImportDirectoryBuildTargets=false",
-            "-p:ImportDirectoryPackagesProps=false" })
+        foreach (var arg in args)
             start.ArgumentList.Add(arg);
+        var home = Directory.CreateDirectory(Path.Combine(Temp, "cli-home")).FullName;
+        start.Environment["HOME"] = start.Environment["USERPROFILE"] = start.Environment["DOTNET_CLI_HOME"] = home;
+        start.Environment["LOCALAPPDATA"] = start.Environment["APPDATA"] = home;
+        start.Environment["TEMP"] = start.Environment["TMP"] = start.Environment["TMPDIR"] = Temp;
+        start.Environment["NUGET_PACKAGES"] = Path.Combine(Root, "fixture-packages");
+        start.Environment["NUGET_HTTP_CACHE_PATH"] = Path.Combine(Temp, "http-cache");
+        start.Environment["NUGET_PLUGINS_CACHE_PATH"] = Path.Combine(Temp, "plugins-cache");
+        start.Environment["NUGET_SCRATCH"] = Path.Combine(Temp, "nuget-scratch");
+        start.Environment["DOTNET_ADD_GLOBAL_TOOLS_TO_PATH"] = "false";
+        start.Environment["DOTNET_GENERATE_ASPNET_CERTIFICATE"] = "false";
         start.Environment["DOTNET_CLI_TELEMETRY_OPTOUT"] = "1";
-        using var child = Process.Start(start) ?? throw new InvalidOperationException("Failed to start owned offline fixture restore.");
+        start.Environment["DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE"] = "true";
+        start.Environment["DOTNET_SDK_VULNERABILITY_CHECK_DISABLE"] = "true";
+        start.Environment["DOTNET_NOLOGO"] = "true";
+        start.Environment["DOTNET_CLI_UI_LANGUAGE"] = "en-US";
+        using var child = Process.Start(start) ?? throw new InvalidOperationException("Failed to start owned fixture dotnet.");
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         var output = child.StandardOutput.ReadToEndAsync(timeout.Token);
         var errors = child.StandardError.ReadToEndAsync(timeout.Token);
         try
         {
             await child.WaitForExitAsync(timeout.Token);
-            var diagnostics = (await output) + (await errors);
-            Assert.True(child.ExitCode == 0, $"Offline restore exit {child.ExitCode}: {diagnostics}");
+            return (child.ExitCode, await output, await errors);
         }
         finally
         {
             if (!child.HasExited)
             {
                 child.Kill(entireProcessTree: true);
-                Assert.True(child.WaitForExit(5_000), "Owned fixture restore did not stop.");
+                Assert.True(child.WaitForExit(5_000), "Owned fixture dotnet did not stop.");
             }
         }
     }
