@@ -273,7 +273,7 @@ public sealed class InspectionDiagnosticsTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public Task ProjectFolderResultsBindObservedGroupsWithoutSelectionOrReview(bool partial) => OnSta(async () =>
+    public Task ProjectFolderResultsBindExactVerifiedPathsWithoutSelectionOrReview(bool partial) => OnSta(async () =>
     {
         using var fixture = new Fixture();
         using var project = new ProjectFixture(fixture.Temp);
@@ -350,12 +350,16 @@ public sealed class InspectionDiagnosticsTests
             Assert.True(summary.IsVisible);
             Assert.Equal("Hallazgos por _carpeta", summary.Header);
             Assert.Equal("Hallazgos por carpeta", AutomationProperties.GetName(summary));
+            Assert.Contains("no quién la generó ni si se puede borrar", AutomationProperties.GetHelpText(summary));
             var details = Find<ListBox>(view, "InspectionDiagnosticsDetails");
             Assert.True(details.IsVisible && details.Focusable && details.IsTabStop);
             Assert.Contains("Carpetas", Assert.IsType<string>(details.Items[0]));
             Assert.Contains(details.Items.OfType<string>(), line =>
                 line.Contains("(estimación). No indican espacio recuperable.", StringComparison.Ordinal));
             Assert.Contains(details.Items.OfType<string>(), line => line.Contains("ni acreditan la procedencia", StringComparison.Ordinal));
+            var obj = Path.GetDirectoryName(project.Assets);
+            Assert.Contains($"Carpeta .NET obj con estructura de restauración verificada · {obj}", details.Items.OfType<string>());
+            Assert.DoesNotContain($"Carpeta .NET obj con estructura de restauración verificada · {observed}", details.Items.OfType<string>());
             Assert.All(result.Groups, group => Assert.Contains(group.Describe(result.Status), details.Items.OfType<string>()));
             Assert.False(Find<Button>(summary, "InspectionReviewFolder").IsVisible);
 

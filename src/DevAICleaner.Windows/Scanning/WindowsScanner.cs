@@ -219,6 +219,7 @@ internal sealed partial class ScanOperation(ScanRequest request, ScanProtectionC
 {
     private readonly long started = clock.GetTimestamp();
     private readonly List<CleanItem> items = [];
+    private readonly List<ProjectFolderEvidence> projectFolders = [];
     private readonly Dictionary<SkipReason, int> omissions = [];
     private readonly HashSet<FileIdentity> published = [];
     private readonly HashSet<FileIdentity> traversedRoots = [];
@@ -234,6 +235,9 @@ internal sealed partial class ScanOperation(ScanRequest request, ScanProtectionC
     private int manualRootIndex;
     private ImmutableArray<DetectionRule> customRules = [];
     private bool factoryEnabled = true;
+
+    internal ImmutableArray<DotnetRestoreFolderObservation> ProjectFolders =>
+        status is ScanStatus.Complete or ScanStatus.Partial ? [.. projectFolders.Select(evidence => evidence.Observation)] : [];
 
     internal ScanResult Run()
     {
@@ -274,6 +278,8 @@ internal sealed partial class ScanOperation(ScanRequest request, ScanProtectionC
         }
         catch (StopScan ex)
         {
+            // An interruption here may have prevented the final manual-root recheck.
+            projectFolders.Clear();
             Record(ex.Reason);
             status = ex.Reason == SkipReason.Cancelled ? ScanStatus.Cancelled : ScanStatus.Partial;
         }
@@ -288,6 +294,29 @@ internal sealed partial class ScanOperation(ScanRequest request, ScanProtectionC
         }
         var final = ProgressSnapshot();
         ReportProgress(final);
+        if (projectFolders.Count != 0)
+        {
+            try
+            {
+                for (var index = projectFolders.Count - 1; index >= 0; index--)
+                {
+                    try { RecheckProjectFolder(projectFolders[index]); }
+                    catch (ScanIoException ex)
+                    {
+                        projectFolders.RemoveAt(index);
+                        Record(ex.Reason);
+                        status = ScanStatus.Partial;
+                    }
+                }
+            }
+            catch (StopScan ex)
+            {
+                projectFolders.Clear();
+                Record(ex.Reason);
+                status = ex.Reason == SkipReason.Cancelled ? ScanStatus.Cancelled : ScanStatus.Partial;
+            }
+            final = ProgressSnapshot();
+        }
         return new(status, [.. items], omissions.ToImmutableDictionary(), final, bytes);
     }
 
@@ -311,16 +340,19 @@ internal sealed partial class ScanOperation(ScanRequest request, ScanProtectionC
             manualRootIndex++;
             ReportProgress(ProgressSnapshot());
             var first = items.Count;
+            var firstFolder = projectFolders.Count;
+            ManualSegment Segment() => new(root, first, items.Count - first,
+                firstFolder, projectFolders.Count - firstFolder);
             try
             {
                 if (ScanRoot(root.Target.Path))
-                    inspected.Add(new(root, first, items.Count - first));
+                    inspected.Add(Segment());
             }
             catch (StopScan ex) when (ex.Reason is SkipReason.EntryLimit or SkipReason.CandidateLimit)
             {
                 // Stop enumeration globally, but still validate observed roots within the
                 // remaining time budget before publishing the partial result.
-                inspected.Add(new(root, first, items.Count - first));
+                inspected.Add(Segment());
                 Record(ex.Reason);
                 status = ScanStatus.Partial;
                 break;
@@ -348,6 +380,7 @@ internal sealed partial class ScanOperation(ScanRequest request, ScanProtectionC
     private bool ScanRoot(ScanPath path)
     {
         var firstItem = items.Count;
+        var firstFolder = projectFolders.Count;
         try
         {
             using var source = OpenDistinctManualSource(activeManualRoot);
@@ -400,6 +433,7 @@ internal sealed partial class ScanOperation(ScanRequest request, ScanProtectionC
                 for (var index = firstItem; index < items.Count; index++)
                     published.Remove(items[index].Identity);
                 items.RemoveRange(firstItem, items.Count - firstItem);
+                projectFolders.RemoveRange(firstFolder, projectFolders.Count - firstFolder);
                 status = ScanStatus.Partial;
             }
             Record(ex.Reason);
@@ -407,7 +441,7 @@ internal sealed partial class ScanOperation(ScanRequest request, ScanProtectionC
         }
     }
 
-    private readonly record struct ManualSegment(ManualSearchRoot Root, int Start, int Count);
+    private readonly record struct ManualSegment(ManualSearchRoot Root, int Start, int Count, int FolderStart, int FolderCount);
 
     private void RecheckManualRoots(List<ManualSegment> inspected)
     {
@@ -425,6 +459,7 @@ internal sealed partial class ScanOperation(ScanRequest request, ScanProtectionC
             catch (ScanIoException ex)
             {
                 items.RemoveRange(segment.Start, segment.Count);
+                projectFolders.RemoveRange(segment.FolderStart, segment.FolderCount);
                 Record(ex.Reason);
                 status = ScanStatus.Partial;
             }

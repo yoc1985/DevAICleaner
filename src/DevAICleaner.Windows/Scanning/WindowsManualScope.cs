@@ -3,6 +3,7 @@ using System.Security;
 using DevAICleaner.Core;
 using DevAICleaner.Core.ManualSelection;
 using DevAICleaner.Core.RuleEditing;
+using DevAICleaner.Windows.ApprovedRoots;
 
 namespace DevAICleaner.Windows.Scanning;
 
@@ -69,23 +70,44 @@ public sealed partial class WindowsScanner
         IProgress<ManualScanProgress>? progress, SavedManualSource? savedSource)
     {
         ArgumentNullException.ThrowIfNull(plan);
-        if (plan is not PreparedManualScan prepared || !ReferenceEquals(prepared.Owner, this))
-            return Task.FromResult(new ScanResult(ScanStatus.Refused, [],
-                ImmutableDictionary<SkipReason, int>.Empty.Add(SkipReason.InvalidRoot, 1), default, 0));
+        return ScanOnlyAsync();
 
-        return ScanAndPublishAsync(prepared);
-
-        async Task<ScanResult> ScanAndPublishAsync(PreparedManualScan source)
-        {
-            var observation = BeginManualObservation(source, savedSource);
-            var result = await ReadManualAsync(source, cancellationToken, progress).ConfigureAwait(false);
-            PublishManualObservation(observation, result, cancellationToken);
-            return result;
-        }
+        async Task<ScanResult> ScanOnlyAsync() => (await ScanManualReportAsync(plan, cancellationToken, progress,
+            savedSource, inspectProjectFolders: false).ConfigureAwait(false)).Scan;
     }
 
-    private Task<ScanResult> ReadManualAsync(PreparedManualScan prepared, CancellationToken cancellationToken,
-        IProgress<ManualScanProgress>? progress = null)
+    internal Task<ManualProjectScanResult> ScanManualProjectFoldersAsync(ManualScanPlan plan,
+        CancellationToken cancellationToken = default, IProgress<ManualScanProgress>? progress = null,
+        ApprovedRootRegistry? registry = null, ApprovedRootSelection? selection = null)
+    {
+        var saved = registry is not null && selection is not null &&
+            plan is PreparedManualScan { Request.Selections.Length: 1 } prepared &&
+            prepared.Request.Selections[0] == selection.Path && IsApprovedRootPlan(plan, selection)
+            ? new SavedManualSource(registry, selection, cancellationToken) : null;
+        return ScanManualReportAsync(plan, cancellationToken, progress, saved, inspectProjectFolders: true);
+    }
+
+    private async Task<ManualProjectScanResult> ScanManualReportAsync(ManualScanPlan plan, CancellationToken cancellationToken,
+        IProgress<ManualScanProgress>? progress, SavedManualSource? savedSource, bool inspectProjectFolders)
+    {
+        ArgumentNullException.ThrowIfNull(plan);
+        if (plan is not PreparedManualScan prepared || !ReferenceEquals(prepared.Owner, this))
+            return new(new(ScanStatus.Refused, [],
+                ImmutableDictionary<SkipReason, int>.Empty.Add(SkipReason.InvalidRoot, 1), default, 0), []);
+
+        var observation = BeginManualObservation(prepared, savedSource);
+        var report = await ReadManualReportAsync(prepared, cancellationToken, progress,
+            inspectProjectFolders && prepared.Request is { Mode: CleanMode.AiDev, Scope: ManualScopeKind.Folders })
+            .ConfigureAwait(false);
+        PublishManualObservation(observation, report.Scan, cancellationToken);
+        return report;
+    }
+
+    private async Task<ScanResult> ReadManualAsync(PreparedManualScan prepared, CancellationToken cancellationToken) =>
+        (await ReadManualReportAsync(prepared, cancellationToken, null, inspectProjectFolders: false).ConfigureAwait(false)).Scan;
+
+    private Task<ManualProjectScanResult> ReadManualReportAsync(PreparedManualScan prepared, CancellationToken cancellationToken,
+        IProgress<ManualScanProgress>? progress, bool inspectProjectFolders)
     {
         var request = new ScanRequest(prepared.Request.Mode, prepared.Roots.Select(root => root.Target.Path.Value),
             prepared.Request.Settings, prepared.Request.Limits);
@@ -95,14 +117,19 @@ public sealed partial class WindowsScanner
             if (!wait.IsStopped())
                 progress?.Report(snapshot);
         }
-        return ReadAsync(wait, cancellationToken, () => new ScanOperation(request, context, clock, wait.IsStopped, wait,
-            manual: new(prepared.Policy, prepared.Roots, prepared.Preview, Report, prepared.Catalog)).Run(),
-            stop => stop switch
+        return ReadAsync(wait, cancellationToken, () =>
+            {
+                var operation = new ScanOperation(request, context, clock, wait.IsStopped, wait,
+                    manual: new(prepared.Policy, prepared.Roots, prepared.Preview, Report, prepared.Catalog, inspectProjectFolders));
+                var scan = operation.Run();
+                return new ManualProjectScanResult(scan, operation.ProjectFolders);
+            },
+            stop => new(stop switch
             {
                 ReadStop.Cancelled => wait.Stop(ScanStatus.Cancelled, SkipReason.Cancelled),
                 ReadStop.Busy => wait.Stop(ScanStatus.Refused, SkipReason.ScanBusy),
                 _ => wait.Stop(ScanStatus.Partial, SkipReason.ElapsedLimit)
-            });
+            }, []));
     }
 
     public async Task<ScanRevalidation> RevalidateManualAsync(ManualScanPlan plan, CleanItem item,
@@ -313,7 +340,8 @@ public sealed partial class WindowsScanner
 }
 
 internal sealed record ManualTraversal(EffectiveScanPolicy Policy, ImmutableArray<ManualSearchRoot> Roots,
-    ImmutableArray<ManualRootSelection> Preview, Action<ManualScanProgress> Report, DetectionCatalog? Catalog);
+    ImmutableArray<ManualRootSelection> Preview, Action<ManualScanProgress> Report, DetectionCatalog? Catalog,
+    bool InspectProjectFolders);
 internal sealed record ManualSearchRoot(string Label, ManualRootAnchor Source, CleanMode SourceMode, ManualRootAnchor Target);
 
 internal sealed record ManualRootAnchor(ScanPath Path, PhysicalPath Physical, FileIdentity Identity, long Created,

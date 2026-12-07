@@ -1,6 +1,7 @@
 using System.Collections.Immutable;
 using System.IO;
 using DevAICleaner.Core;
+using DevAICleaner.Windows.Scanning;
 
 namespace DevAICleaner.Desktop.Workflow;
 
@@ -31,10 +32,14 @@ internal sealed record InspectionDiagnosticGroup(InspectionFamily Family, string
 // Frozen, display-only data: no original scanner objects, commands, or cleanup eligibility.
 internal sealed record InspectionDiagnosis(CleanMode Mode, ManualScopeKind Scope, ScanStatus Status,
     ImmutableArray<ManualRootSelection> Roots, ImmutableArray<ScanOmission> Omissions,
-    ImmutableArray<InspectionDiagnosticGroup> Groups, int FileCount, long ObservedBytes)
+    ImmutableArray<InspectionDiagnosticGroup> Groups, int FileCount, long ObservedBytes,
+    ImmutableArray<DotnetRestoreFolderObservation> ProjectFolders)
 {
     public string Header => Scope == ManualScopeKind.Folders ? "Hallazgos por _carpeta" : "Diag_nóstico del análisis";
     public string Title => Scope == ManualScopeKind.Folders ? "Hallazgos por carpeta" : "Diagnóstico del análisis";
+    public string HelpText => Scope == ManualScopeKind.Folders
+        ? "Solo lectura. Un resultado .NET obj verifica la estructura observada, no quién la generó ni si se puede borrar."
+        : "Resumen en solo lectura del análisis sin filtros de la tabla.";
 
     public ImmutableArray<string> Lines
     {
@@ -67,7 +72,10 @@ internal sealed record InspectionDiagnosis(CleanMode Mode, ManualScopeKind Scope
                     ? new[] { "Cobertura no confirmada: no se sabe qué raíces previstas se recorrieron por completo." } : [],
                 Omissions.IsEmpty ? "Omisiones del análisis: ninguna registrada." : "Omisiones globales del análisis (no por grupo):",
                 .. Omissions.Select(omission => omission.Text),
-                .. Groups.IsEmpty ? new[] { "No se registraron hallazgos en este análisis." }
+                .. ProjectFolders.IsEmpty ? [] : new[] { "Carpetas .NET obj (solo lectura): se comprobó el contenido de cada carpeta "
+                    + "mostrada. No se acredita quién lo generó, no se recomienda borrarlo y no se habilitan acciones. No se aplica un filtro de fecha." },
+                .. ProjectFolders.Select(folder => $"Carpeta .NET obj con estructura de restauración verificada · {folder.FullPath}"),
+                .. Groups.IsEmpty && ProjectFolders.IsEmpty ? new[] { "No se registraron hallazgos en este análisis." }
                     : Groups.Select(group => group.Describe(Status))
             ];
         }
@@ -75,7 +83,7 @@ internal sealed record InspectionDiagnosis(CleanMode Mode, ManualScopeKind Scope
 
     internal static InspectionDiagnosis FromObservations(CleanMode mode, ManualScopeKind scope, ScanStatus status,
         ImmutableArray<ManualRootSelection> roots, ImmutableArray<ScanOmission> omissions,
-        ImmutableArray<InspectionObservation> observations)
+        ImmutableArray<InspectionObservation> observations, ImmutableArray<DotnetRestoreFolderObservation> projectFolders = default)
     {
         var groups = new Dictionary<(InspectionFamily, string?), InspectionDiagnosticGroup>(new LocationComparer());
         var seen = new HashSet<FileIdentity>();
@@ -108,7 +116,9 @@ internal sealed record InspectionDiagnosis(CleanMode Mode, ManualScopeKind Scope
         return new(mode, scope, status, roots, omissions,
             [.. groups.Values.OrderByDescending(group => group.ObservedBytes).ThenBy(group => group.Family)
                 .ThenBy(group => group.Folder, StringComparer.OrdinalIgnoreCase).ThenBy(group => group.Folder, StringComparer.Ordinal)],
-            fileCount, bytes);
+            fileCount, bytes, mode == CleanMode.AiDev && scope == ManualScopeKind.Folders && !projectFolders.IsDefaultOrEmpty
+                ? [.. projectFolders.OrderBy(folder => folder.FullPath, StringComparer.OrdinalIgnoreCase)
+                    .ThenBy(folder => folder.FullPath, StringComparer.Ordinal)] : []);
     }
 
     private static long AddBytes(long sum, long bytes) => sum + Math.Min(Math.Max(0L, bytes), long.MaxValue - sum);

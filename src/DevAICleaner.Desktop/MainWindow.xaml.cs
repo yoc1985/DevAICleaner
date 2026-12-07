@@ -1,6 +1,8 @@
+using System.Text.Json;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
+using DevAICleaner.Core;
 using DevAICleaner.Desktop.AgentAccess;
 using DevAICleaner.Desktop.ApprovedRoots;
 using DevAICleaner.Desktop.Cleanup;
@@ -52,6 +54,7 @@ public partial class MainWindow : Window
 
         var editor = new RuleEditorView(createStore);
         var preferences = new InspectionPreferences(createStore);
+        HarnessTemporaryFoldersWindow? temporaries = null;
         var agent = new AgentAccessView(scanner, () =>
         {
             Dispatcher.VerifyAccess();
@@ -88,6 +91,39 @@ public partial class MainWindow : Window
                     approved.RetireView();
             };
         }
+        var temporaryScan = new HarnessTemporaryFolderScan();
+        var temporaryWorker = new SemaphoreSlim(1, 1);
+        var temporaryTab = new TabItem { Header = "_Temporales de IA" };
+        AutomationProperties.SetAutomationId(temporaryTab, "HarnessTemporaryFoldersTab");
+        var temporaryButton = new Button
+        {
+            Content = "_Abrir inspección de temporales…", Padding = new(8, 4, 8, 4),
+            HorizontalAlignment = HorizontalAlignment.Left, Margin = new(0, 8, 0, 0)
+        };
+        AutomationProperties.SetAutomationId(temporaryButton, "OpenHarnessTemporaryFolders");
+        temporaryButton.Click += (_, _) =>
+        {
+            if (temporaries is not null)
+            {
+                temporaries.Activate();
+                return;
+            }
+            temporaries = new(InspectTemporaryFoldersAsync,
+                () => ReferenceEquals(inspection.DataContext, model) ? model.SessionSettings : null,
+                DateTimeOffset.UtcNow) { Owner = this };
+            temporaries.Closed += (_, _) => temporaries = null;
+            temporaries.Show();
+        };
+        var temporaryPanel = new StackPanel { Margin = new(12) };
+        temporaryPanel.Children.Add(new TextBlock
+        {
+            Text = "Inspeccione subcarpetas de una ubicación elegida para temporales de IA, sin modificar archivos.",
+            TextWrapping = TextWrapping.Wrap
+        });
+        temporaryPanel.Children.Add(temporaryButton);
+        temporaryTab.Content = temporaryPanel;
+        tabs.Items.Add(temporaryTab);
+
         tabs.SelectedItem = agentTab;
         Content = tabs;
 
@@ -108,11 +144,15 @@ public partial class MainWindow : Window
         void OnInspectionChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs args)
         {
             if (string.IsNullOrEmpty(args.PropertyName) || args.PropertyName == nameof(InspectionViewModel.ProtectedPaths))
+            {
                 agent.InvalidateProtections();
+                temporaries?.InvalidateProtections();
+            }
         }
 
         void OnInspectionContextChanged(object sender, DependencyPropertyChangedEventArgs args)
         {
+            temporaries?.InvalidateProtections();
             approved?.RetireView();
             model.RetireDetachedSavedRoot();
             agent.InvalidateProtections();
@@ -123,8 +163,40 @@ public partial class MainWindow : Window
 
         void OnPreferencesChanged()
         {
+            temporaries?.InvalidateProtections();
             agent.SetPreferencesAvailable(preferences.Snapshot is not null);
             model.OnPreferencesChanged();
+        }
+
+        async Task<HarnessTemporaryFolderResult> InspectTemporaryFoldersAsync(string root, DateTimeOffset cutoff,
+            ScanSettings session, CancellationToken token)
+        {
+            var admitted = preferences.Snapshot;
+            await temporaryWorker.WaitAsync(token).ConfigureAwait(false);
+            try
+            {
+                return await Task.Run(async () =>
+                {
+                    var store = createStore();
+                    if (store.Open(admitted).Snapshot is not { } current ||
+                        admitted is not null && !admitted.IsSameRevision(current))
+                        return Unavailable();
+                    var restrictions = ScanSettings.Parse(JsonSerializer.Serialize(new
+                    {
+                        schemaVersion = 1,
+                        disabledRuleIds = Array.Empty<string>(),
+                        protectedPaths = current.Catalog.ManualProtections.ProtectedPaths
+                            .Union(session.ProtectedPaths, StringComparer.OrdinalIgnoreCase)
+                    }));
+                    var result = await temporaryScan.InspectAsync(root, cutoff, restrictions, token).ConfigureAwait(false);
+                    token.ThrowIfCancellationRequested();
+                    return current.IsSameRevision(store.Open(current).Snapshot) ? result : Unavailable();
+                }, token).ConfigureAwait(false);
+            }
+            finally { temporaryWorker.Release(); }
+
+            static HarnessTemporaryFolderResult Unavailable() =>
+                new(ScanStatus.Refused, [], 0, SkipReason.ProtectionUnavailable);
         }
     }
 }
