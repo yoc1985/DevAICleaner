@@ -181,10 +181,8 @@ internal sealed partial class ScanOperation
                     || !SHA256.HashData(file.ReadStableBytes(2 * 1024 * 1024, Checkpoint)).AsSpan().SequenceEqual(artifact.Digest))
                     throw new ScanIoException(SkipReason.ObjectChanged);
             }
-            for (var dir = obj; dir is not null; dir = dir.Parent)
-                if (!ReferenceEquals(dir, git?.Root) && HasUnexpectedGit(dir))
-                    return;
-            git?.Guard();
+            if (!CheckGitBoundary())
+                return;
             VerifyObservation(parent);
             VerifyObservation(obj);
             VerifyObservation(marker);
@@ -210,11 +208,32 @@ internal sealed partial class ScanOperation
                 Publish(file, CandidateKind.InspectionOnly, SnapshotOf(file, tree),
                     git is null ? SkipReason.ArtifactProvenanceUnverified : SkipReason.GitUnverified);
             }
+            if (manual?.InspectProjectFolders == true && activeManualRoot is { } root)
+            {
+                // Publishing file progress can call out; recheck while all handles are still held.
+                if (!CheckGitBoundary())
+                    return;
+                VerifyObservation(parent);
+                VerifyObservation(marker);
+                foreach (var file in verified)
+                    VerifyObservation(file);
+                VerifyObservation(obj);
+                projectFolders.Add(new(obj.FullPath, root.Target.Path.Value));
+            }
         }
         finally
         {
             foreach (var file in verified)
                 file.Dispose();
+        }
+
+        bool CheckGitBoundary()
+        {
+            for (var dir = obj; dir is not null; dir = dir.Parent)
+                if (!ReferenceEquals(dir, git?.Root) && HasUnexpectedGit(dir))
+                    return false;
+            git?.Guard();
+            return true;
         }
     }
 

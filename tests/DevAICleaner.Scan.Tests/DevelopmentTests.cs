@@ -3,11 +3,132 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using DevAICleaner.Core;
+using DevAICleaner.Windows.Scanning;
 
 namespace DevAICleaner.Scan.Tests;
 
 public sealed class DevelopmentTests : Fixture
 {
+    [Fact]
+    public async Task ManualFolderReportKeepsExactPathsWithoutChangingFileObservationsOrApplyingAnAgeCutoff()
+    {
+        var selectedRoot = Path.Combine(Root, "selected");
+        var (_, recent) = Project(Path.Combine(selectedRoot, "recent"));
+        var (_, old) = Project(Path.Combine(selectedRoot, "old"));
+        Project(Path.Combine(Root, "outside"));
+        File.SetLastWriteTimeUtc(recent, Now.UtcDateTime);
+        File.SetLastWriteTimeUtc(old, Now.UtcDateTime.AddYears(-1));
+
+        var scanner = Scanner();
+        var plan = await Prepare(scanner, selectedRoot);
+        var unscopedFiles = await scanner.ScanAsync(Development(selectedRoot));
+        var manualFiles = await scanner.ScanManualAsync(plan);
+        var report = await scanner.ScanManualProjectFoldersAsync(plan);
+
+        Assert.Equal(ScanStatus.Complete, report.Scan.Status);
+        Assert.Equal(new[] { old, recent }, report.Scan.Items.Select(item => item.FullPath).OrderBy(path => path, StringComparer.Ordinal));
+        Assert.Equal(new[] { Path.GetDirectoryName(old), Path.GetDirectoryName(recent) },
+            report.ProjectFolders.Select(folder => folder.FullPath).OrderBy(path => path, StringComparer.Ordinal));
+        Assert.All(report.ProjectFolders, folder => Assert.Equal(selectedRoot, folder.SearchRoot));
+        foreach (var baseline in new[] { unscopedFiles, manualFiles })
+        {
+            Assert.Equal(baseline.Status, report.Scan.Status);
+            Assert.Equal(baseline.Omissions.OrderBy(entry => entry.Key), report.Scan.Omissions.OrderBy(entry => entry.Key));
+            Assert.Equal(baseline.EntriesVisited, report.Scan.EntriesVisited);
+            Assert.Equal(baseline.EstimatedBytes, report.Scan.EstimatedBytes);
+            Assert.Equal(DescribeFiles(baseline), DescribeFiles(report.Scan));
+        }
+
+        static object[] DescribeFiles(ScanResult scan) => scan.Items.OrderBy(item => item.FullPath, StringComparer.Ordinal)
+            .Select(item => (object)(item.FullPath, item.Kind, item.IsDirectory, item.InspectionReason,
+                item.Identity, item.Rule.Id, item.EstimatedBytes, item.LastWriteTimeUtc, item.RecyclingAvailable)).ToArray();
+    }
+
+    [Theory]
+    [InlineData("nested", SkipReason.UnclassifiedArtifact)]
+    [InlineData("protected", SkipReason.ProtectedPath)]
+    [InlineData("invalid", SkipReason.UnclassifiedArtifact)]
+    [InlineData("selected-leaf", SkipReason.MissingProjectContext)]
+    [InlineData("tracked", SkipReason.TrackedByGit)]
+    [InlineData("limited", SkipReason.EntryLimit)]
+    public async Task IncompleteOrUnrecognizedObjCutCannotProduceAFolderResult(string variant, SkipReason reason)
+    {
+        var (_, assets) = Project(Root);
+        var obj = Path.GetDirectoryName(assets)!;
+        if (variant == "nested")
+            Write(Path.Combine(obj, "nested", "data.txt"), "not generated");
+        if (variant == "invalid")
+            Write(assets, "{}");
+        if (variant == "tracked")
+            Index(Root, "obj/project.assets.json");
+        var scanner = variant == "protected" ? Scanner(assets) : Scanner();
+        var limits = variant == "limited" ? new ScanLimits(3, 10, TimeSpan.FromSeconds(15)) : null;
+        var plan = await Prepare(scanner, variant == "selected-leaf" ? obj : Root, limits);
+        var report = await scanner.ScanManualProjectFoldersAsync(plan);
+
+        Assert.Empty(report.ProjectFolders);
+        Assert.Empty(report.Scan.Items);
+        Assert.Contains(reason, report.Scan.Omissions.Keys);
+    }
+
+    [Fact]
+    public async Task ReplacedPreparedRootAndCancelledReportDoNotProduceFolderResults()
+    {
+        var selected = Path.Combine(Root, "selected");
+        Project(selected);
+        var scanner = Scanner();
+        var plan = await Prepare(scanner, selected);
+        var cancelled = await scanner.ScanManualProjectFoldersAsync(plan, new CancellationToken(canceled: true));
+        Assert.Equal(ScanStatus.Cancelled, cancelled.Scan.Status);
+        Assert.Empty(cancelled.ProjectFolders);
+
+        Directory.Move(selected, selected + "-original");
+        Project(selected);
+        var stale = await scanner.ScanManualProjectFoldersAsync(plan);
+        Assert.Equal(ScanStatus.Partial, stale.Scan.Status);
+        Assert.Empty(stale.ProjectFolders);
+        Assert.Contains(SkipReason.ObjectChanged, stale.Scan.Omissions.Keys);
+    }
+
+    [Fact]
+    public async Task RootRecheckDropsOnlyTheFolderResultsForTheReplacedRoot()
+    {
+        var first = Path.Combine(Root, "first");
+        var second = Path.Combine(Root, "other");
+        Project(first);
+        var (_, remaining) = Project(second);
+        var scanner = Scanner();
+        var preparation = await scanner.PrepareManualAsync(new(CleanMode.AiDev, ManualScopeKind.Folders, [first, second]));
+        Assert.Equal(ScanStatus.Complete, preparation.Status);
+        var changed = false;
+        var report = await scanner.ScanManualProjectFoldersAsync(preparation.Plan!, progress: new InlineProgress(progress =>
+        {
+            if (progress.Selection != second || changed)
+                return;
+            changed = true;
+            Directory.Move(first, first + "-original");
+            Project(first);
+        }));
+
+        Assert.True(changed);
+        Assert.Equal(ScanStatus.Partial, report.Scan.Status);
+        Assert.Contains(SkipReason.ObjectChanged, report.Scan.Omissions.Keys);
+        Assert.Equal(remaining, Assert.Single(report.Scan.Items).FullPath);
+        Assert.Equal(new DotnetRestoreFolderObservation(Path.GetDirectoryName(remaining)!, second), Assert.Single(report.ProjectFolders));
+    }
+
+    private sealed class InlineProgress(Action<ManualScanProgress> report) : IProgress<ManualScanProgress>
+    {
+        public void Report(ManualScanProgress value) => report(value);
+    }
+
+    private static async Task<ManualScanPlan> Prepare(WindowsScanner scanner, string folder, ScanLimits? limits = null)
+    {
+        var preparation = await scanner.PrepareManualAsync(new(CleanMode.AiDev, ManualScopeKind.Folders, [folder], limits: limits));
+        Assert.Equal(ScanStatus.Complete, preparation.Status);
+        return Assert.IsAssignableFrom<ManualScanPlan>(preparation.Plan);
+    }
+
     [Fact]
     public async Task RecognizesTransitionalRestoreFilesInContiguousSdkProject()
     {
