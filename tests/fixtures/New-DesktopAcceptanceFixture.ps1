@@ -1,0 +1,357 @@
+#Requires -Version 5.1
+<#
+.SYNOPSIS
+Creates a fresh synthetic pair for the stock Desktop's manual review. Does not launch Desktop.
+.PARAMETER DeveloperParent
+An existing ordinary local fixed NTFS folder, outside profiles, protected paths and Git checkouts.
+Use its full canonical path, with no trailing separator. Only a new uniquely named child is created.
+.PARAMETER TestOnlyTempParent
+For standalone generator tests only: an existing off-system NTFS parent, subject to the same
+restrictions as DeveloperParent and separate from it. Does NOT redirect the stock Desktop's Temp.
+Omit this parameter for manual Desktop review. The stock path is LocalApplicationData\Temp.
+.EXAMPLE
+$fixture = & .\New-DesktopAcceptanceFixture.ps1 -DeveloperParent 'D:\FixtureStaging'
+$fixture.TempRoot; $fixture.DeveloperRoot; $fixture.Files
+.OUTPUTS
+One object with the run ID, temp mode, both full folder paths and a map of full file paths.
+On failure, any partial synthetic output is left in place; do not use it as a complete fixture.
+#>
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][string] $DeveloperParent,
+    [ValidateNotNullOrEmpty()][string] $TestOnlyTempParent
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+if ($PSVersionTable.PSEdition -ne 'Desktop' -or ![Environment]::Is64BitProcess) {
+    throw 'Run this generator in 64-bit Windows PowerShell 5.1.'
+}
+
+# Define only the needed native signatures in memory. Win32 provides canonical NTFS volume
+# checks; NtCreateFile provides an atomic create-and-pin (no mkdir/reopen window), relative
+# to the already pinned parent. It also avoids MAX_PATH and does not change Windows policy.
+function New-FixtureInterop {
+    $name = [Reflection.AssemblyName]::new("DesktopFixture$([guid]::NewGuid().ToString('N'))")
+    $assembly = [AppDomain]::CurrentDomain.DefineDynamicAssembly($name, [Reflection.Emit.AssemblyBuilderAccess]::Run)
+    $type = $assembly.DefineDynamicModule($name.Name).DefineType('DesktopFixtureNative', 'Public')
+    $buffer = [Text.StringBuilder]
+    $pointer = [IntPtr]
+    $handle = [Microsoft.Win32.SafeHandles.SafeFileHandle]
+    $u32ref = [uint32].MakeByRefType()
+    $imports = @{
+        GetDriveTypeW = @('kernel32.dll', [uint32], [string])
+        GetVolumeNameForVolumeMountPointW = @('kernel32.dll', [int], [string], $buffer, [uint32])
+        QueryDosDeviceW = @('kernel32.dll', [uint32], [string], $buffer, [uint32])
+        CreateFileW = @('kernel32.dll', $handle, [string], [uint32], [uint32], $pointer, [uint32], [uint32], $pointer)
+        GetFinalPathNameByHandleW = @('kernel32.dll', [uint32], $handle, $buffer, [uint32], [uint32])
+        GetFileInformationByHandleEx = @('kernel32.dll', [int], $handle, [int], [uint64].MakeByRefType(), [uint32])
+        GetVolumeInformationByHandleW = @('kernel32.dll', [int], $handle, $pointer, [uint32], $pointer, $pointer, $pointer, $buffer, [uint32])
+        GetProfilesDirectoryW = @('userenv.dll', [int], $buffer, $u32ref)
+        SetFileTime = @('kernel32.dll', [int], $handle, $pointer, $pointer, [long].MakeByRefType())
+        NtCreateFile = @('ntdll.dll', [int], $pointer.MakeByRefType(), [uint32], $pointer, $pointer,
+            $pointer, [uint32], [uint32], [uint32], [uint32], $pointer, [uint32])
+    }
+    foreach ($entry in $imports.GetEnumerator()) {
+        $dll, $result, $arguments = $entry.Value
+        $method = $type.DefinePInvokeMethod($entry.Key, $dll, $entry.Key, 'Public, Static, PinvokeImpl', 'Standard',
+            $result, [type[]] $arguments, 'Winapi', 'Unicode')
+        $method.SetImplementationFlags($method.GetMethodImplementationFlags() -bor [Reflection.MethodImplAttributes]::PreserveSig)
+    }
+    $type.CreateType()
+}
+
+function Assert-FixturePath([string] $Path) {
+    if ($Path -cnotmatch '^[A-Za-z]:\\.' -or $Path.Length -gt 1024) {
+        throw "An ordinary absolute local folder path is required: '$Path'."
+    }
+    $parts = $Path.Substring(3).Split('\')
+    if ($parts.Length -gt 60) { throw "Too many path components: '$Path'." }
+    foreach ($part in $parts) {
+        if (!$part -or $part.Length -gt 255 -or $part.StartsWith(' ') -or $part.EndsWith(' ') -or
+            $part.EndsWith('.') -or $part -match '[/:*?"<>|~\p{Cc}\p{Cs}\p{Cf}]' -or
+            $part.Split('.')[0].TrimEnd() -match '^(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[0-9\u00B9\u00B2\u00B3])$') {
+            throw "Refusing an ambiguous folder path: '$Path'."
+        }
+    }
+}
+
+function Test-AtOrBelow([string] $Path, [string] $Root) {
+    $Path.Equals($Root, [StringComparison]::OrdinalIgnoreCase) -or
+        $Path.StartsWith("$Root\", [StringComparison]::OrdinalIgnoreCase)
+}
+
+function Assert-OutsideProtected([string] $Path, [bool] $StockTemp, [string] $Volume) {
+    # Stock Temp alone can be inside the current user profile/LocalApplicationData.
+    $blocked = $protectedPaths
+    if (!$StockTemp) { $blocked += @($profiles, $currentProfile, $local, $stockTempPath) }
+    foreach ($root in $blocked) {
+        if ((Test-AtOrBelow $Path $root) -or ($Volume -and
+            (Test-AtOrBelow $Path.Substring(2) $root.Substring(2)) -and
+            $Volume.Equals((Get-FixtureVolume $root.Substring(0, 3)), [StringComparison]::OrdinalIgnoreCase))) {
+            throw "Refusing a protected folder path: '$Path'."
+        }
+    }
+    foreach ($part in $Path.Substring(3).ToLowerInvariant().Split('\')) {
+        if ($part -cmatch '^dac-(temp|dev)-[0-9a-f]{32}$') { throw "An existing fixture cannot be a parent: '$Path'." }
+        # Match the stock scanner's immutable protected component rules.
+        if ($part -cmatch '^(windows|program files|program files \(x86\)|programdata|windowsapps|system volume information|\$recycle\.bin|recovery|storage|workspacestorage|globalstorage|sessions?|config|configuration|secrets|credentials|\.ssh|\.aws|\.azure|\.gnupg|\.vscode|\.idea|\.vs|models|runtimes)$' -or
+            $part -cmatch '^(\.env|\.git|appsettings\.|id_rsa|id_ed25519)' -or
+            $part -cmatch '(^|[._-])(secrets?|credentials?|tokens?|passwords?|sessions?|config|settings)([._-]|$)' -or
+            $part -cmatch '(^|[._-])(pem|key|pfx|p12|kdbx|keystore|ini)$') {
+            throw "Refusing a protected folder component: '$Path'."
+        }
+    }
+}
+
+function Get-FixtureVolume([string] $Drive) {
+    $volume = [Text.StringBuilder]::new(64)
+    if ($native::GetDriveTypeW($Drive) -ne 3 -or
+        !$native::GetVolumeNameForVolumeMountPointW($Drive, $volume, 64) -or
+        $volume.ToString() -notmatch '^\\\\\?\\Volume\{[0-9a-f-]{36}\}\\$') {
+        throw "Expected a fixed local volume: '$Drive'."
+    }
+    # A DOS alias, including SUBST, must not redirect either protection checks or writes.
+    $dos, $device = [Text.StringBuilder]::new(4096), [Text.StringBuilder]::new(4096)
+    $guid = $volume.ToString()
+    if (!$native::QueryDosDeviceW($Drive.Substring(0, 2), $dos, 4096) -or
+        !$native::QueryDosDeviceW($guid.Substring(4).TrimEnd('\'), $device, 4096) -or
+        !$dos.ToString().Equals($device.ToString(), [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Refusing an aliased drive: '$Drive'."
+    }
+    $guid
+}
+
+function Open-FixtureChild($Parent, [string] $Name, [string] $Kind) {
+    # x64 layout: UNICODE_STRING (0..15), OBJECT_ATTRIBUTES (16..63), IO_STATUS_BLOCK (64..79).
+    $marshal = [Runtime.InteropServices.Marshal]
+    $storage = $marshal::AllocHGlobal(80)
+    $text = [IntPtr]::Zero
+    try {
+        $text = $marshal::StringToHGlobalUni($Name)
+        $marshal::Copy([byte[]]::new(80), 0, $storage, 80)
+        $marshal::WriteInt16($storage, 0, [int16] ($Name.Length * 2))
+        $marshal::WriteInt16($storage, 2, [int16] (($Name.Length + 1) * 2))
+        $marshal::WriteIntPtr($storage, 8, $text)
+        $marshal::WriteInt32($storage, 16, 48)
+        $marshal::WriteIntPtr($storage, 24, $Parent.DangerousGetHandle())
+        $marshal::WriteIntPtr($storage, 32, $storage)
+        $marshal::WriteInt32($storage, 40, 0x1040) # OBJ_DONT_REPARSE | OBJ_CASE_INSENSITIVE
+
+        # FILE_OPEN / FILE_CREATE (never open-if/overwrite); no write or delete sharing.
+        # A pinned directory requests LIST_DIRECTORY as well as SYNCHRONIZE | READ_ATTRIBUTES
+        # so the pin participates in read/write/delete sharing. The .git probe needs no data access.
+        $disposition, $access, $share = 1, 0x100081, 1
+        $options, $attributes = 0x600120, 0 # OPEN_REPARSE_POINT | OPEN_NO_RECALL | COMPLETE_IF_OPLOCKED | SYNCHRONOUS_IO_NONALERT
+        if ($Kind -eq 'Git probe') {
+            $access = 0x100080
+        } elseif ($Kind -eq 'Creating folder') {
+            $disposition, $options = 2, 0x21 # FILE_DIRECTORY_FILE | SYNCHRONOUS_IO_NONALERT
+        } elseif ($Kind -eq 'Creating file') {
+            $disposition, $options = 2, 0x60 # FILE_NON_DIRECTORY_FILE | SYNCHRONOUS_IO_NONALERT
+            $access = 0x100182 # SYNCHRONIZE | READ_ATTRIBUTES | WRITE_ATTRIBUTES | WRITE_DATA
+            $share, $attributes = 0, 0x80 # exclusive file; FILE_ATTRIBUTE_NORMAL
+        }
+
+        $raw = [IntPtr]::Zero
+        $ntstatus = $native::NtCreateFile([ref] $raw, $access, [IntPtr]::Add($storage, 16),
+            [IntPtr]::Add($storage, 64), [IntPtr]::Zero, $attributes, $share, $disposition,
+            $options, [IntPtr]::Zero, 0)
+        $result = [Microsoft.Win32.SafeHandles.SafeFileHandle]::new($raw, $true)
+        if ($ntstatus -eq 0 -and !$result.IsInvalid -and $Kind -ne 'Git probe') { return $result }
+        $result.Dispose()
+        if ($Kind -eq 'Git probe') {
+            # Only STATUS_OBJECT_NAME_NOT_FOUND proves the marker absent at this level.
+            if ($ntstatus -eq -1073741772) { return }
+            throw 'Refusing a Git checkout or an indeterminate .git marker.'
+        }
+        if ($ntstatus -eq -1073741771) { throw "$Kind '$Name' collided with an existing entry; no reuse or retry." }
+        throw "$Kind '$Name' failed (NTSTATUS 0x$($ntstatus.ToString('X8')))."
+    } finally {
+        $marshal::FreeHGlobal($text)
+        $marshal::FreeHGlobal($storage)
+    }
+}
+
+function Assert-OrdinaryDirectory($Handle, [string] $Path, [bool] $AllowHidden) {
+    [uint64] $tag = 0
+    if (!$native::GetFileInformationByHandleEx($Handle, 9, [ref] $tag, 8) -or # FileAttributeTagInfo
+        !($tag -band 0x10) -or ($tag -band 0x445444) -or (!$AllowHidden -and ($tag -band 2))) {
+        throw "Not an ordinary directory: '$Path'."
+    }
+}
+
+function Open-FixtureParent([string] $Path, [string] $Volume, [bool] $StockTemp) {
+    $drive = $Path.Substring(0, 2).ToUpperInvariant()
+    $root = $native::CreateFileW($Volume, 0x100081, 1, [IntPtr]::Zero, 3, 0x02300000, [IntPtr]::Zero)
+    $pins.Add($root)
+    $format = [Text.StringBuilder]::new(16)
+    if ($root.IsInvalid -or
+        !$native::GetVolumeInformationByHandleW($root, [IntPtr]::Zero, 0, [IntPtr]::Zero,
+            [IntPtr]::Zero, [IntPtr]::Zero, $format, 16) -or $format.ToString() -cne 'NTFS') {
+        throw "Expected an accessible fixed NTFS volume: '$drive'."
+    }
+    $null = Open-FixtureChild $root '.git' 'Git probe'
+    $current, $resolved = $root, "$drive\"
+    foreach ($part in $Path.Substring(3).Split('\')) {
+        $current = Open-FixtureChild $current $part 'Opening folder'
+        $pins.Add($current)
+        $resolved += $part
+        Assert-OrdinaryDirectory $current $resolved ($StockTemp -and $resolved -ine $Path)
+        $actual = [Text.StringBuilder]::new(1100)
+        $length = $native::GetFinalPathNameByHandleW($current, $actual, 1100, 1) # normalized name, volume GUID
+        $physical = $actual.ToString()
+        if (!$length -or $length -ge 1100 -or !$physical.StartsWith($Volume, [StringComparison]::OrdinalIgnoreCase) -or
+            !$physical.Substring($Volume.Length).Equals($resolved.Substring(3), [StringComparison]::Ordinal)) {
+            throw "Refusing a non-canonical or aliased folder: '$resolved'."
+        }
+        $null = Open-FixtureChild $current '.git' 'Git probe'
+        $resolved += '\'
+    }
+    [pscustomobject] @{ Path = $resolved.TrimEnd('\'); Handle = $current }
+}
+
+function New-FixtureDirectory($Parent, [string] $Name) {
+    $handle = Open-FixtureChild $Parent $Name 'Creating folder'
+    $pins.Add($handle)
+    Assert-OrdinaryDirectory $handle $Name $false
+    $handle
+}
+
+function Write-FixtureFile($Parent, [string] $Name, [string] $Label, [datetime] $LastWrite) {
+    $handle = Open-FixtureChild $Parent $Name 'Creating file'
+    try {
+        $stream = [IO.FileStream]::new($handle, [IO.FileAccess]::Write, 4096, $false)
+        try {
+            $bytes = [Text.Encoding]::UTF8.GetBytes("DevAICleaner synthetic Desktop acceptance $runId $Label`n")
+            $stream.Write($bytes, 0, $bytes.Length)
+            $stream.Flush()
+            [long] $fileTime = $LastWrite.ToFileTimeUtc()
+            if (!$native::SetFileTime($handle, [IntPtr]::Zero, [IntPtr]::Zero, [ref] $fileTime)) {
+                throw "Could not set the fixture age: '$Name'."
+            }
+        } finally { $stream.Dispose() }
+    } finally { $handle.Dispose() }
+}
+
+$native = New-FixtureInterop
+function Get-FixtureKnownFolder([Environment+SpecialFolder] $Folder) {
+    $path = [Environment]::GetFolderPath($Folder, [Environment+SpecialFolderOption]::DoNotVerify)
+    Assert-FixturePath $path
+    $path
+}
+$local = Get-FixtureKnownFolder LocalApplicationData
+$currentProfile = Get-FixtureKnownFolder UserProfile
+$windows = Get-FixtureKnownFolder Windows
+$stockTempPath = "$local\Temp"
+$profileBuffer = [Text.StringBuilder]::new(1100)
+[uint32] $profileCapacity = $profileBuffer.Capacity
+if (!$native::GetProfilesDirectoryW($profileBuffer, [ref] $profileCapacity)) { throw 'Cannot verify the profiles directory.' }
+$profiles = $profileBuffer.ToString()
+Assert-FixturePath $profiles
+$protectedPaths = @($windows, "$local\DevAICleaner")
+foreach ($key in @('System', 'ProgramFiles', 'ProgramFilesX86', 'CommonProgramFiles', 'CommonProgramFilesX86',
+    'CommonApplicationData', 'ApplicationData')) {
+    $protectedPaths += Get-FixtureKnownFolder $key
+}
+$machine = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', 'Registry64')
+try {
+    $profileList = $machine.OpenSubKey('SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList', $false)
+    if (!$profileList) { throw 'Cannot verify registered profile paths.' }
+    try {
+        $profileNames = $profileList.GetSubKeyNames()
+        if ($profileNames.Length -gt 128) { throw 'Cannot bound registered profile paths.' }
+        foreach ($name in $profileNames) {
+            $profile = $profileList.OpenSubKey($name, $false)
+            if (!$profile) { throw 'Cannot verify a registered profile path.' }
+            try {
+                $image = $profile.GetValue('ProfileImagePath', $null, 'DoNotExpandEnvironmentNames')
+                if ($image -isnot [string]) { throw 'Cannot verify a registered profile path.' }
+                $image = $image -ireplace '%SystemDrive%', $windows.Substring(0, 2) -ireplace '%SystemRoot%', $windows
+                if ($image.Contains('%')) { throw 'Cannot resolve a registered profile path.' }
+                Assert-FixturePath $image
+                if ($image -ine $currentProfile -and !(Test-AtOrBelow $image $profiles) -and !(Test-AtOrBelow $image $windows)) {
+                    $protectedPaths += $image
+                }
+            } finally { $profile.Dispose() }
+        }
+    } finally { $profileList.Dispose() }
+} finally { $machine.Dispose() }
+
+$usingStockTemp = !$PSBoundParameters.ContainsKey('TestOnlyTempParent')
+$tempParent = if ($usingStockTemp) { $stockTempPath } else { $TestOnlyTempParent }
+Assert-FixturePath $DeveloperParent
+Assert-FixturePath $tempParent
+Assert-OutsideProtected $DeveloperParent $false
+Assert-OutsideProtected $tempParent $usingStockTemp
+if ((Test-AtOrBelow $DeveloperParent $tempParent) -or (Test-AtOrBelow $tempParent $DeveloperParent)) {
+    throw 'Use separate temp and developer parents (neither under the other).'
+}
+
+$tempVolume = Get-FixtureVolume $tempParent.Substring(0, 3)
+$devVolume = Get-FixtureVolume $DeveloperParent.Substring(0, 3)
+if (!$usingStockTemp -and $tempVolume -ieq (Get-FixtureVolume $windows.Substring(0, 3))) {
+    throw 'The test-only temp parent must be off the system volume.'
+}
+Assert-OutsideProtected $DeveloperParent $false $devVolume
+Assert-OutsideProtected $tempParent $usingStockTemp $tempVolume
+if ($tempVolume -ieq $devVolume -and ((Test-AtOrBelow $DeveloperParent.Substring(2) $tempParent.Substring(2)) -or
+    (Test-AtOrBelow $tempParent.Substring(2) $DeveloperParent.Substring(2)))) {
+    throw 'Use separate temp and developer parents (neither under the other on disk).'
+}
+
+$runId = [guid]::NewGuid().ToString('N')
+$tempName, $devName = "dac-temp-$runId", "dac-dev-$runId"
+$longName, $deepName = ('long-' + ('a' * 118)), ('deep-' + ('b' * 118))
+$pins = [Collections.Generic.List[Microsoft.Win32.SafeHandles.SafeFileHandle]]::new()
+try {
+    # Verify both existing parents and all output path classes before creating anything.
+    $temp = Open-FixtureParent $tempParent $tempVolume $usingStockTemp
+    $dev = Open-FixtureParent $DeveloperParent $devVolume $false
+    $tempRoot, $devRoot = "$($temp.Path)\$tempName", "$($dev.Path)\$devName"
+    $files = [ordered] @{
+        Recycle = "$tempRoot\recycle-restore.tmp"
+        PermanentNormal = "$tempRoot\permanent-normal.tmp"
+        PermanentLong = "$tempRoot\$longName\$deepName\permanent-long.tmp"
+        Cancel = "$tempRoot\cancel.tmp"
+        Changed = "$tempRoot\changed-after-scan.tmp"
+        Protected = "$tempRoot\config\protected.tmp"
+        Recent = "$tempRoot\recent.tmp"
+        Neighbor = "$tempRoot\neighbor.txt"
+        Draft = "$devRoot\draft-note.txt"
+    }
+    foreach ($key in $files.Keys) {
+        $length = $files[$key].Length
+        if (($key -eq 'PermanentLong' -and ($length -le 259 -or $length -gt 1024)) -or
+            ($key -ne 'PermanentLong' -and $length -gt 259)) {
+            throw "The parent path length cannot produce the requested fixture classes: '$($files[$key])'."
+        }
+    }
+
+    $tempHandle = New-FixtureDirectory $temp.Handle $tempName
+    $devHandle = New-FixtureDirectory $dev.Handle $devName
+    $longHandle = New-FixtureDirectory $tempHandle $longName
+    $deepHandle = New-FixtureDirectory $longHandle $deepName
+    $protectedHandle = New-FixtureDirectory $tempHandle 'config'
+    $now = [datetime]::UtcNow
+    foreach ($key in $files.Keys) {
+        $parent = switch ($key) {
+            'Draft' { $devHandle }
+            'PermanentLong' { $deepHandle }
+            'Protected' { $protectedHandle }
+            default { $tempHandle }
+        }
+        $lastWrite = if ($key -in @('Recent', 'Draft')) { $now } else { $now.AddDays(-3) }
+        $leaf = $files[$key].Substring($files[$key].LastIndexOf('\') + 1)
+        Write-FixtureFile $parent $leaf $key $lastWrite
+    }
+    [pscustomobject] @{
+        RunId = $runId
+        TempMode = if ($usingStockTemp) { 'Stock LocalApplicationData\Temp' } else { 'TEST ONLY (not stock Desktop)' }
+        TempRoot = $tempRoot
+        DeveloperRoot = $devRoot
+        Files = $files
+    }
+} finally {
+    for ($i = $pins.Count - 1; $i -ge 0; --$i) { $pins[$i].Dispose() }
+}
