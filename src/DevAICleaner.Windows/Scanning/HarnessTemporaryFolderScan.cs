@@ -69,6 +69,7 @@ public sealed class HarnessTemporaryFolderScan(ScanProtectionContext? context = 
             if (protection.CheckRoot(PhysicalPath.Of(parent), mode) is { } physicalBlock)
                 return Refuse(physicalBlock);
             Native.RequireManualDrive(path.Drive, parent.Identity.VolumeId);
+            parent.RequireNoDirectoryDataStreams();
             foreach (var entry in parent.Entries(Checkpoint))
             {
                 CountEntry();
@@ -96,6 +97,7 @@ public sealed class HarnessTemporaryFolderScan(ScanProtectionContext? context = 
             }
             Checkpoint();
             Native.RequireManualDrive(path.Drive, parent.Identity.VolumeId);
+            parent.RequireNoDirectoryDataStreams();
             return new(ScanStatus.Complete, [.. folders.OrderBy(folder => folder.FullPath, StringComparer.OrdinalIgnoreCase)], unverified);
 
             void InspectEntry(WindowsNode directory, DirectoryEntry entry, ref int fileCount, ref DateTimeOffset newest)
@@ -109,11 +111,13 @@ public sealed class HarnessTemporaryFolderScan(ScanProtectionContext? context = 
 
                 if (node.Directory)
                 {
+                    node.RequireNoDirectoryDataStreams();
                     foreach (var descendant in node.Entries(Checkpoint))
                     {
                         CountEntry();
                         InspectEntry(node, descendant, ref fileCount, ref newest);
                     }
+                    node.RequireNoDirectoryDataStreams();
                     return;
                 }
 

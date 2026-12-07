@@ -107,6 +107,33 @@ public sealed class HarnessTemporaryFolderScanTests : Fixture
         Assert.Equal(SkipReason.ReparsePoint, (await Service().InspectAsync(link, Cutoff)).Reason);
     }
 
+    [Theory]
+    [InlineData("")]
+    [InlineData("incomplete")]
+    [InlineData(@"incomplete\deep")]
+    public async Task DirectoryWithAlternateDataCannotQualifyAsFullyObserved(string relative)
+    {
+        var good = TempFile(@"good\old.txt", Cutoff);
+        TempFile(@"incomplete\deep\old.txt", Cutoff);
+        var stream = Path.Combine(Temp, relative) + ":fixture";
+        File.WriteAllText(stream, "Synthetic directory stream.");
+
+        var result = await Service().InspectAsync(Temp, Cutoff);
+
+        Assert.Equal("Synthetic directory stream.", File.ReadAllText(stream));
+        if (relative.Length == 0)
+        {
+            Assert.Equal(ScanStatus.Refused, result.Status);
+            Assert.Empty(result.Folders);
+        }
+        else
+        {
+            Assert.Equal(ScanStatus.Complete, result.Status);
+            Assert.Equal(Path.GetDirectoryName(good), Assert.Single(result.Folders).FullPath);
+            Assert.Equal(1, result.UnverifiedFolders);
+        }
+    }
+
     private HarnessTemporaryFolderScan Service(params string[] protectedPaths) =>
         new(new ScanProtectionContext(Temp, protectedPaths));
 }

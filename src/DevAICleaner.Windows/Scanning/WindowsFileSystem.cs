@@ -225,6 +225,17 @@ internal sealed class WindowsNode : IDisposable
             throw new ScanIoException(SkipReason.UnsafeFile);
     }
 
+    internal unsafe void RequireNoDirectoryDataStreams()
+    {
+        // NTFS directories have no default data stream. A successful query means at
+        // least one named stream; an incomplete query is not evidence of absence.
+        const int fileStreamInfo = 7, errorHandleEof = 38;
+        var buffer = stackalloc ulong[128];
+        if (!Directory || Native.GetFileInformationByHandleEx(handle, fileStreamInfo, buffer, 1024) != 0
+            || Marshal.GetLastPInvokeError() != errorHandleEof)
+            throw new ScanIoException(SkipReason.UnsafeFile);
+    }
+
     internal IEnumerable<DirectoryEntry> Entries(Action checkpoint)
     {
         if (!Directory)
