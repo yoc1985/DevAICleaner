@@ -49,7 +49,8 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
 
     internal InspectionViewModel(IInspectionScanner scanner, IInspectionPathActions paths, TimeProvider? clock = null,
         WindowsScanner? manualScanner = null, IManualCleanupOperation? recycle = null,
-        IManualCleanupOperation? permanentDelete = null, Func<CleanupReviewBinding, bool>? presentCleanup = null)
+        IManualCleanupOperation? permanentDelete = null, Func<CleanupReviewBinding, bool>? presentCleanup = null,
+        Func<string, string?>? pickManualFile = null)
     {
         this.scanner = scanner;
         this.paths = paths;
@@ -58,6 +59,10 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
         // A superseded caller can finish after the current operation has started. The VM's
         // generation/owner checks, not the command's last Task, govern publication.
         const AsyncRelayCommandOptions supersedable = AsyncRelayCommandOptions.AllowConcurrentExecutions;
+        this.pickManualFile = pickManualFile;
+        PickManualFileCommand = new(PickManualFileAsync, CanPickManualFile);
+        RemoveManualFileCommand = new(RemoveManualFile, CanRemoveManualFile);
+        ClearManualFilesCommand = new(ClearManualFiles, () => !manualPickActive && !ManualFiles.Rows.IsEmpty);
         AnalyzeCommand = new(AnalyzeAsync, CanAnalyze, supersedable);
         PrepareScopeCommand = new(token => cleanupRun is null ? PrepareScopeAsync(token) : Task.CompletedTask,
             () => cleanupRun is null && CanPrepareScope(), supersedable);
@@ -406,9 +411,11 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
         var plan = preparation?.Plan;
         var scope = ScopeKind;
         var scanMode = Mode;
+        var restrictions = sessionSettings;
         var folderScope = scope == ManualScopeKind.Folders;
-        var request = plan is null && folderScope ? new ScanRequest(scanMode, Roots, sessionSettings) : null;
+        var request = plan is null && folderScope ? new ScanRequest(scanMode, Roots, restrictions) : null;
         var current = ++generation;
+        var viewRevision = manualFileViewRevision;
         IsScanning = true;
         if (current != generation)
             return;
@@ -426,6 +433,8 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
         var mailbox = new ProgressMailbox();
         using var stopProgress = CancellationTokenSource.CreateLinkedTokenSource(token);
         var pump = PumpProgressAsync(current, mailbox, stopProgress.Token);
+        ManualFileObservation? offer = null;
+        CancellationTokenSource? savedGeneration = null;
         try
         {
             var ready = await CheckPreferencesAsync(token);
@@ -434,15 +443,25 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
             token.ThrowIfCancellationRequested();
             if (!ready || !await CheckSavedScopeAsync(current, token) || current != generation)
                 return;
-            if (savedScope is { } source && manualScanner?.IsApprovedRootPlan(plan, source.Selection) != true)
+            var source = savedScope;
+            if (source is not null && manualScanner?.IsApprovedRootPlan(plan, source.Selection) != true)
             {
                 RetireSavedScope(source);
                 return;
             }
             InspectionResult result;
+            ScanResult? savedResult = null;
             if (plan is not null && manualScanner is not null)
             {
-                var scan = await manualScanner.ScanManualAsync(plan, token, mailbox);
+                ScanResult scan;
+                if (source is not null)
+                {
+                    savedGeneration = CancellationTokenSource.CreateLinkedTokenSource(token);
+                    savedResult = scan = await manualScanner.ScanApprovedRootManualAsync(plan, source.Registry,
+                        source.Selection, savedGeneration.Token, mailbox);
+                }
+                else
+                    scan = await manualScanner.ScanManualAsync(plan, token, mailbox);
                 result = new(scan.Status, scan.Items.Select(InspectionScanner.Project).ToImmutableArray(), scan.Omissions, scan.Progress);
             }
             else
@@ -482,6 +501,8 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
                     _ when reported.ContainsKey(SkipReason.ScanBusy) => InspectionText.For(SkipReason.ScanBusy) + ".",
                     _ => "Análisis rechazado. Revise las omisiones y el alcance seleccionado."
                 };
+            if (complete && preparation?.Status == ScanStatus.Complete && savedResult is not null && source is not null)
+                offer = new(source, savedResult, restrictions, current, viewRevision, savedGeneration!);
             if (current == generation && !stopped && !cancelRequested && !token.IsCancellationRequested &&
                 !folderScope && preparation is not null && result.Status is ScanStatus.Complete or ScanStatus.Partial)
             {
@@ -517,22 +538,40 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
         }
         finally
         {
-            stopProgress.Cancel();
-            if (current == generation)
+            try
             {
-                IsScanning = false;
-                CancelScanCommand.NotifyCanExecuteChanged();
-                AnalyzeCommand.NotifyCanExecuteChanged();
-                PrepareScopeCommand.NotifyCanExecuteChanged();
-                volumeProgress = null;
-                OnPropertyChanged(nameof(ProgressText));
-                NotifySelection();
+                stopProgress.Cancel();
+                if (current == generation)
+                {
+                    IsScanning = false;
+                    CancelScanCommand.NotifyCanExecuteChanged();
+                    AnalyzeCommand.NotifyCanExecuteChanged();
+                    PrepareScopeCommand.NotifyCanExecuteChanged();
+                    volumeProgress = null;
+                    OnPropertyChanged(nameof(ProgressText));
+                    NotifySelection();
+                }
+                await pump;
+                if (current == generation && folderReviewOffer is not null)
+                {
+                    settledDiagnosisGeneration = current;
+                    ReviewFolderCommand.NotifyCanExecuteChanged();
+                }
+                if (offer is not null && CanOwnManualFiles(offer))
+                {
+                    manualFileObservation = offer;
+                    savedGeneration = null; // The view now owns this exact observation and token.
+                    SetManualFiles(new(true, [], "Elija un archivo directo de la carpeta aprobada."));
+                }
             }
-            await pump;
-            if (current == generation && folderReviewOffer is not null)
+            finally
             {
-                settledDiagnosisGeneration = current;
-                ReviewFolderCommand.NotifyCanExecuteChanged();
+                RetireManualFileGeneration(savedGeneration);
+                // A synchronous binding or command observer can cancel while the
+                // offer is being published. Refresh the binding only for that offer;
+                // the callback may already have installed a newer generation.
+                if (offer?.Token.IsCancellationRequested == true && ReferenceEquals(manualFileObservation, offer))
+                    InvalidateManualFiles();
             }
         }
     }
@@ -934,6 +973,9 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
     private void ClearSnapshot()
     {
         var current = generation;
+        InvalidateManualFiles();
+        if (current != generation)
+            return;
         if (diagnostics is not null)
         {
             // Invalidation commits before notifying observers, never after reentrant work.

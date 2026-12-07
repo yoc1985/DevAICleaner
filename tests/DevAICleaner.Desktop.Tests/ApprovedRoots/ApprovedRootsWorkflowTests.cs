@@ -1,3 +1,4 @@
+using System.Diagnostics.Tracing;
 using System.IO;
 using System.Windows;
 using System.Windows.Automation;
@@ -276,10 +277,12 @@ public sealed class ApprovedRootsWorkflowTests
     {
         using var fixture = new Fixture();
         fixture.SaveFolder();
+        using var preferenceRead = new PreferenceReadCompletion();
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var release = new ManualResetEventSlim();
         using var inspection = fixture.CreateInspection(() =>
         {
+            preferenceRead.ObserveCurrentTask();
             started.TrySetResult();
             if (!release.Wait(TimeSpan.FromSeconds(4)))
                 throw new TimeoutException();
@@ -291,25 +294,63 @@ public sealed class ApprovedRootsWorkflowTests
         var use = model.UseCommand.ExecuteAsync(null);
         try
         {
-            await started.Task.WaitAsync(TimeSpan.FromSeconds(3));
-            if (change == "owner")
-                model.RetireView();
-            else if (change == "selection")
-                model.SelectedRow = null;
-            else if (change == "revocation")
-                fixture.RevokeFolder();
-            else if (change == "dispose")
-                model.Dispose();
-            else
-                inspection.ScopeKind = ManualScopeKind.WholeComputer;
+            try
+            {
+                await started.Task.WaitAsync(TimeSpan.FromSeconds(3));
+                if (change == "owner")
+                    model.RetireView();
+                else if (change == "selection")
+                    model.SelectedRow = null;
+                else if (change == "revocation")
+                    fixture.RevokeFolder();
+                else if (change == "dispose")
+                    model.Dispose();
+                else
+                    inspection.ScopeKind = ManualScopeKind.WholeComputer;
+            }
+            finally { release.Set(); }
+            await use;
+            Assert.Equal(0, switches);
+            Assert.Empty(inspection.Roots);
+            Assert.False(inspection.AnalyzeCommand.CanExecute(null));
+            Assert.Equal(change == "scope" ? ManualScopeKind.WholeComputer : ManualScopeKind.Folders, inspection.ScopeKind);
         }
-        finally { release.Set(); }
-        await use;
-        Assert.Equal(0, switches);
-        Assert.Empty(inspection.Roots);
-        Assert.False(inspection.AnalyzeCommand.CanExecute(null));
-        Assert.Equal(change == "scope" ? ManualScopeKind.WholeComputer : ManualScopeKind.Folders, inspection.ScopeKind);
+        finally
+        {
+            // A cancelled caller can settle while the synchronous store read still holds handles.
+            if (started.Task.IsCompletedSuccessfully)
+                await preferenceRead.Completed.WaitAsync(TimeSpan.FromSeconds(4));
+        }
     });
+
+    private sealed class PreferenceReadCompletion : EventListener
+    {
+        private const EventKeywords Tasks = (EventKeywords)0x02;
+        private const EventKeywords TaskStops = (EventKeywords)0x40;
+        private readonly TaskCompletionSource completed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int readTaskId;
+
+        internal Task Completed => completed.Task;
+
+        // The existing fixture factory runs inside the same Task.Run delegate as the
+        // store Open call. Observe that exact task, not the factory's return or the UI await.
+        internal void ObserveCurrentTask() => Volatile.Write(ref readTaskId,
+            Task.CurrentId ?? throw new InvalidOperationException("The preference read must run inside a task."));
+
+        protected override void OnEventSourceCreated(EventSource eventSource)
+        {
+            if (eventSource.Name == "System.Threading.Tasks.TplEventSource")
+                EnableEvents(eventSource, EventLevel.Informational, Tasks | TaskStops);
+        }
+
+        protected override void OnEventWritten(EventWrittenEventArgs args)
+        {
+            var observed = Volatile.Read(ref readTaskId);
+            if (observed != 0 && args.EventName == "TaskCompleted" &&
+                args.Payload is [_, _, int completedId, _] && completedId == observed)
+                completed.TrySetResult();
+        }
+    }
 
     [Theory]
     [InlineData(nameof(InspectionViewModel.Mode), "owner")]

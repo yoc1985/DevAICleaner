@@ -22,17 +22,23 @@ public partial class InspectionView : UserControl, IDisposable
         IManualCleanupOperation? permanentDelete)
         : this(scanner, recycle, permanentDelete, null) { }
 
-    // The alternate presenter is for isolated in-process tests only; regular composition
-    // always uses the owned WPF modal.
+    // Alternate presenters are for isolated in-process tests only; regular composition
+    // uses owned WPF dialogs.
     internal InspectionView(IReadOnlyScanner scanner, IManualCleanupOperation? recycle,
-        IManualCleanupOperation? permanentDelete, Func<CleanupReviewBinding, bool>? testPresenter)
+        IManualCleanupOperation? permanentDelete, Func<CleanupReviewBinding, bool>? testPresenter,
+        Func<Window, string, string?>? testFilePicker = null)
     {
         ArgumentNullException.ThrowIfNull(scanner);
         model = new(new InspectionScanner(scanner), new WindowsPathActions(), manualScanner: scanner as WindowsScanner,
             recycle: recycle, permanentDelete: permanentDelete,
-            presentCleanup: binding => PresentCleanup(binding, testPresenter));
+            presentCleanup: binding => PresentCleanup(binding, testPresenter),
+            pickManualFile: root => PresentManualFilePicker(root, testFilePicker));
         InitializeComponent();
         DataContext = model;
+        Loaded += (_, _) => UpdateManualFileView();
+        Unloaded += (_, _) => model.SetManualFileViewAttached(false);
+        IsVisibleChanged += (_, _) => UpdateManualFileView();
+        DataContextChanged += (_, _) => UpdateManualFileView();
         if (model.CanReviewRecycle || model.CanReviewPermanentDelete)
         {
             Unloaded += (_, _) => model.InvalidateCleanup();
@@ -47,6 +53,39 @@ public partial class InspectionView : UserControl, IDisposable
             RecycleAvailabilityColumn.Visibility = MarkedRecycleColumn.Visibility = SimulatedRecycleColumn.Visibility = Visibility.Collapsed;
         if (model.CanReviewPermanentDelete)
             DeleteAvailabilityColumn.Visibility = MarkedDeleteColumn.Visibility = SimulatedDeleteColumn.Visibility = Visibility.Collapsed;
+    }
+
+    private void UpdateManualFileView() => model.SetManualFileViewAttached(
+        IsLoaded && IsVisible && ReferenceEquals(DataContext, model) && Window.GetWindow(this) is not null);
+
+    private string? PresentManualFilePicker(string root, Func<Window, string, string?>? testPicker)
+    {
+        if (!IsLoaded || !IsVisible || !ReferenceEquals(DataContext, model) ||
+            Window.GetWindow(this) is not { IsVisible: true } owner)
+            return null;
+        var path = testPicker is null ? ShowPicker() : testPicker(owner, root);
+        if (IsLoaded && IsVisible && owner.IsVisible && ReferenceEquals(DataContext, model) &&
+            ReferenceEquals(Window.GetWindow(this), owner))
+            return path;
+        model.SetManualFileViewAttached(false);
+        return null;
+
+        string? ShowPicker()
+        {
+            var dialog = new OpenFileDialog
+            {
+                Title = "Elegir archivo para inspección",
+                RootDirectory = root,
+                InitialDirectory = root,
+                Multiselect = false,
+                CheckFileExists = true,
+                CheckPathExists = true,
+                DereferenceLinks = false,
+                AddExtension = false,
+                AddToRecent = false
+            };
+            return dialog.ShowDialog(owner) == true ? dialog.FileName : null;
+        }
     }
 
     private bool PresentCleanup(CleanupReviewBinding binding, Func<CleanupReviewBinding, bool>? testPresenter)
@@ -148,6 +187,7 @@ public partial class InspectionView : UserControl, IDisposable
     public void Dispose()
     {
         Dispatcher.VerifyAccess();
+        model.SetManualFileViewAttached(false);
         DetachCleanupOwner();
         model.PropertyChanged -= Model_PropertyChanged;
         model.Dispose();

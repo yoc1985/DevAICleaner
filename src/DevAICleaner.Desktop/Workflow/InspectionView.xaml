@@ -268,6 +268,53 @@
                                  AutomationProperties.AutomationId="InspectionActivePath" AutomationProperties.Name="Ruta completa del elemento activo" />
                     </DockPanel>
                 </StackPanel>
+
+                <GroupBox Header="Selección manual" Margin="0,6,0,4"
+                          Visibility="{Binding ManualFiles.Available, Converter={StaticResource BooleanToVisibility}}"
+                          AutomationProperties.AutomationId="InspectionManualFiles">
+                    <StackPanel Margin="6" KeyboardNavigation.TabNavigation="Continue">
+                        <TextBlock TextWrapping="Wrap" Margin="0,0,0,4"
+                                   Text="Solo lectura. Esta lista no contiene recomendaciones ni autoriza acciones sobre los archivos." />
+                        <WrapPanel>
+                            <Button x:Name="PickManualFile" Content="_Elegir un archivo" Command="{Binding PickManualFileCommand}"
+                                    AutomationProperties.AutomationId="InspectionPickManualFile" />
+                            <Button Content="_Quitar de la lista" Command="{Binding RemoveManualFileCommand}"
+                                    CommandParameter="{Binding SelectedItem, ElementName=ManualFilesList}"
+                                    AutomationProperties.AutomationId="InspectionRemoveManualFile" />
+                            <Button Content="_Vaciar lista manual" Command="{Binding ClearManualFilesCommand}"
+                                    AutomationProperties.AutomationId="InspectionClearManualFiles" />
+                        </WrapPanel>
+                        <TextBlock x:Name="ManualFileStatus" TextWrapping="Wrap" Text="{Binding ManualFiles.Status}"
+                                   AutomationProperties.AutomationId="InspectionManualFileStatus"
+                                   AutomationProperties.Name="{Binding ManualFiles.Status}" />
+                        <ListBox x:Name="ManualFilesList" MaxHeight="110" Margin="0,4" ItemsSource="{Binding ManualFiles.Rows}"
+                                 IsSynchronizedWithCurrentItem="False" ScrollViewer.HorizontalScrollBarVisibility="Auto"
+                                 AutomationProperties.AutomationId="InspectionManualFilesList"
+                                 AutomationProperties.Name="Archivos de selección manual, solo lectura">
+                            <ListBox.ItemContainerStyle>
+                                <Style TargetType="ListBoxItem">
+                                    <Setter Property="AutomationProperties.Name" Value="{Binding FullPath}" />
+                                    <Setter Property="AutomationProperties.HelpText" Value="{Binding State}" />
+                                </Style>
+                            </ListBox.ItemContainerStyle>
+                            <ListBox.ItemTemplate>
+                                <DataTemplate>
+                                    <StackPanel Orientation="Horizontal">
+                                        <TextBlock Text="{Binding FullPath}" />
+                                        <TextBlock Text="{Binding State}" Margin="12,0,0,0" />
+                                    </StackPanel>
+                                </DataTemplate>
+                            </ListBox.ItemTemplate>
+                        </ListBox>
+                        <DockPanel>
+                            <Label DockPanel.Dock="Left" Content="Ruta _exacta:" Target="{Binding ElementName=ManualFilePath}" />
+                            <TextBox x:Name="ManualFilePath" IsReadOnly="True"
+                                     Text="{Binding SelectedItem.FullPath, ElementName=ManualFilesList, Mode=OneWay, FallbackValue=''}"
+                                     AutomationProperties.AutomationId="InspectionManualFilePath"
+                                     AutomationProperties.Name="Ruta exacta del archivo de selección manual" />
+                        </DockPanel>
+                    </StackPanel>
+                </GroupBox>
             </StackPanel>
         </ScrollViewer>
 
