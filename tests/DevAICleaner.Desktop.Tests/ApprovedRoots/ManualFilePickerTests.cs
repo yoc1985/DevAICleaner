@@ -76,6 +76,89 @@ public sealed class ManualFilePickerTests
         finally { host.Close(); }
     });
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task ReentrantAnalyzeCancellationKeepsTheBoundPanelInSync(bool replaceOffer) => OnSta(async () =>
+    {
+        using var fixture = new Fixture();
+        var pickerCalls = 0;
+        using var view = new InspectionView(fixture.Scanner, null, null, null, (_, _) =>
+        {
+            ++pickerCalls;
+            return fixture.File;
+        });
+        var host = Host(view);
+        try
+        {
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            var inspection = Assert.IsType<InspectionViewModel>(view.DataContext);
+            var button = Assert.IsType<Button>(view.FindName("PickManualFile"));
+            DependencyObject? ancestor = button;
+            while (ancestor is not null and not GroupBox)
+                ancestor = LogicalTreeHelper.GetParent(ancestor);
+            var panel = Assert.IsType<GroupBox>(ancestor);
+
+            var cancelled = false;
+            inspection.PickManualFileCommand.CanExecuteChanged += (_, _) =>
+            {
+                if (cancelled || !inspection.ManualFiles.Available)
+                    return;
+                cancelled = true;
+                Assert.Equal(Visibility.Visible, panel.Visibility);
+                Assert.True(inspection.AnalyzeCommand.CanBeCanceled);
+                var previous = inspection.ManualFiles;
+                inspection.AnalyzeCommand.Cancel();
+                Assert.True(inspection.AnalyzeCommand.IsCancellationRequested);
+                Assert.False(inspection.ManualFiles.Available);
+
+                if (replaceOffer)
+                {
+                    // Finish the new owner before the old publication callback unwinds.
+                    var frame = new DispatcherFrame();
+                    var replacement = FinishReplacement();
+                    Dispatcher.PushFrame(frame);
+                    replacement.GetAwaiter().GetResult();
+                    Assert.True(inspection.ManualFiles.Available);
+                    Assert.NotSame(previous, inspection.ManualFiles);
+
+                    async Task FinishReplacement()
+                    {
+                        try { await inspection.AnalyzeCommand.ExecuteAsync(null).WaitAsync(TimeSpan.FromSeconds(5)); }
+                        finally { frame.Continue = false; }
+                    }
+                }
+            };
+
+            await fixture.StageAsync(inspection);
+            await ReviewAndAnalyze(inspection);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Assert.True(cancelled);
+            Assert.Equal(0, pickerCalls);
+            Assert.Equal(replaceOffer, inspection.ManualFiles.Available);
+            Assert.Empty(inspection.ManualFiles.Rows);
+            Assert.False(inspection.ClearManualFilesCommand.CanExecute(null));
+            Assert.Equal(replaceOffer, inspection.PickManualFileCommand.CanExecute(null));
+            Assert.Equal(replaceOffer ? Visibility.Visible : Visibility.Collapsed, panel.Visibility);
+            Assert.Equal(replaceOffer, button.IsEnabled);
+
+            if (!replaceOffer)
+            {
+                Assert.Empty(inspection.ManualFiles.Status);
+                await inspection.PickManualFileCommand.ExecuteAsync(null);
+                Assert.Equal(0, pickerCalls);
+                await inspection.AnalyzeCommand.ExecuteAsync(null);
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                Assert.Equal(Visibility.Visible, panel.Visibility);
+                Assert.True(button.IsEnabled);
+            }
+            await inspection.PickManualFileCommand.ExecuteAsync(null);
+            Assert.Equal(1, pickerCalls);
+            Assert.Equal(fixture.File, Assert.Single(inspection.ManualFiles.Rows).FullPath);
+        }
+        finally { host.Close(); }
+    });
+
     [Fact]
     public Task CancelAndInvalidExactPathsDoNotAddOrReplaceRows() => OnSta(async () =>
     {

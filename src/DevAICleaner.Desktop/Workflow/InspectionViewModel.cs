@@ -567,6 +567,11 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
             finally
             {
                 RetireManualFileGeneration(savedGeneration);
+                // A synchronous binding or command observer can cancel while the
+                // offer is being published. Refresh the binding only for that offer;
+                // the callback may already have installed a newer generation.
+                if (offer?.Token.IsCancellationRequested == true && ReferenceEquals(manualFileObservation, offer))
+                    InvalidateManualFiles();
             }
         }
     }
