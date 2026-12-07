@@ -6,30 +6,64 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $generator = "$PSScriptRoot\New-DesktopAcceptanceFixture.ps1"
 if (!(Test-Path -LiteralPath $generator -PathType Leaf)) { throw "Generator is missing: $generator" }
-if ($PSVersionTable.PSEdition -ne 'Desktop') { throw 'Run this test in Windows PowerShell 5.1.' }
+if ($PSVersionTable.PSEdition -ne 'Desktop' -or ![Environment]::Is64BitProcess) {
+    throw 'Run this test in 64-bit Windows PowerShell 5.1.'
+}
 
 function Assert($Condition, [string] $Message) {
     if (!$Condition) { throw $Message }
 }
 
-$system = [Environment]::GetFolderPath('Windows').Substring(0, 3)
-$ScratchParent = [IO.Path]::GetFullPath($ScratchParent)
-$scratchBase = [IO.Path]::GetFullPath($env:TMPDIR).TrimEnd('\')
-$scratch = [IO.DirectoryInfo]::new($ScratchParent)
-Assert ($ScratchParent -cmatch '^[A-Za-z]:\\' -and !$ScratchParent.StartsWith($system, [StringComparison]::OrdinalIgnoreCase) -and
-    $scratch.Exists -and $scratch.Name -match '^ingenium-' -and $scratch.Parent -and
-    $scratch.Parent.FullName -ieq $scratchBase) 'Use a fresh off-system ingenium-* directory directly under TMPDIR.'
-for ($ancestor = $scratch; $ancestor; $ancestor = $ancestor.Parent) {
-    Assert (!($ancestor.Attributes -band [IO.FileAttributes]::ReparsePoint)) "Scratch ancestor is a reparse point: $ancestor"
+# Load only the generator's top-level function declarations, not its entrypoint. In particular,
+# scratch admission cannot run the generator or select the stock temp directory.
+$tokens = $errors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($generator, [ref] $tokens, [ref] $errors)
+Assert (!$errors) "Cannot parse generator: $errors"
+foreach ($statement in $ast.EndBlock.Statements) {
+    if ($statement -is [System.Management.Automation.Language.FunctionDefinitionAst]) {
+        . ([scriptblock]::Create($statement.Extent.Text))
+    }
 }
-$test = [IO.Directory]::CreateDirectory("$ScratchParent\fixture-test-$([guid]::NewGuid().ToString('N'))").FullName
-Write-Host "Scratch retained: $test"
-$temp = [IO.Directory]::CreateDirectory("$test\temp-test").FullName
-$development = [IO.Directory]::CreateDirectory("$test\development").FullName
-$redirected = [IO.Directory]::CreateDirectory("$test\redirected-temp").FullName
-$before = [datetime]::UtcNow
-foreach ($parent in @($temp, $development, $redirected)) {
-    [IO.File]::WriteAllText("$parent\existing.tmp", "caller bytes in $parent")
+
+function New-TestJunction($Parent, [string] $Name, [string] $Target, [string] $Volume) {
+    # Create and retain the new directory, then set the mount-point data on that same handle.
+    # The substitute name is volume-GUID based; no drive substitution is needed for this test.
+    $handle = Open-FixtureChild $Parent $Name 'Creating folder' -WritableTestDirectory
+    try {
+        $substitute = [Text.Encoding]::Unicode.GetBytes(('\??\' + $Volume.Substring(4) + $Target.Substring(3)))
+        $print = [Text.Encoding]::Unicode.GetBytes($Target)
+        $printOffset = $substitute.Length + 2
+        $buffer = [byte[]]::new(16 + $printOffset + $print.Length + 2)
+        [BitConverter]::GetBytes([uint32] 2684354563).CopyTo($buffer, 0) # IO_REPARSE_TAG_MOUNT_POINT
+        [BitConverter]::GetBytes([uint16] ($buffer.Length - 8)).CopyTo($buffer, 4)
+        [BitConverter]::GetBytes([uint16] $substitute.Length).CopyTo($buffer, 10)
+        [BitConverter]::GetBytes([uint16] $printOffset).CopyTo($buffer, 12)
+        [BitConverter]::GetBytes([uint16] $print.Length).CopyTo($buffer, 14)
+        $substitute.CopyTo($buffer, 16)
+        $print.CopyTo($buffer, 16 + $printOffset)
+        [uint32] $returned = 0
+        Assert ($native::DeviceIoControl($handle, 0x900A4, $buffer, $buffer.Length, [IntPtr]::Zero, 0,
+            [ref] $returned, [IntPtr]::Zero)) 'Could not materialize the synthetic junction.'
+    } finally { $handle.Dispose() }
+}
+
+function New-CaseSensitiveTestAncestor($Parent, [string] $Name) {
+    $handle = Open-FixtureChild $Parent $Name 'Creating folder' -WritableTestDirectory
+    $pins.Add($handle)
+    $marshal = [Runtime.InteropServices.Marshal]
+    $status = $marshal::AllocHGlobal(16)
+    try {
+        [uint32] $flags = 1 # FILE_CS_FLAG_CASE_SENSITIVE_DIR
+        $result = $native::NtSetInformationFile($handle, $status, [ref] $flags, 4, 71)
+        Assert ($result -eq 0) "Could not materialize the case-sensitive scratch directory (NTSTATUS 0x$($result.ToString('X8')))."
+    } finally { $marshal::FreeHGlobal($status) }
+    $handle
+}
+
+function Assert-Collision([scriptblock] $Create) {
+    $failure = $null
+    try { $null = & $Create } catch { $failure = $_ }
+    Assert ($failure -and $failure.Exception.Message -match 'collided with an existing entry') "Expected exclusive create collision; got: $failure"
 }
 
 function Assert-Refused([string] $Developer, [string] $TestTemp, [string] $Reason) {
@@ -41,8 +75,50 @@ function Assert-Refused([string] $Developer, [string] $TestTemp, [string] $Reaso
     Assert (@([IO.Directory]::EnumerateFileSystemEntries($development)).Count -eq 1) 'A rejected call polluted the developer parent.'
 }
 
-$envTemp, $envTmp = $env:TEMP, $env:TMP
+$pointer = [IntPtr]
+$safeHandle = [Microsoft.Win32.SafeHandles.SafeFileHandle]
+$u32ref = [uint32].MakeByRefType()
+$native = New-FixtureInterop @{
+    DeviceIoControl = @('kernel32.dll', [int], $safeHandle, [uint32], [byte[]], [uint32], $pointer, [uint32], $u32ref, $pointer)
+    NtSetInformationFile = @('ntdll.dll', [int], $safeHandle, $pointer, $u32ref, [uint32], [int])
+}
+$protection = Get-FixtureProtection
+$system = $protection.Windows.Substring(0, 3)
+$scratchBase = $env:TMPDIR
+Assert-FixturePath $scratchBase
+Assert-FixturePath $ScratchParent
+$split = $ScratchParent.LastIndexOf('\')
+Assert ($ScratchParent.Substring(0, $split) -ceq $scratchBase -and
+    $ScratchParent.Substring($split + 1) -cmatch '^ingenium-.+$') 'Use a fresh off-system ingenium-* directory directly under TMPDIR.'
+$volume = Get-FixtureVolume $ScratchParent.Substring(0, 3)
+Assert ($volume -ine (Get-FixtureVolume $system)) 'Scratch must be off the system volume.'
+Assert-OutsideProtected $ScratchParent $false $volume
+$pins = [Collections.Generic.List[Microsoft.Win32.SafeHandles.SafeFileHandle]]::new()
+$envTemp, $envTmp, $envTmpdir = $env:TEMP, $env:TMP, $env:TMPDIR
 try {
+    $scratch = Open-FixtureParent $ScratchParent $volume $false
+    $testName = "fixture-test-$([guid]::NewGuid().ToString('N'))"
+    $testHandle = New-FixtureDirectory $scratch.Handle $testName
+    $test = "$($scratch.Path)\$testName"
+    Write-Host "Scratch retained: $test"
+    $temp = "$test\temp-test"
+    $development = "$test\development"
+    $redirected = "$test\redirected-temp"
+    $tempHandle = New-FixtureDirectory $testHandle 'temp-test'
+    $devHandle = New-FixtureDirectory $testHandle 'development'
+    $redirectedHandle = New-FixtureDirectory $testHandle 'redirected-temp'
+    $before = [datetime]::UtcNow
+    $seeds = @(
+        @{ Path = $temp; Handle = $tempHandle }
+        @{ Path = $development; Handle = $devHandle }
+        @{ Path = $redirected; Handle = $redirectedHandle }
+    )
+    foreach ($seed in $seeds) {
+        Write-NewFixtureBytes $seed.Handle 'existing.tmp' ([Text.Encoding]::UTF8.GetBytes("caller bytes in $($seed.Path)"))
+    }
+    Assert-Collision { New-FixtureDirectory $scratch.Handle $testName }
+    Assert-Collision { Write-NewFixtureBytes $tempHandle 'existing.tmp' ([byte[]] @(0)) }
+
     $env:TEMP = $env:TMP = $redirected
     Assert-Refused '.' $temp 'ordinary absolute'
     Assert-Refused ([IO.Path]::GetPathRoot($development)) $temp 'ordinary absolute'
@@ -61,13 +137,58 @@ try {
     Assert-Refused ([Environment]::GetFolderPath('Windows')) $temp 'protected'
     Assert-Refused "$test\config" $temp 'protected'
     Assert-Refused "$test\dac-dev-0123456789abcdef0123456789abcdef" $temp 'existing fixture'
-    Assert-Refused $PSScriptRoot $temp 'Git checkout'
-    $gitLike = [IO.Directory]::CreateDirectory("$test\git-like").FullName
-    [IO.File]::WriteAllText("$gitLike\.git", 'synthetic marker; not a gitdir')
-    Assert-Refused $gitLike $temp 'Git checkout'
-    $junction = New-Item -ItemType Junction -Path "$test\junction" -Target $development
-    Assert ($junction.Attributes -band [IO.FileAttributes]::ReparsePoint) 'The junction case was not materialized.'
-    Assert-Refused $junction.FullName $temp 'ordinary directory|Opening folder'
+    $gitLike = New-FixtureDirectory $testHandle 'git-like'
+    Write-NewFixtureBytes $gitLike '.git' ([Text.Encoding]::UTF8.GetBytes('synthetic marker; not a gitdir'))
+    $null = New-FixtureDirectory $gitLike 'nested'
+    Assert-Refused "$test\git-like\nested" $temp 'Git checkout'
+    Assert (@([IO.Directory]::EnumerateFileSystemEntries("$test\git-like\nested")).Count -eq 0) 'A .git ancestor admitted a developer fixture.'
+
+    $aliasTarget = New-FixtureDirectory $testHandle 'alias-target'
+    $null = New-FixtureDirectory $aliasTarget 'ingenium-alias-probe'
+    $junction = "$test\junction"
+    New-TestJunction $testHandle 'junction' "$test\alias-target" $volume
+    Assert ([IO.File]::GetAttributes($junction) -band [IO.FileAttributes]::ReparsePoint) 'The junction case was not materialized.'
+    Assert ([IO.Directory]::Exists("$junction\ingenium-alias-probe")) 'The junction did not resolve to the owned target.'
+    Assert-Refused $junction $temp 'ordinary directory|Opening folder'
+    $failure = $null
+    try {
+        $env:TMPDIR = $junction
+        & $PSCommandPath -ScratchParent "$junction\ingenium-alias-probe"
+    } catch { $failure = $_ }
+    finally { $env:TMPDIR = $envTmpdir }
+    Assert ($failure -and $failure.Exception.Message -match "(Not an ordinary directory: .*\\junction|Opening folder 'junction')") `
+        "Expected native scratch alias refusal; got: $failure"
+    Assert (@([IO.Directory]::EnumerateFileSystemEntries("$test\alias-target\ingenium-alias-probe")).Count -eq 0) `
+        'The standalone harness wrote through the scratch alias.'
+    Write-Host 'Native scratch junction refusal left the backing directory empty.'
+
+    $obj = New-FixtureDirectory $testHandle 'obj'
+    $null = New-FixtureDirectory $obj 'nested'
+    $bare = New-FixtureDirectory $testHandle 'bare-like'
+    Write-NewFixtureBytes $bare 'HEAD' ([Text.Encoding]::UTF8.GetBytes('synthetic HEAD'))
+    $null = New-FixtureDirectory $bare 'objects'
+    $null = New-FixtureDirectory $bare 'refs'
+    $null = New-FixtureDirectory $bare 'nested'
+    $admin = New-FixtureDirectory $testHandle 'admin-like'
+    Write-NewFixtureBytes $admin 'packed-refs' ([Text.Encoding]::UTF8.GetBytes('synthetic marker'))
+    $null = New-FixtureDirectory $admin 'nested'
+    $caseParent = New-CaseSensitiveTestAncestor $testHandle 'case-parent'
+    $null = New-FixtureDirectory $caseParent 'nested'
+    $negativeFailures = @(
+        foreach ($negative in @(
+            @{ Child = 'obj'; Reason = 'obj.*ancestor' }
+            @{ Child = 'bare-like'; Reason = 'visible Git layout' }
+            @{ Child = 'admin-like'; Reason = 'visible Git layout' }
+            @{ Child = 'case-parent'; Reason = 'case-sensitive directory: .*\\case-parent' }
+        )) {
+            $candidate = "$test\$($negative.Child)\nested"
+            try { Assert-Refused $candidate $temp $negative.Reason } catch { $_.Exception.Message }
+            if (@([IO.Directory]::EnumerateFileSystemEntries($candidate)).Count -ne 0) {
+                "A refused developer path was populated: '$candidate'."
+            }
+        }
+    )
+    Assert ($negativeFailures.Count -eq 0) ($negativeFailures -join "`n")
 
     $first = & $generator -DeveloperParent $development -TestOnlyTempParent $temp
     $second = & $generator -DeveloperParent $development -TestOnlyTempParent $temp
@@ -131,5 +252,6 @@ try {
     }
     Write-Host 'PASS: fresh pairs, exact bytes and ages, long path, preserved neighbors, and unsafe parent refusals.'
 } finally {
-    $env:TEMP, $env:TMP = $envTemp, $envTmp
+    $env:TEMP, $env:TMP, $env:TMPDIR = $envTemp, $envTmp, $envTmpdir
+    for ($i = $pins.Count - 1; $i -ge 0; --$i) { $pins[$i].Dispose() }
 }
