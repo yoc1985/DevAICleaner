@@ -256,13 +256,175 @@ public sealed class InspectionDiagnosticsTests
     public async Task RealFactoryDotnetObservationRemainsSpecificAndInspectionOnly()
     {
         using var fixture = new Fixture();
-        var project = Path.Combine(fixture.Temp, "Sample.csproj");
-        var obj = Directory.CreateDirectory(Path.Combine(fixture.Temp, "obj")).FullName;
-        var assets = Path.Combine(obj, "project.assets.json");
+        using var project = new ProjectFixture(fixture.Temp);
+        var scan = await fixture.Scanner.ScanAsync(new(CleanMode.AiDev, [fixture.Temp]));
+        Assert.Equal(ScanStatus.Complete, scan.Status);
+        var item = Assert.Single(scan.Items);
+        Assert.Equal(project.Assets, item.FullPath);
+        Assert.Equal(CandidateKind.InspectionOnly, item.Kind);
+        Assert.Equal(SkipReason.ArtifactProvenanceUnverified, item.InspectionReason);
+        var report = InspectionDiagnosis.FromObservations(CleanMode.AiDev, ManualScopeKind.WholeComputer,
+            scan.Status, [], [], [InspectionScanner.Project(item)]);
+        var group = Assert.Single(report.Groups);
+        Assert.Equal(InspectionFamily.Dotnet, group.Family);
+        Assert.Contains("sin acción de limpieza", group.Describe(report.Status));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task ProjectFolderResultsBindObservedGroupsWithoutSelectionOrReview(bool partial) => OnSta(async () =>
+    {
+        using var fixture = new Fixture();
+        using var project = new ProjectFixture(fixture.Temp);
+        using var store = new RuleEditorTests.Fixture();
+        var customRule = DetectionRule.Create(new(CleanMode.AiDev, RuleMatchKind.FileNamePattern, "dotnet", "*.assets.json", 0, 4));
+        var initial = store.Read();
+        var catalog = initial.Catalog.WithRules(initial.Catalog.Rules.Add(customRule));
+        var snapshot = Assert.IsType<CatalogSnapshot>(store.Store.Save(initial, catalog).Snapshot);
+        var observed = Directory.CreateDirectory(Path.Combine(fixture.Temp, "observed")).FullName;
+        var nearMiss = Path.Combine(observed, "project.assets.json");
+        File.WriteAllText(nearMiss, "not a restore artifact");
         try
         {
+            using var view = new InspectionView(fixture.Scanner);
+            using var source = new HwndSource(new HwndSourceParameters("Project folder groups")
+            {
+                WindowStyle = 0, Width = 858, Height = 623
+            });
+            source.RootVisual = view;
+            var model = Assert.IsType<InspectionViewModel>(view.DataContext);
+            var preferences = new InspectionPreferences(() => store.Store);
+            preferences.Changed += model.OnPreferencesChanged;
+            model.BindPreferences(preferences);
+            preferences.Update(new(RuleEditorChange.Refreshed, CatalogStatus.Ready, null, snapshot));
+            await PrepareProjectFolder(model, fixture, partial);
+            await model.AnalyzeCommand.ExecuteAsync(null);
+
+            var factoryRow = Assert.Single(model.VisibleRows, row => row.FullPath == project.Assets);
+            Assert.Equal(SkipReason.ArtifactProvenanceUnverified, factoryRow.Observation.InspectionReason);
+            var customRow = Assert.Single(model.VisibleRows, row => row.FullPath == nearMiss);
+            Assert.Equal(customRule.Id, customRow.RuleId);
+            Assert.Equal(SkipReason.CustomRuleInspection, customRow.Observation.InspectionReason);
+
+            var result = Assert.IsType<InspectionDiagnosis>(model.Diagnostics);
+            Assert.Equal(partial ? ScanStatus.Partial : ScanStatus.Complete, result.Status);
+            Assert.Equal(CleanMode.AiDev, result.Mode);
+            Assert.Equal(ManualScopeKind.Folders, result.Scope);
+            Assert.Equal(new[]
+            {
+                new InspectionDiagnosticGroup(InspectionFamily.Dotnet, Path.GetDirectoryName(project.Assets), 1, 0, new FileInfo(project.Assets).Length),
+                new InspectionDiagnosticGroup(InspectionFamily.Custom, observed, 1, 0, new FileInfo(nearMiss).Length)
+            }, result.Groups.ToArray());
+            if (partial)
+            {
+                Assert.Contains(result.Omissions, omission => omission.Reason == SkipReason.ObjectUnavailable);
+                Assert.Contains(result.Lines, line => line.Contains("Cobertura no confirmada", StringComparison.Ordinal));
+            }
+
+            foreach (var row in model.VisibleRows)
+            {
+                model.FocusedRow = row;
+                Assert.False(model.ToggleFocusedCommand.CanExecute(null));
+            }
+            Assert.False(model.SelectVisibleCommand.CanExecute(null));
+            Assert.False(model.SimulateCommand.CanExecute(null));
+            Assert.Empty(model.ActionRows);
+            Assert.False(model.ManualFiles.Available);
+            Assert.Empty(model.ManualFiles.Rows);
+            Assert.Empty(model.DiagnosticFolders);
+            model.SelectedDiagnosticGroup = result.Groups[0];
+            Assert.Null(model.SelectedDiagnosticGroup);
+            Assert.False(model.ReviewFolderCommand.CanExecute(null));
+            await model.ReviewFolderCommand.ExecuteAsync(null);
+            Assert.Same(result, model.Diagnostics);
+
+            model.Search = "will not match";
+            Assert.Empty(model.VisibleRows);
+            Assert.Same(result, model.Diagnostics);
+            var summary = Find<Expander>(view, "InspectionDiagnostics");
+            summary.IsExpanded = true;
+            view.UpdateLayout();
+            summary.BringIntoView();
+            view.UpdateLayout();
+            Assert.True(summary.IsVisible);
+            Assert.Equal("Hallazgos por _carpeta", summary.Header);
+            Assert.Equal("Hallazgos por carpeta", AutomationProperties.GetName(summary));
+            var details = Find<ListBox>(view, "InspectionDiagnosticsDetails");
+            Assert.True(details.IsVisible && details.Focusable && details.IsTabStop);
+            Assert.Contains("Carpetas", Assert.IsType<string>(details.Items[0]));
+            Assert.Contains(details.Items.OfType<string>(), line =>
+                line.Contains("(estimación). No indican espacio recuperable.", StringComparison.Ordinal));
+            Assert.Contains(details.Items.OfType<string>(), line => line.Contains("ni acreditan la procedencia", StringComparison.Ordinal));
+            Assert.All(result.Groups, group => Assert.Contains(group.Describe(result.Status), details.Items.OfType<string>()));
+            Assert.False(Find<Button>(summary, "InspectionReviewFolder").IsVisible);
+
+            preferences.Update(new(RuleEditorChange.Checking, null, snapshot, null));
+            await Dispatcher.CurrentDispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
+            Assert.Null(model.Diagnostics);
+            Assert.Equal(Visibility.Collapsed, summary.Visibility);
+            Assert.Empty(details.Items);
+        }
+        finally { File.Delete(nearMiss); }
+    });
+
+    [Fact]
+    public Task CancellingDuringProjectGroupPublicationCollapsesTheBoundSummary() => OnSta(async () =>
+    {
+        using var fixture = new Fixture();
+        using var project = new ProjectFixture(fixture.Temp);
+        using var view = new InspectionView(fixture.Scanner);
+        using var source = new HwndSource(new HwndSourceParameters("Cancelled project folder groups")
+        {
+            WindowStyle = 0, Width = 858, Height = 623
+        });
+        source.RootVisual = view;
+        var model = Assert.IsType<InspectionViewModel>(view.DataContext);
+        var summary = Find<Expander>(view, "InspectionDiagnostics");
+        var cancelled = false;
+        var clearedOnCancel = false;
+        summary.IsVisibleChanged += (_, _) =>
+        {
+            if (summary.IsVisible && model.HasDiagnostics && !cancelled)
+            {
+                cancelled = true;
+                model.AnalyzeCommand.Cancel();
+                clearedOnCancel = !model.HasDiagnostics;
+            }
+        };
+        await PrepareProjectFolder(model, fixture);
+        await model.AnalyzeCommand.ExecuteAsync(null);
+        await Dispatcher.CurrentDispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
+
+        Assert.True(cancelled);
+        Assert.True(clearedOnCancel);
+        Assert.Null(model.Diagnostics);
+        Assert.Equal(Visibility.Collapsed, summary.Visibility);
+        Assert.Empty(Find<ListBox>(view, "InspectionDiagnosticsDetails").Items);
+        Assert.Empty(model.ActionRows);
+    });
+
+    private static async Task PrepareProjectFolder(InspectionViewModel model, Fixture fixture, bool partial = false)
+    {
+        model.Mode = CleanMode.AiDev;
+        model.ScopeKind = ManualScopeKind.Folders;
+        Assert.True(model.AddRoots(partial ? [fixture.Temp, fixture.Temp + "-missing"] : [fixture.Temp]));
+        await model.PrepareScopeCommand.ExecuteAsync(null);
+        Assert.True(model.AnalyzeCommand.CanExecute(null), model.StatusText);
+    }
+
+    private sealed class ProjectFixture : IDisposable
+    {
+        private readonly string project;
+        private readonly string obj;
+
+        internal ProjectFixture(string root)
+        {
+            project = Path.Combine(root, "Sample.csproj");
+            obj = Directory.CreateDirectory(Path.Combine(root, "obj")).FullName;
+            Assets = Path.Combine(obj, "project.assets.json");
             File.WriteAllText(project, """<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>""");
-            File.WriteAllText(assets, $$$$"""
+            File.WriteAllText(Assets, $$$$"""
                 {
                   "version":3, "targets":{"net10.0":{}}, "libraries":{},
                   "projectFileDependencyGroups":{"net10.0":[]},
@@ -287,21 +449,13 @@ public sealed class InspectionDiagnosticsTests
                   }
                 }
                 """);
-            var scan = await fixture.Scanner.ScanAsync(new(CleanMode.AiDev, [fixture.Temp]));
-            Assert.Equal(ScanStatus.Complete, scan.Status);
-            var item = Assert.Single(scan.Items);
-            Assert.Equal(assets, item.FullPath);
-            Assert.Equal(CandidateKind.InspectionOnly, item.Kind);
-            Assert.Equal(SkipReason.ArtifactProvenanceUnverified, item.InspectionReason);
-            var report = InspectionDiagnosis.FromObservations(CleanMode.AiDev, ManualScopeKind.WholeComputer,
-                scan.Status, [], [], [InspectionScanner.Project(item)]);
-            var group = Assert.Single(report.Groups);
-            Assert.Equal(InspectionFamily.Dotnet, group.Family);
-            Assert.Contains("sin acción de limpieza", group.Describe(report.Status));
         }
-        finally
+
+        internal string Assets { get; }
+
+        public void Dispose()
         {
-            File.Delete(assets);
+            File.Delete(Assets);
             File.Delete(project);
             Directory.Delete(obj);
         }
