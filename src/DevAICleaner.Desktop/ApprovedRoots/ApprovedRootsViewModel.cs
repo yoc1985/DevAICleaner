@@ -166,7 +166,7 @@ internal sealed class ApprovedRootsViewModel : ObservableObject, IDisposable
             }
             else if (OwnsRun(token))
                 await ReportEditFailureAsync(result, token);
-        }) : Task.CompletedTask;
+        }, beforeNotify: () => inspection.RetireManualSelectionForRevocation(row)) : Task.CompletedTask;
 
     private Task UseAsync() => CanUse() && shown is { } expected && SelectedRow is { } row
         ? UseAsync(expected, row) : Task.CompletedTask;
@@ -249,7 +249,7 @@ internal sealed class ApprovedRootsViewModel : ObservableObject, IDisposable
         _ => "No se pudo verificar el registro. No se usarán aprobaciones no verificadas."
     };
 
-    private async Task RunAsync(Func<CancellationToken, Task> work)
+    private async Task RunAsync(Func<CancellationToken, Task> work, Action? beforeNotify = null)
     {
         if (!CanStart())
             return;
@@ -257,6 +257,7 @@ internal sealed class ApprovedRootsViewModel : ObservableObject, IDisposable
         active = lifetime;
         try
         {
+            beforeNotify?.Invoke();
             NotifyCommands();
             if (OwnsRun(lifetime.Token))
                 await work(lifetime.Token);

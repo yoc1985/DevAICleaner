@@ -5,7 +5,10 @@ namespace DevAICleaner.Desktop.Workflow;
 
 internal sealed partial class InspectionViewModel
 {
-    private sealed record SavedScope(ApprovedRootRegistry Registry, ApprovedRootSelection Selection);
+    private sealed record SavedScope(ApprovedRootRegistry Registry, ApprovedRootSelection Selection)
+    {
+        internal bool ManualSelectionRetired { get; set; }
+    }
 
     private SavedScope? savedScope;
     internal ApprovedRootSelection? SavedSelection => savedScope?.Selection;
@@ -63,6 +66,16 @@ internal sealed partial class InspectionViewModel
     {
         if (savedScope is { } source && source.Selection.IsFor(row))
             RetireSavedScope(source);
+    }
+
+    internal void RetireManualSelectionForRevocation(ApprovedRootRow row)
+    {
+        if (savedScope is not { } source || !source.Selection.IsFor(row))
+            return;
+        // Even a failed edit must not revive this staged source's selector. The
+        // ordinary inspection survives unless DG3 would independently retire it.
+        source.ManualSelectionRetired = true;
+        InvalidateManualFiles();
     }
 
     internal void ApplySavedRootRefresh(ApprovedRootSelection? requested, ApprovedRootSnapshot? current)
