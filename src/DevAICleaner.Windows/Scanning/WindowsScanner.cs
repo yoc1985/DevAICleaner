@@ -219,7 +219,7 @@ internal sealed partial class ScanOperation(ScanRequest request, ScanProtectionC
 {
     private readonly long started = clock.GetTimestamp();
     private readonly List<CleanItem> items = [];
-    private readonly List<DotnetRestoreFolderObservation> projectFolders = [];
+    private readonly List<ProjectFolderEvidence> projectFolders = [];
     private readonly Dictionary<SkipReason, int> omissions = [];
     private readonly HashSet<FileIdentity> published = [];
     private readonly HashSet<FileIdentity> traversedRoots = [];
@@ -237,7 +237,7 @@ internal sealed partial class ScanOperation(ScanRequest request, ScanProtectionC
     private bool factoryEnabled = true;
 
     internal ImmutableArray<DotnetRestoreFolderObservation> ProjectFolders =>
-        status is ScanStatus.Complete or ScanStatus.Partial ? [.. projectFolders] : [];
+        status is ScanStatus.Complete or ScanStatus.Partial ? [.. projectFolders.Select(evidence => evidence.Observation)] : [];
 
     internal ScanResult Run()
     {
@@ -294,6 +294,29 @@ internal sealed partial class ScanOperation(ScanRequest request, ScanProtectionC
         }
         var final = ProgressSnapshot();
         ReportProgress(final);
+        if (projectFolders.Count != 0)
+        {
+            try
+            {
+                for (var index = projectFolders.Count - 1; index >= 0; index--)
+                {
+                    try { RecheckProjectFolder(projectFolders[index]); }
+                    catch (ScanIoException ex)
+                    {
+                        projectFolders.RemoveAt(index);
+                        Record(ex.Reason);
+                        status = ScanStatus.Partial;
+                    }
+                }
+            }
+            catch (StopScan ex)
+            {
+                projectFolders.Clear();
+                Record(ex.Reason);
+                status = ex.Reason == SkipReason.Cancelled ? ScanStatus.Cancelled : ScanStatus.Partial;
+            }
+            final = ProgressSnapshot();
+        }
         return new(status, [.. items], omissions.ToImmutableDictionary(), final, bytes);
     }
 

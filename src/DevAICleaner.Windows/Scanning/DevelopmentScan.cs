@@ -218,7 +218,9 @@ internal sealed partial class ScanOperation
                 foreach (var file in verified)
                     VerifyObservation(file);
                 VerifyObservation(obj);
-                projectFolders.Add(new(obj.FullPath, root.Target.Path.Value));
+                projectFolders.Add(new(new(obj.FullPath, root.Target.Path.Value), root.Target,
+                    parent.FullPath, parent.Identity, intermediate, obj.Initial, project, marker.Initial,
+                    SHA256.HashData(markerBytes), staged));
             }
         }
         finally
@@ -275,6 +277,44 @@ internal sealed partial class ScanOperation
         writer.Write((int)stamp.Attributes);
         writer.Write(stamp.Links);
     }
+
+    // Reopen with no-follow handles after all roots and progress callbacks have run.
+    // Keep only small stamps and digests, not permanent handles or action authority.
+    private void RecheckProjectFolder(ProjectFolderEvidence evidence)
+    {
+        using var root = OpenManualAnchor(evidence.Root, request.Mode);
+        if (!ScanPath.TryParse(evidence.ParentPath, allowVolume: false, out var path))
+            throw new ScanIoException(SkipReason.ObjectChanged);
+        using var parentChain = ManualRootAnchor.Open(environment, protection, path, request.Mode, Checkpoint,
+            evidence.Root.VolumeRoot);
+        var parent = parentChain.Leaf;
+        if (parent.Identity != evidence.ParentIdentity || !PhysicalPath.Of(root.Leaf).Contains(PhysicalPath.Of(parent)))
+            throw new ScanIoException(SkipReason.ObjectChanged);
+        using var obj = OpenObserved(parent, evidence.DirectoryEntry);
+        using var marker = OpenObserved(parent, evidence.MarkerEntry);
+        if (obj.Initial != evidence.DirectoryStamp || marker.Initial != evidence.MarkerStamp
+            || !SHA256.HashData(marker.ReadStableBytes(128 * 1024, Checkpoint)).AsSpan().SequenceEqual(evidence.MarkerDigest))
+            throw new ScanIoException(SkipReason.ObjectChanged);
+        var remaining = evidence.Artifacts.ToDictionary(artifact => artifact.Entry.Name, StringComparer.Ordinal);
+        foreach (var entry in obj.Entries(Checkpoint))
+        {
+            if (!remaining.Remove(entry.Name, out var observed) || observed.Entry != entry)
+                throw new ScanIoException(SkipReason.ObjectChanged);
+            using var file = OpenObserved(obj, entry);
+            if (file.Initial != observed.Stamp
+                || !SHA256.HashData(file.ReadStableBytes(2 * 1024 * 1024, Checkpoint)).AsSpan().SequenceEqual(observed.Digest))
+                throw new ScanIoException(SkipReason.ObjectChanged);
+        }
+        if (remaining.Count != 0)
+            throw new ScanIoException(SkipReason.ObjectChanged);
+        VerifyObservation(obj);
+        VerifyObservation(marker);
+        root.Leaf.GuardChain();
+    }
+
+    private sealed record ProjectFolderEvidence(DotnetRestoreFolderObservation Observation, ManualRootAnchor Root,
+        string ParentPath, FileIdentity ParentIdentity, DirectoryEntry DirectoryEntry, FileStamp DirectoryStamp,
+        DirectoryEntry MarkerEntry, FileStamp MarkerStamp, byte[] MarkerDigest, List<Artifact> Artifacts);
 
     private readonly record struct Artifact(DirectoryEntry Entry, FileStamp Stamp, byte[] Digest);
 }

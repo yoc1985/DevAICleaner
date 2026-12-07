@@ -117,6 +117,48 @@ public sealed class DevelopmentTests : Fixture
         Assert.Equal(new DotnetRestoreFolderObservation(Path.GetDirectoryName(remaining)!, second), Assert.Single(report.ProjectFolders));
     }
 
+    [Theory]
+    [InlineData("add")]
+    [InlineData("replace")]
+    [InlineData("edit")]
+    public async Task EarlierObservedObjMustStillMatchWhenAnotherRootFinishes(string change)
+    {
+        var first = Path.Combine(Root, "alpha");
+        var second = Path.Combine(Root, "bravo");
+        var (_, assets) = Project(first);
+        var (_, otherAssets) = Project(second);
+        var obj = Path.GetDirectoryName(assets)!;
+        var otherObj = Path.GetDirectoryName(otherAssets)!;
+        var hash = SHA256.HashData(File.ReadAllBytes(otherAssets));
+        var scanner = Scanner();
+        var setup = await scanner.PrepareManualAsync(new(CleanMode.AiDev, ManualScopeKind.Folders, [first, second]));
+        var plan = Assert.IsAssignableFrom<ManualScanPlan>(setup.Plan);
+        Assert.Equal(2, (await scanner.ScanManualProjectFoldersAsync(plan)).ProjectFolders.Length);
+
+        var changed = false;
+        var result = await scanner.ScanManualProjectFoldersAsync(plan, progress: new InlineProgress(progress =>
+        {
+            if (changed || progress.Selection != second || progress.Totals.CandidatesFound < 1)
+                return;
+            changed = true;
+            if (change == "edit")
+                File.AppendAllText(assets, "\n");
+            else
+            {
+                if (change == "replace")
+                {
+                    Directory.Move(obj, Path.Combine(Root, "previous-obj"));
+                    Directory.CreateDirectory(obj);
+                }
+                Write(Path.Combine(obj, "workspace-notes.txt"), "not generated");
+            }
+        }));
+
+        Assert.True(changed);
+        Assert.Equal(hash, SHA256.HashData(File.ReadAllBytes(otherAssets)));
+        Assert.Equal(new DotnetRestoreFolderObservation(otherObj, second), Assert.Single(result.ProjectFolders));
+    }
+
     private sealed class InlineProgress(Action<ManualScanProgress> report) : IProgress<ManualScanProgress>
     {
         public void Report(ManualScanProgress value) => report(value);
