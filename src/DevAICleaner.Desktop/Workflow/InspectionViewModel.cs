@@ -7,6 +7,7 @@ using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using DevAICleaner.Core;
 using DevAICleaner.Desktop.Cleanup;
+using DevAICleaner.Windows.RuleEditing;
 using DevAICleaner.Windows.Scanning;
 
 namespace DevAICleaner.Desktop.Workflow;
@@ -38,6 +39,9 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
     private SimulationPreview? preview;
     private ImmutableArray<ScanOmission> omissions = [];
     private InspectionDiagnosis? diagnostics;
+    private sealed record FolderDiagnosisOwner(long Generation, CatalogSnapshot? Preferences, SavedScope? Source,
+        CancellationToken ScanToken);
+    private FolderDiagnosisOwner? folderDiagnosisOwner;
     private ImmutableArray<InspectionRow> visibleRows = [];
     private InspectionRow? focusedRow;
     private long focusRevision;
@@ -266,8 +270,14 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
     public string OmissionsText => Omissions.IsEmpty ? "Omisiones: ninguna registrada"
         : $"Omisiones: {Omissions.Sum(omission => (long)omission.Count):N0} ({Omissions.Length:N0} motivos)";
 
-    public InspectionDiagnosis? Diagnostics => diagnostics;
+    public InspectionDiagnosis? Diagnostics =>
+        folderDiagnosisOwner is not { } owner || CanOwnFolderDiagnosis(owner) ? diagnostics : null;
     public bool HasDiagnostics => Diagnostics is not null;
+
+    private bool CanOwnFolderDiagnosis(FolderDiagnosisOwner owner) =>
+        !disposed && Mode == CleanMode.AiDev && IsFolderScope && owner.Generation == generation &&
+        PreferencesReady && ReferenceEquals(preferences?.Snapshot, owner.Preferences) &&
+        ReferenceEquals(savedScope, owner.Source) && !cancelRequested && !owner.ScanToken.IsCancellationRequested;
 
     public SimulationPreview? Preview
     {
@@ -434,6 +444,7 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
         using var stopProgress = CancellationTokenSource.CreateLinkedTokenSource(token);
         var pump = PumpProgressAsync(current, mailbox, stopProgress.Token);
         ManualFileObservation? offer = null;
+        FolderDiagnosisOwner? projectFolder = null;
         CancellationTokenSource? savedGeneration = null;
         try
         {
@@ -449,6 +460,8 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
                 RetireSavedScope(source);
                 return;
             }
+            if (folderScope && scanMode == CleanMode.AiDev)
+                projectFolder = new(current, preferences?.Snapshot, source, token);
             InspectionResult result;
             ScanResult? savedResult = null;
             if (plan is not null && manualScanner is not null)
@@ -504,17 +517,21 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
             if (complete && preparation?.Status == ScanStatus.Complete && savedResult is not null && source is not null)
                 offer = new(source, savedResult, restrictions, current, viewRevision, savedGeneration!);
             if (current == generation && !stopped && !cancelRequested && !token.IsCancellationRequested &&
-                !folderScope && preparation is not null && result.Status is ScanStatus.Complete or ScanStatus.Partial)
+                (!folderScope || (projectFolder is not null && !result.Items.IsEmpty)) &&
+                preparation is not null && result.Status is ScanStatus.Complete or ScanStatus.Partial)
             {
                 var next = InspectionDiagnosis.FromObservations(scanMode, scope, result.Status,
                     preparation.Roots, scanOmissions, result.Items);
                 OnPropertyChanging(nameof(Diagnostics));
                 // A notification can cancel this scan or start a new generation. No callbacks
                 // between checking ownership and replacing the diagnosis.
-                if (current == generation && !cancelRequested && !token.IsCancellationRequested)
+                if (current == generation && !cancelRequested && !token.IsCancellationRequested &&
+                    (projectFolder is null || CanOwnFolderDiagnosis(projectFolder)))
                 {
                     diagnostics = next;
-                    SetFolderReviewOffer(next, current, token);
+                    folderDiagnosisOwner = projectFolder;
+                    if (!folderScope)
+                        SetFolderReviewOffer(next, current, token);
                     NotifyDiagnostics(current);
                 }
             }
@@ -572,6 +589,16 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
                 // the callback may already have installed a newer generation.
                 if (offer?.Token.IsCancellationRequested == true && ReferenceEquals(manualFileObservation, offer))
                     InvalidateManualFiles();
+                if (current == generation && projectFolder is not null && ReferenceEquals(folderDiagnosisOwner, projectFolder))
+                {
+                    // A callback may cancel during publication. Notify the view of
+                    // retirement, but leave a replacement generation untouched. Once
+                    // settled, the summary follows the result, not the command lifetime.
+                    if (!CanOwnFolderDiagnosis(projectFolder))
+                        ClearDiagnostics(current);
+                    else
+                        folderDiagnosisOwner = projectFolder with { ScanToken = default };
+                }
             }
         }
     }
@@ -978,10 +1005,7 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
             return;
         if (diagnostics is not null)
         {
-            // Invalidation commits before notifying observers, never after reentrant work.
-            diagnostics = null;
-            SetFolderReviewOffer(null, current);
-            NotifyDiagnostics(current);
+            ClearDiagnostics(current);
             if (current != generation)
                 return;
         }
@@ -999,6 +1023,15 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
         OnPropertyChanged(nameof(ProgressText));
         RefreshFilters();
         ShowSimulationText("Marque elementos y pulse Simular para revalidar la selección.");
+    }
+
+    private void ClearDiagnostics(long current)
+    {
+        // Invalidation commits before notifying observers, never after reentrant work.
+        diagnostics = null;
+        folderDiagnosisOwner = null;
+        SetFolderReviewOffer(null, current);
+        NotifyDiagnostics(current);
     }
 
     private void NotifyDiagnostics(long current)

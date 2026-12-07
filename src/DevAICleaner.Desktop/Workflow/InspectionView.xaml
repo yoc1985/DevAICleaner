@@ -162,10 +162,10 @@
                                  AutomationProperties.AutomationId="InspectionOmissionDetails"
                                  AutomationProperties.Name="Motivos y conteos de omisiones" />
                     </Expander>
-                    <Expander Header="Diag_nóstico del análisis"
+                    <Expander Header="{Binding Diagnostics.Header, FallbackValue='Diag_nóstico del análisis'}"
                               Visibility="{Binding HasDiagnostics, Converter={StaticResource BooleanToVisibility}, FallbackValue=Collapsed}"
                               AutomationProperties.AutomationId="InspectionDiagnostics"
-                              AutomationProperties.Name="Diagnóstico del análisis"
+                              AutomationProperties.Name="{Binding Diagnostics.Title, FallbackValue='Diagnóstico del análisis'}"
                               AutomationProperties.HelpText="Resumen en solo lectura del análisis sin filtros de la tabla.">
                         <StackPanel>
                             <ListBox MaxHeight="174" Margin="0,0,0,2" ItemsSource="{Binding Diagnostics.Lines}"

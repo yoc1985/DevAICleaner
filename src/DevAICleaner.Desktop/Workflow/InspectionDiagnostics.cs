@@ -33,6 +33,9 @@ internal sealed record InspectionDiagnosis(CleanMode Mode, ManualScopeKind Scope
     ImmutableArray<ManualRootSelection> Roots, ImmutableArray<ScanOmission> Omissions,
     ImmutableArray<InspectionDiagnosticGroup> Groups, int FileCount, long ObservedBytes)
 {
+    public string Header => Scope == ManualScopeKind.Folders ? "Hallazgos por _carpeta" : "Diag_nóstico del análisis";
+    public string Title => Scope == ManualScopeKind.Folders ? "Hallazgos por carpeta" : "Diagnóstico del análisis";
+
     public ImmutableArray<string> Lines
     {
         get
@@ -40,13 +43,22 @@ internal sealed record InspectionDiagnosis(CleanMode Mode, ManualScopeKind Scope
             var mode = Mode == CleanMode.General
                 ? "General: el alcance previsto se limita al temporal verificado del usuario actual."
                 : "IA y desarrollo: no incluye un análisis adicional del modo General.";
-            var scope = Scope == ManualScopeKind.Volumes ? "Unidades" : "Toda la PC";
+            var scope = Scope switch
+            {
+                ManualScopeKind.Folders => "Carpetas",
+                ManualScopeKind.Volumes => "Unidades",
+                _ => "Toda la PC"
+            };
             var status = Status == ScanStatus.Complete ? "Análisis completo" : "Análisis parcial (solo inspección)";
             return
             [
                 $"{status} · {scope} · {mode}",
-                $"Análisis sin filtros de la tabla: {FileCount:N0} archivos observados · {ObservedBytes:N0} bytes lógicos de archivos. "
+                $"Análisis sin filtros de la tabla: {FileCount:N0} archivos observados · {ObservedBytes:N0} bytes lógicos de archivos"
+                    + (Scope == ManualScopeKind.Folders ? " (estimación). " : ". ")
                     + "No indican espacio recuperable. Las carpetas no aportan bytes.",
+                .. Scope == ManualScopeKind.Folders
+                    ? new[] { "Solo lectura: los grupos muestran la carpeta contenedora observada, no identifican un proyecto "
+                        + "ni acreditan la procedencia. No marcan archivos ni habilitan acciones de limpieza." } : [],
                 "Raíces previstas al revisar el alcance:",
                 .. Roots.Select(root => root.Omission is { } omission
                     ? $"{root.Selection} — omitida: {InspectionText.For(omission)}"
