@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -84,6 +85,80 @@ public sealed class RestoreProvenanceTests : Fixture
         Assert.Equal(originalHash, HashFile(saved));
         Assert.All(protectedHashes, entry => Assert.Equal(entry.Value, HashFile(entry.Key)));
         Assert.Empty(Directory.EnumerateFileSystemEntries(Path.Combine(Root, "fixture-packages")));
+    }
+
+    [Theory]
+    [InlineData("Debug", "Release")]
+    [InlineData("Release", "Debug")]
+    public async Task NoRestoreBuildRegeneratesExactAssemblyLeavesForOneConfiguration(
+        string configuration, string otherConfiguration)
+    {
+        // This is SDK behavior in an owned fixture, not provenance evidence for discovered projects.
+        const string sdkVersion = "11.0.100";
+        const string assemblyFile = "Example.dll";
+        var (project, obj) = CreateProject();
+        var source = Path.Combine(Root, "Library.cs");
+        var sdkPin = Path.Combine(Root, "global.json");
+        Write(source, "public static class Library { public static int Value => 42; }");
+        Write(sdkPin, $$"""
+            {
+                "sdk": { "version": "{{sdkVersion}}", "rollForward": "disable", "allowPrerelease": false }
+            }
+            """);
+        var preserved = new[] { project, source, sdkPin }.ToDictionary(path => path, HashFile);
+
+        var version = await RunFixtureDotnet(["--version"]);
+        Assert.True(version.ExitCode == 0, $"SDK version exit {version.ExitCode}: {version.Output}{version.Errors}");
+        Assert.Equal(sdkVersion, version.Output.Trim());
+        await RestoreOffline(project);
+        var assets = Path.Combine(obj, AssetsName);
+        AssertPackageFreeGraph(assets, project, obj);
+        preserved.Add(assets, HashFile(assets));
+        var nugetConfig = Path.Combine(Root, "NuGet.Config");
+        preserved.Add(nugetConfig, HashFile(nugetConfig));
+
+        var outputs = new[] { obj, Path.Combine(Root, "bin") };
+        var leaves = outputs.Select(dir => Path.Combine(dir, configuration, "net10.0", assemblyFile)).ToArray();
+        var otherDirectories = outputs.Select(dir => Path.Combine(dir, otherConfiguration)).ToArray();
+        Assert.All(leaves, path => Assert.False(Path.Exists(path), $"Unexpected initial leaf: {path}"));
+        await BuildConfiguration();
+        var original = leaves.ToDictionary(path => path, ReadAssemblyHash);
+        Assert.Equal(original[leaves[0]], original[leaves[1]]);
+
+        foreach (var leaf in leaves)
+        {
+            var neighbor = Path.Combine(Path.GetDirectoryName(leaf)!, "handwritten.txt");
+            Write(neighbor, $"Synthetic user content beside {Path.GetRelativePath(Root, leaf)}.");
+            preserved.Add(neighbor, HashFile(neighbor));
+        }
+
+        // Remove exactly the two owned implementation DLLs, never the output directories.
+        foreach (var leaf in leaves)
+            File.Delete(leaf);
+        Assert.All(leaves, path => Assert.False(Path.Exists(path), $"Leaf still present: {path}"));
+        Assert.All(preserved, entry => Assert.Equal(entry.Value, HashFile(entry.Key)));
+
+        await BuildConfiguration();
+        Assert.All(original, entry => Assert.Equal(entry.Value, ReadAssemblyHash(entry.Key)));
+        Assert.All(preserved, entry => Assert.Equal(entry.Value, HashFile(entry.Key)));
+        Assert.Empty(Directory.EnumerateFileSystemEntries(Path.Combine(Root, "empty-source")));
+        Assert.Empty(Directory.EnumerateFileSystemEntries(Path.Combine(Root, "fixture-packages")));
+
+        async Task BuildConfiguration()
+        {
+            var build = await RunFixtureDotnet(["build", project, "--configuration", configuration, "--no-restore",
+                "--disable-build-servers", .. NoDirectoryImports]);
+            Assert.True(build.ExitCode == 0, $"Offline {configuration} build exit {build.ExitCode}: {build.Output}{build.Errors}");
+            Assert.All(otherDirectories, path => Assert.False(Path.Exists(path), $"Unexpected configuration output: {path}"));
+        }
+
+        static string ReadAssemblyHash(string path)
+        {
+            Assert.True(File.Exists(path), $"No compiled assembly at {path}.");
+            Assert.Equal((FileAttributes)0, File.GetAttributes(path) & (FileAttributes.Directory | FileAttributes.ReparsePoint));
+            Assert.Equal("Example", AssemblyName.GetAssemblyName(path).Name);
+            return HashFile(path);
+        }
     }
 
     [Fact]
