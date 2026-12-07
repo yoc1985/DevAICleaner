@@ -122,16 +122,8 @@ public sealed partial class WindowsScanner
                 throw new ScanIoException(rejected);
             leaf.RequireUnnamedStream();
 
-            var directoryStamps = new FileStamp[chain.Nodes.Count];
-            for (var index = directoryStamps.Length - 1; index >= 0; index--)
-            {
-                Check();
-                var directory = chain.Nodes[index];
-                directoryStamps[index] = directory.ReadStamp();
-                if (directoryStamps[index].Created != plan.ExplicitFileAncestors[index].CreationFileTime)
-                    throw new ScanIoException(SkipReason.ObjectChanged);
-                ManualFileGit.RequireNoLocalEvidence(directory, Check);
-            }
+            for (var index = chain.Nodes.Count - 1; index >= 0; index--)
+                CheckLocalGit(chain, index, final: false);
 
             BeforeManualFileFinalChecks?.Invoke();
             var (current, latest, currentSettings) = ReadPolicy(catalog);
@@ -140,16 +132,10 @@ public sealed partial class WindowsScanner
                 throw new ScanPolicyException(SkipReason.ProtectionUnavailable);
             VerifySaved();
 
-            // The same handles stay open from the first metadata read through these checks.
-            // A changed directory stamp can invalidate the negative Git probes.
-            for (var index = 0; index < directoryStamps.Length; index++)
-            {
-                Check();
-                var directory = chain.Nodes[index];
-                directory.RequireLiveFileIdentity();
-                if (directory.ReadStamp() != directoryStamps[index])
-                    throw new ScanIoException(SkipReason.GitUnverified);
-            }
+            // Recheck the marker names on the same held directories, unconditionally.
+            // An unrelated sibling can change a directory stamp between the two passes.
+            for (var index = 0; index < chain.Nodes.Count; index++)
+                CheckLocalGit(chain, index, final: true);
             Check();
             leaf.GuardChain();
             leaf.RequireLiveFileIdentity();
@@ -167,6 +153,27 @@ public sealed partial class WindowsScanner
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or SecurityException)
         {
             return new(null, SkipReason.ObjectUnavailable);
+        }
+
+        void CheckLocalGit(NodeChain chain, int index, bool final)
+        {
+            Check();
+            var directory = chain.Nodes[index];
+            if (final)
+                directory.RequireLiveFileIdentity();
+            var before = directory.ReadStamp();
+            if (before.Created != plan.ExplicitFileAncestors[index].CreationFileTime)
+                throw new ScanIoException(SkipReason.ObjectChanged);
+            try { ManualFileGit.RequireNoLocalEvidence(directory, Check); }
+            catch (ScanIoException ex) when (final && ex.Reason == SkipReason.GitMetadata)
+            {
+                // A marker observed after a clean first pass invalidates that observation.
+                throw new ScanIoException(SkipReason.GitUnverified);
+            }
+            Check();
+            // A change during the probes themselves still makes their result inconclusive.
+            if (directory.ReadStamp() != before)
+                throw new ScanIoException(SkipReason.GitUnverified);
         }
 
         void Check()

@@ -397,6 +397,43 @@ public sealed class ManualSelectionTests : Fixture
     }
 
     [Fact]
+    public async Task UnrelatedSiblingCreatedBetweenChecksDoesNotInvalidateLocalGitEvidence()
+    {
+        var reached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var scanner = Picker(() =>
+        {
+            reached.TrySetResult();
+            release.Task.WaitAsync(TimeSpan.FromSeconds(10)).GetAwaiter().GetResult();
+        });
+        var scope = await ApproveAsync(scanner, Folder());
+        var scan = await scope.ScanAsync();
+        Assert.Equal(ScanStatus.Complete, scan.Status);
+        Assert.Empty(scan.Items);
+        var file = Path.Combine(scope.Selection.Path, "drawing.data");
+        Write(file, "fixture");
+        var checking = Check(scanner, scan, file);
+        try
+        {
+            await reached.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            // Another fixture adds a sibling of the approved root to our shared ancestor.
+            Folder(@"Parent\OtherFixture");
+        }
+        finally
+        {
+            release.TrySetResult();
+            if (scanner.ActiveRead is { } worker)
+                await worker.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+
+        var evidence = Evidence(await checking);
+        Assert.Same(scan, evidence.Observation);
+        Assert.Same(scope.Selection, evidence.Source);
+        Assert.Equal(file, evidence.FullPath);
+        Assert.Equal("fixture", File.ReadAllText(file));
+    }
+
+    [Fact]
     public async Task HeldLeafCannotBeSubstitutedAndLaterPickSeesNewFileIdentity()
     {
         var folder = Folder();
