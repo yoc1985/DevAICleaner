@@ -10,9 +10,10 @@ public sealed partial class WindowsScanner
 
     // At most the latest public manual scan is authoritative as an observation. Neither a
     // preview, a revalidation nor a scan that timed out can publish candidates for cleanup.
-    private sealed class ManualObservation(PreparedManualScan plan)
+    private sealed class ManualObservation(PreparedManualScan plan, SavedManualSource? savedSource)
     {
         internal PreparedManualScan Plan { get; } = plan;
+        internal SavedManualSource? SavedSource { get; } = savedSource;
         internal ScanResult? Result { get; set; }
     }
 
@@ -24,10 +25,10 @@ public sealed partial class WindowsScanner
         catch (ScanPolicyException) { return null; } // Inspection still works; cleanup must refuse.
     }
 
-    private ManualObservation BeginManualObservation(PreparedManualScan plan)
+    private ManualObservation BeginManualObservation(PreparedManualScan plan, SavedManualSource? savedSource)
     {
         lock (ownerLock)
-            return manualObservation = new(plan);
+            return manualObservation = new(plan, savedSource);
     }
 
     private void PublishManualObservation(ManualObservation observation, ScanResult result, CancellationToken token)

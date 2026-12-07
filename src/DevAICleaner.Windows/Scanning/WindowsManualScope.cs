@@ -1,6 +1,7 @@
 using System.Collections.Immutable;
 using System.Security;
 using DevAICleaner.Core;
+using DevAICleaner.Core.ManualSelection;
 using DevAICleaner.Core.RuleEditing;
 
 namespace DevAICleaner.Windows.Scanning;
@@ -61,7 +62,11 @@ public sealed partial class WindowsScanner
 
     /// <summary>Inspects only the frozen effective roots, using the same read slot as the folder and MCP APIs.</summary>
     public Task<ScanResult> ScanManualAsync(ManualScanPlan plan, CancellationToken cancellationToken = default,
-        IProgress<ManualScanProgress>? progress = null)
+        IProgress<ManualScanProgress>? progress = null) =>
+        ScanManualAsync(plan, cancellationToken, progress, savedSource: null);
+
+    private Task<ScanResult> ScanManualAsync(ManualScanPlan plan, CancellationToken cancellationToken,
+        IProgress<ManualScanProgress>? progress, SavedManualSource? savedSource)
     {
         ArgumentNullException.ThrowIfNull(plan);
         if (plan is not PreparedManualScan prepared || !ReferenceEquals(prepared.Owner, this))
@@ -72,7 +77,7 @@ public sealed partial class WindowsScanner
 
         async Task<ScanResult> ScanAndPublishAsync(PreparedManualScan source)
         {
-            var observation = BeginManualObservation(source);
+            var observation = BeginManualObservation(source, savedSource);
             var result = await ReadManualAsync(source, cancellationToken, progress).ConfigureAwait(false);
             PublishManualObservation(observation, result, cancellationToken);
             return result;
@@ -147,6 +152,7 @@ public sealed partial class WindowsScanner
                 : [];
             var preview = new ManualRootSelection[entries.Length];
             var candidates = new List<(int Index, ManualSearchRoot Root)>();
+            ImmutableArray<ManualPathComponent> explicitFileAncestors = [];
             for (var index = 0; index < entries.Length; index++)
             {
                 Check();
@@ -185,6 +191,8 @@ public sealed partial class WindowsScanner
                             throw new ScanIoException(rejection);
                     }
                     candidates.Add((index, new(label, sourceAnchor, sourceMode, targetAnchor)));
+                    if (request is { Scope: ManualScopeKind.Folders, Mode: CleanMode.AiDev, Selections.Length: 1 })
+                        explicitFileAncestors = [.. source.Nodes.Select(ManualFileComponent)];
                 }
                 catch (ScanIoException ex)
                 {
@@ -214,7 +222,8 @@ public sealed partial class WindowsScanner
             var partial = selections.Any(root => IsIncompleteSelection(root.Omission));
             var cleanupPolicy = !partial && request is { Scope: ManualScopeKind.Folders, Mode: CleanMode.General } &&
                 (context is null || isolatedPermanentFixture) ? ObserveCleanupPolicy(environment, Check) : null;
-            var plan = new PreparedManualScan(this, request, policy, accepted.ToImmutable(), selections, catalog, cleanupPolicy);
+            var plan = new PreparedManualScan(this, request, policy, accepted.ToImmutable(), selections, catalog,
+                cleanupPolicy, explicitFileAncestors);
             return new(partial ? ScanStatus.Partial : ScanStatus.Complete, selections, plan);
         }
         catch (ScanPolicyException ex)
@@ -290,7 +299,7 @@ public sealed partial class WindowsScanner
 
     private sealed class PreparedManualScan(WindowsScanner owner, ManualScanRequest request, EffectiveScanPolicy policy,
         ImmutableArray<ManualSearchRoot> roots, ImmutableArray<ManualRootSelection> preview, DetectionCatalog? catalog,
-        CleanupPolicyEvidence? cleanupPolicy) : ManualScanPlan
+        CleanupPolicyEvidence? cleanupPolicy, ImmutableArray<ManualPathComponent> explicitFileAncestors) : ManualScanPlan
     {
         internal WindowsScanner Owner { get; } = owner;
         internal ManualScanRequest Request { get; } = request;
@@ -299,6 +308,7 @@ public sealed partial class WindowsScanner
         internal ImmutableArray<ManualRootSelection> Preview { get; } = preview;
         internal DetectionCatalog? Catalog { get; } = catalog;
         internal CleanupPolicyEvidence? CleanupPolicy { get; } = cleanupPolicy;
+        internal ImmutableArray<ManualPathComponent> ExplicitFileAncestors { get; } = explicitFileAncestors;
     }
 }
 
