@@ -259,6 +259,51 @@ public sealed partial class RestoreProvenanceTests
         }
     }
 
+    [Theory]
+    [InlineData("bin", "Debug")]
+    [InlineData("bin", "Release")]
+    [InlineData("bin", "Debug", "Release")]
+    [InlineData("obj", "Debug", "Release")]
+    public async Task DotnetWholeFolderEvidenceTests_RebuildsWholeOwnedRoot(string name, params string[] configurations)
+    {
+        var home = Path.Combine(Root, "project");
+        var (project, obj) = CreateProject(home);
+        var bin = Path.Combine(home, "bin");
+        var target = name == "obj" ? obj : bin;
+        var sibling = name == "obj" ? bin : obj;
+        var sentinel = Path.Combine(Root, "keep.txt");
+        Write(sentinel, "Owned data outside both output roots.");
+        await RestoreOffline(project);
+        foreach (var configuration in configurations)
+            await BuildLibrary(project, configuration);
+
+        var expected = Tree(target);
+        var siblingBefore = Tree(sibling);
+        var preserved = new[] { project, Path.Combine(home, "Library.cs"), sentinel,
+            Path.Combine(Root, "global.json"), Path.Combine(Root, "NuGet.Config") }.ToDictionary(path => path, HashFile);
+        Assert.All(configurations, configuration => Assert.Contains(expected, row => row.Path.StartsWith(configuration + "\\", StringComparison.Ordinal)));
+        if (name == "obj")
+        {
+            Assert.Contains(expected, row => row.Path == "project.assets.json");
+            Assert.Contains(expected, row => row.Path == @"Debug\net10.0\ref\Example.dll");
+        }
+
+        var previous = Path.Combine(Root, "saved-" + name);
+        Directory.Move(target, previous);
+        Assert.False(Directory.Exists(target));
+        Assert.Equal(expected, Tree(previous));
+        Assert.Equal(siblingBefore, Tree(sibling));
+        if (name == "obj")
+            await RestoreOffline(project);
+        foreach (var configuration in configurations)
+            await BuildLibrary(project, configuration);
+
+        Assert.Equal(expected, Tree(target));
+        Assert.Equal(expected, Tree(previous));
+        Assert.Equal(siblingBefore, Tree(sibling));
+        Assert.All(preserved, item => Assert.Equal(item.Value, HashFile(item.Key)));
+    }
+
     private static (string Path, string? Digest)[] Tree(string root) => Directory
         .EnumerateFileSystemEntries(root, "*", SearchOption.AllDirectories)
         .Select(path =>

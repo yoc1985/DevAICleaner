@@ -1,7 +1,8 @@
 #Requires -Version 7.0
 param(
     [Parameter(Mandatory)][string]$ScratchParent,
-    [switch]$SkipRebuild # Negative control: the same verification must still fail.
+    [switch]$SkipRebuild, # Negative control: the same verification must still fail.
+    [switch]$WholeTree # Check a fresh exact install tree, not the ambiguous seeded tree below.
 )
 
 $ErrorActionPreference = 'Stop'
@@ -88,6 +89,41 @@ $tree = Join-Path $project 'node_modules'
 $installed = Join-Path $tree $name
 $hidden = Join-Path $tree '.package-lock.json'
 $sibling = Join-Path $tree 'keep.data'
+if ($WholeTree) {
+    Write-Host (Invoke-Npm $project @('install'))
+    $files = @('.package-lock.json', "$name/package.json", "$name/payload.txt")
+    function Read-CleanTree([string]$Root) {
+        $entries = @(Get-ChildItem -LiteralPath $Root -Force | Sort-Object Name)
+        if (($entries.Name -join ',') -cne ".package-lock.json,$name" -or $entries[0].PSIsContainer -or
+            !$entries[1].PSIsContainer -or @($entries | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }).Count) {
+            throw 'Unexpected root tree entries.'
+        }
+        $payloads = @(Get-ChildItem -LiteralPath "$Root/$name" -Force | Sort-Object Name)
+        if (($payloads.Name -join ',') -cne 'package.json,payload.txt' -or @($payloads | Where-Object {
+            $_.PSIsContainer -or ($_.Attributes -band [IO.FileAttributes]::ReparsePoint)
+        }).Count) { throw 'Unexpected installed package entries.' }
+        return ($files | ForEach-Object { "$_=$((Get-FileHash -LiteralPath "$Root/$_" -Algorithm SHA256).Hash)" }) -join ';'
+    }
+    $stable = @("$project/package.json", "$project/package-lock.json", "$project/.npmrc", "$project/keep.data", $archive.FullName)
+    $outside = @(Get-FileHash -LiteralPath $stable -Algorithm SHA256).Hash -join ';'
+    $expected = Read-CleanTree $tree
+    foreach ($file in 'package.json', 'payload.txt') {
+        if ((Get-FileHash -LiteralPath "$installed/$file").Hash -cne (Get-FileHash -LiteralPath "$package/$file").Hash) {
+            throw "Installed bytes differ from the owned tarball source: $file"
+        }
+    }
+    $saved = Join-Path $fixture 'saved-node_modules'
+    [IO.Directory]::Move($tree, $saved)
+    if (Test-Path -LiteralPath $tree) { throw 'The exact tree is not absent.' }
+    if (!$SkipRebuild) { Write-Host (Invoke-Npm $project @('ci')) }
+    if (!(Test-Path -LiteralPath $tree -PathType Container)) { throw 'The exact tree was not regenerated.' }
+    if ((Read-CleanTree $tree) -cne $expected -or (Read-CleanTree $saved) -cne $expected -or
+        (@(Get-FileHash -LiteralPath $stable -Algorithm SHA256).Hash -join ';') -cne $outside) {
+        throw 'Regenerated tree, saved tree, or preserved files differ.'
+    }
+    Write-Host 'PASS: full owned node_modules tree restored with identical paths and bytes; project and lockfile unchanged.'
+    return
+}
 # Seed from the complete fixture, including this unknown peer, not from a different tree.
 New-Item -ItemType Directory -Path $tree | Out-Null
 Set-Content -LiteralPath $sibling -Encoding utf8 -Value 'Unclassified install-tree sentinel'
