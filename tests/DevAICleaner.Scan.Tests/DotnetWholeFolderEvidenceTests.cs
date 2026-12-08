@@ -388,6 +388,40 @@ public sealed partial class RestoreProvenanceTests
     }
 
     [Fact]
+    public async Task DotnetWholeFolderEvidenceTests_WholeBinBudgetPreservesLegacyConfiguration()
+    {
+        var (project, _) = CreateProject();
+        await RestoreOffline(project);
+        await BuildLibrary(project, "Debug");
+        var scanner = Scanner();
+        var plan = await Prepare(scanner, Root);
+        var report = await scanner.ScanManualProjectFoldersAsync(plan);
+        var legacy = Assert.Single(await scanner.InspectDotnetCleanupFoldersAsync(plan),
+            item => item.Kind == DotnetCleanupFolderKind.Debug);
+
+        // Find the first entry ceiling that allows the legacy-only configuration result.
+        // A second candidate slot is enough to try whole bin, but must not take away the first.
+        for (var entries = report.Scan.EntriesVisited; entries < report.Scan.EntriesVisited + 64; entries++)
+        {
+            if ((await InspectWithLimits(entries, extraCandidates: 1)).IsEmpty)
+                continue;
+
+            var extended = await InspectWithLimits(entries, extraCandidates: 2);
+            Assert.True(legacy.Matches(Assert.Single(extended)));
+            return;
+        }
+        Assert.Fail("No bounded entry ceiling completed the legacy configuration observation.");
+
+        async Task<ImmutableArray<DotnetCleanupFolderEvidence>> InspectWithLimits(int entries, int extraCandidates)
+        {
+            var limits = new ScanLimits(entries, report.Scan.Items.Length + extraCandidates, ScanLimits.Default.MaxElapsed);
+            var prepared = await scanner.PrepareManualAsync(new(CleanMode.AiDev, ManualScopeKind.Folders,
+                [Root], limits: limits));
+            return await scanner.InspectDotnetCleanupFoldersAsync(Assert.IsAssignableFrom<ManualScanPlan>(prepared.Plan));
+        }
+    }
+
+    [Fact]
     public async Task DotnetWholeFolderEvidenceTests_ChangedBinMembershipBeforePublicationIsWithheld()
     {
         var (project, _) = CreateProject();

@@ -57,47 +57,72 @@ internal sealed partial class ScanOperation
         buildOmissions ??= [];
         try
         {
-            var observed = new List<(ProjectFolderEvidence Source, ProjectFolderEvidence[]? BinSources, DotnetCleanupFolderEvidence Manifest)>();
+            var observed = new List<(ProjectFolderEvidence Source, DotnetCleanupFolderEvidence Manifest)>();
             foreach (var evidence in projectFolders)
             {
                 Checkpoint();
                 if (observed.Count >= request.Limits.MaxCandidates - candidatesAccepted)
                     return [];
-                try { observed.Add((evidence, null, ReadWholeDotnetFolder(evidence))); }
-                catch (ScanIoException ex) { Record(ex.Reason); }
-            }
-
-            // Legacy findings take priority under the candidate cap. A whole bin still must
-            // account for every on-disk child, not just the configurations that qualified above.
-            var bins = observed.Where(item => item.Source.Observation is DotnetBuildFolderObservation)
-                .GroupBy(item => (item.Source.Root, item.Source.ParentPath))
-                .Select(group => group.Select(item => item.Source).ToArray()).ToArray();
-            foreach (var sources in bins)
-            {
-                Checkpoint();
-                if (observed.Count >= request.Limits.MaxCandidates - candidatesAccepted)
-                    break;
-                try { observed.Add((sources[0], sources, ReadWholeBinFolder(sources))); }
+                try { observed.Add((evidence, ReadWholeDotnetFolder(evidence))); }
                 catch (ScanIoException ex) { Record(ex.Reason); }
             }
 
             // After all candidates have been observed, check them again within the same budget.
             // A read-only sweep is not atomic; action-time checks must still reopen the target.
             var result = ImmutableArray.CreateBuilder<DotnetCleanupFolderEvidence>();
-            foreach (var (source, binSources, manifest) in observed)
+            var buildSources = new List<ProjectFolderEvidence>();
+            foreach (var (source, manifest) in observed)
             {
                 Checkpoint();
                 try
                 {
-                    var refreshed = binSources is null ? ReadWholeDotnetFolder(source) : ReadWholeBinFolder(binSources);
+                    var refreshed = ReadWholeDotnetFolder(source);
                     if (!refreshed.Matches(manifest))
                         throw new ScanIoException(SkipReason.ObjectChanged);
                     result.Add(refreshed);
+                    if (source.Observation is DotnetBuildFolderObservation)
+                        buildSources.Add(source);
                 }
                 catch (ScanIoException ex) { Record(ex.Reason); }
             }
             Checkpoint();
-            return result.ToImmutable();
+
+            // Finish legacy evidence before spending the remaining budget on whole bin.
+            // A whole bin still accounts for every on-disk child, not just the findings above.
+            var legacy = result.ToImmutable();
+            try
+            {
+                var bins = new List<(ProjectFolderEvidence[] Sources, DotnetCleanupFolderEvidence Manifest)>();
+                foreach (var project in buildSources.GroupBy(source => (source.Root, source.ParentPath)))
+                {
+                    Checkpoint();
+                    if (legacy.Length + bins.Count >= request.Limits.MaxCandidates - candidatesAccepted)
+                        break;
+                    var sources = project.ToArray();
+                    try { bins.Add((sources, ReadWholeBinFolder(sources))); }
+                    catch (ScanIoException ex) { Record(ex.Reason); }
+                }
+
+                foreach (var (sources, manifest) in bins)
+                {
+                    Checkpoint();
+                    try
+                    {
+                        var refreshed = ReadWholeBinFolder(sources);
+                        if (!refreshed.Matches(manifest))
+                            throw new ScanIoException(SkipReason.ObjectChanged);
+                        result.Add(refreshed);
+                    }
+                    catch (ScanIoException ex) { Record(ex.Reason); }
+                }
+                Checkpoint();
+                return result.ToImmutable();
+            }
+            catch (StopScan ex) when (ex.Reason is SkipReason.EntryLimit or SkipReason.CandidateLimit)
+            {
+                Checkpoint();
+                return legacy;
+            }
         }
         catch (StopScan) { return []; }
     }
