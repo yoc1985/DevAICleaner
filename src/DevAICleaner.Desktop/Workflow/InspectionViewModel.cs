@@ -464,23 +464,21 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
                 projectFolder = new(current, preferences?.Snapshot, source, token);
             InspectionResult result;
             ScanResult? savedResult = null;
-            ImmutableArray<DotnetRestoreFolderObservation> projectFolders = [];
+            ManualProjectScanResult? projectReport = null;
             if (plan is not null && manualScanner is not null)
             {
                 ScanResult scan;
                 if (source is not null)
                 {
                     savedGeneration = CancellationTokenSource.CreateLinkedTokenSource(token);
-                    var report = await manualScanner.ScanManualProjectFoldersAsync(plan, savedGeneration.Token, mailbox,
+                    projectReport = await manualScanner.ScanManualProjectFoldersAsync(plan, savedGeneration.Token, mailbox,
                         source.Registry, source.Selection);
-                    savedResult = scan = report.Scan;
-                    projectFolders = report.ProjectFolders;
+                    savedResult = scan = projectReport.Scan;
                 }
                 else if (projectFolder is not null)
                 {
-                    var report = await manualScanner.ScanManualProjectFoldersAsync(plan, token, mailbox);
-                    scan = report.Scan;
-                    projectFolders = report.ProjectFolders;
+                    projectReport = await manualScanner.ScanManualProjectFoldersAsync(plan, token, mailbox);
+                    scan = projectReport.Scan;
                 }
                 else
                     scan = await manualScanner.ScanManualAsync(plan, token, mailbox);
@@ -526,11 +524,16 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
             if (complete && preparation?.Status == ScanStatus.Complete && savedResult is not null && source is not null)
                 offer = new(source, savedResult, restrictions, current, viewRevision, savedGeneration!);
             if (current == generation && !stopped && !cancelRequested && !token.IsCancellationRequested &&
-                (!folderScope || (projectFolder is not null && (!result.Items.IsEmpty || !projectFolders.IsEmpty))) &&
+                 (!folderScope || (projectFolder is not null && (!result.Items.IsEmpty ||
+                     projectReport is { ProjectFolders.IsEmpty: false } or { BuildOmissions.IsEmpty: false }))) &&
                 preparation is not null && result.Status is ScanStatus.Complete or ScanStatus.Partial)
             {
                 var next = InspectionDiagnosis.FromObservations(scanMode, scope, result.Status,
-                    preparation.Roots, scanOmissions, result.Items, projectFolders);
+                    preparation.Roots, scanOmissions, result.Items,
+                    projectReport is null ? [] : [.. projectReport.ProjectFolders.Select(folder =>
+                        new InspectionProjectFolder(folder.FullPath, folder is DotnetBuildFolderObservation))],
+                    projectReport is null ? [] : [.. projectReport.BuildOmissions.OrderBy(entry => entry.Key)
+                        .Select(entry => new ScanOmission(entry.Key, entry.Value))]);
                 OnPropertyChanging(nameof(Diagnostics));
                 // A notification can cancel this scan or start a new generation. No callbacks
                 // between checking ownership and replacing the diagnosis.

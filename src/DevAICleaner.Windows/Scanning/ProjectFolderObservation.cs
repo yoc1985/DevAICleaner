@@ -4,6 +4,13 @@ using DevAICleaner.Core;
 namespace DevAICleaner.Windows.Scanning;
 
 // Directory shape at scan time only; neither producer provenance nor cleanup authority.
-internal sealed record DotnetRestoreFolderObservation(string FullPath, string SearchRoot);
+internal abstract record ProjectFolderObservation(string FullPath, string SearchRoot);
+internal sealed record DotnetRestoreFolderObservation(string FullPath, string SearchRoot)
+    : ProjectFolderObservation(FullPath, SearchRoot);
+internal sealed record DotnetBuildFolderObservation(string FullPath, string SearchRoot)
+    : ProjectFolderObservation(FullPath, SearchRoot);
 
-internal sealed record ManualProjectScanResult(ScanResult Scan, ImmutableArray<DotnetRestoreFolderObservation> ProjectFolders);
+internal sealed record ManualProjectScanResult(ScanResult Scan, ImmutableArray<ProjectFolderObservation> ProjectFolders)
+{
+    internal ImmutableDictionary<SkipReason, int> BuildOmissions { get; init; } = ImmutableDictionary<SkipReason, int>.Empty;
+}

@@ -236,7 +236,7 @@ internal sealed partial class ScanOperation(ScanRequest request, ScanProtectionC
     private ImmutableArray<DetectionRule> customRules = [];
     private bool factoryEnabled = true;
 
-    internal ImmutableArray<DotnetRestoreFolderObservation> ProjectFolders =>
+    internal ImmutableArray<ProjectFolderObservation> ProjectFolders =>
         status is ScanStatus.Complete or ScanStatus.Partial ? [.. projectFolders.Select(evidence => evidence.Observation)] : [];
 
     internal ScanResult Run()
@@ -668,6 +668,11 @@ internal sealed partial class ScanOperation(ScanRequest request, ScanProtectionC
 
     private void Record(SkipReason reason)
     {
+        if (buildOmissions is { } supplemental)
+        {
+            supplemental[reason] = supplemental.GetValueOrDefault(reason) + 1;
+            return;
+        }
         omissions[reason] = omissions.GetValueOrDefault(reason) + 1;
         if (status == ScanStatus.Complete && reason is SkipReason.AccessDenied or SkipReason.ObjectChanged
             or SkipReason.ObjectUnavailable or SkipReason.GitUnverified or SkipReason.TraversalCapacity
