@@ -24,6 +24,8 @@ internal readonly record struct FileStamp(long Created, long Written, long Chang
     internal DateTimeOffset LastWriteUtc => new(DateTime.FromFileTimeUtc(Written));
 }
 
+internal enum NodeAccess { Read, PermanentFile, ReviewedFolderFile, ReviewedFolderDirectory }
+
 internal sealed class WindowsNode : IDisposable
 {
     internal const FileAttributes UnsafeAttributes = FileAttributes.System | FileAttributes.Offline
@@ -98,12 +100,16 @@ internal sealed class WindowsNode : IDisposable
     }
 
     internal WindowsNode Open(string name, Guid? expectedId = null, bool exactName = false)
-        => OpenChild(name, expectedId, exactName, permanentDelete: false);
+        => OpenChild(name, expectedId, exactName, NodeAccess.Read);
 
     internal WindowsNode OpenForPermanentDelete(string name, Guid expectedId)
-        => OpenChild(name, expectedId, exactName: true, permanentDelete: true);
+        => OpenChild(name, expectedId, exactName: true, NodeAccess.PermanentFile);
 
-    private WindowsNode OpenChild(string name, Guid? expectedId, bool exactName, bool permanentDelete)
+    internal WindowsNode OpenForProjectFolderDisposition(string name, DotnetCleanupEntry entry) =>
+        OpenChild(name, entry.Identity.FileId, exactName: true,
+            entry.Directory ? NodeAccess.ReviewedFolderDirectory : NodeAccess.ReviewedFolderFile);
+
+    private WindowsNode OpenChild(string name, Guid? expectedId, bool exactName, NodeAccess access)
     {
         if (!Directory || !ScanPath.ValidName(name))
             throw new ScanIoException(SkipReason.AmbiguousPath);
@@ -111,7 +117,7 @@ internal sealed class WindowsNode : IDisposable
             throw new ScanIoException(SkipReason.TraversalCapacity);
 
         GuardChain();
-        var child = Native.OpenRelative(handle, name, exactName, metadataOnly, permanentDelete);
+        var child = Native.OpenRelative(handle, name, exactName, metadataOnly, access);
         try
         {
             var node = new WindowsNode(child, this, name, string.Empty, Identity.VolumeId, expectedId, exactName, metadataOnly);
@@ -236,7 +242,7 @@ internal sealed class WindowsNode : IDisposable
             throw new ScanIoException(SkipReason.UnsafeFile);
     }
 
-    internal IEnumerable<DirectoryEntry> Entries(Action checkpoint)
+    internal IEnumerable<DirectoryEntry> Entries(Action checkpoint, FileStamp? enumerationStart = null)
     {
         if (!Directory)
             throw new ScanIoException(SkipReason.ObjectUnavailable);
@@ -262,7 +268,7 @@ internal sealed class WindowsNode : IDisposable
             }
         }
         GuardChain();
-        if (ReadStamp() != Initial)
+        if (ReadStamp() != (enumerationStart ?? Initial))
             throw new ScanIoException(SkipReason.ObjectChanged);
     }
 
@@ -383,7 +389,7 @@ internal static unsafe partial class Native
     }
 
     internal static SafeFileHandle OpenRelative(SafeFileHandle parent, string component, bool exactName, bool metadataOnly,
-        bool permanentDelete = false)
+        NodeAccess purpose)
     {
         fixed (char* name = component)
         {
@@ -397,14 +403,18 @@ internal static unsafe partial class Native
             };
             const uint FileOpen = 1, SynchronousIoNonalert = 0x20, CompleteIfOplocked = 0x100, OpenNoRecallNt = 0x0040_0000;
             const uint Delete = 0x0001_0000, NonDirectoryFile = 0x40;
-            var access = permanentDelete ? Delete | AttributesAndSynchronize
-                : metadataOnly ? AttributesAndSynchronize : ReadAndSynchronize;
+            var access = purpose switch
+            {
+                NodeAccess.PermanentFile => Delete | AttributesAndSynchronize,
+                NodeAccess.ReviewedFolderFile or NodeAccess.ReviewedFolderDirectory => Delete | ReadAndSynchronize,
+                _ => metadataOnly ? AttributesAndSynchronize : ReadAndSynchronize
+            };
             // Share nothing on the target action handle; there is no delete-on-close intent.
             var status = NtCreateFile(out var value, access,
                 &attributes, out _, 0,
-                0, permanentDelete ? 0u : ShareReadOnly, FileOpen,
+                0, purpose == NodeAccess.Read ? ShareReadOnly : 0u, FileOpen,
                 SynchronousIoNonalert | OpenReparsePoint | OpenNoRecallNt | CompleteIfOplocked |
-                (permanentDelete ? NonDirectoryFile : 0u), 0, 0);
+                (purpose is NodeAccess.PermanentFile or NodeAccess.ReviewedFolderFile ? NonDirectoryFile : 0u), 0, 0);
             GC.KeepAlive(parent);
             if (status == 0x00000108) // STATUS_OPLOCK_BREAK_IN_PROGRESS: alternate success with a handle.
             {

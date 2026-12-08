@@ -49,6 +49,9 @@ public sealed partial class WindowsScanner
 
 internal sealed partial class ScanOperation
 {
+    // The permanent adapter also spends the original traversal allowance on its held tree checks.
+    internal int RemainingDotnetFolderEntries => request.Limits.MaxEntries - visited - buildEntries;
+
     internal ImmutableArray<DotnetCleanupFolderEvidence> InspectWholeDotnetFolders()
     {
         if (status is not (ScanStatus.Complete or ScanStatus.Partial))
