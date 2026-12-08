@@ -9,7 +9,8 @@ internal sealed partial class ScanOperation
     {
         try
         {
-            DirectoryEntry? obj = null, marker = null;
+            DirectoryEntry? obj = null, marker = null, bin = null;
+            var inspectBuildOutput = factoryEnabled && manual?.InspectProjectFolders == true;
             var objCount = 0;
             var markerCount = 0;
             foreach (var entry in directory.Entries(Checkpoint))
@@ -23,6 +24,9 @@ internal sealed partial class ScanOperation
                     markerCount++;
                 if (Excluded(directory, entry))
                     continue;
+
+                if (inspectBuildOutput && entry is { Name: "bin", Directory: true })
+                    bin = entry;
 
                 if (isObj)
                 {
@@ -79,15 +83,17 @@ internal sealed partial class ScanOperation
                 catch (ScanIoException ex) { Record(ex.Reason); }
             }
 
-            if (!factoryEnabled || obj is not { } intermediate)
-                return;
-            if (objCount != 1 || markerCount != 1 || marker is not { } project)
+            if (factoryEnabled && obj is { } intermediate)
             {
-                Record(SkipReason.MissingProjectContext);
-                return;
+                if (objCount != 1 || markerCount != 1 || marker is not { } project)
+                    Record(SkipReason.MissingProjectContext);
+                else
+                    try { InspectObj(directory, intermediate, project, git); }
+                    catch (ScanIoException ex) { Record(ex.Reason); }
             }
 
-            InspectObj(directory, intermediate, project, git);
+            if (bin is { } build && markerCount == 1 && marker is { } sdkProject && activeManualRoot is { } root)
+                InspectBuildOutputs(directory, build, sdkProject, root.Target, git);
         }
         catch (ScanIoException ex) { Record(ex.Reason); }
     }
@@ -218,8 +224,8 @@ internal sealed partial class ScanOperation
                 foreach (var file in verified)
                     VerifyObservation(file);
                 VerifyObservation(obj);
-                projectFolders.Add(new(new(obj.FullPath, root.Target.Path.Value), root.Target,
-                    parent.FullPath, parent.Identity, intermediate, obj.Initial, project, marker.Initial,
+                projectFolders.Add(new(new DotnetRestoreFolderObservation(obj.FullPath, root.Target.Path.Value), root.Target,
+                    parent.FullPath, parent.Identity, [new(intermediate, obj.Initial)], project, marker.Initial,
                     SHA256.HashData(markerBytes), staged));
             }
         }
@@ -290,31 +296,81 @@ internal sealed partial class ScanOperation
         var parent = parentChain.Leaf;
         if (parent.Identity != evidence.ParentIdentity || !PhysicalPath.Of(root.Leaf).Contains(PhysicalPath.Of(parent)))
             throw new ScanIoException(SkipReason.ObjectChanged);
-        using var obj = OpenObserved(parent, evidence.DirectoryEntry);
-        using var marker = OpenObserved(parent, evidence.MarkerEntry);
-        if (obj.Initial != evidence.DirectoryStamp || marker.Initial != evidence.MarkerStamp
-            || !SHA256.HashData(marker.ReadStableBytes(128 * 1024, Checkpoint)).AsSpan().SequenceEqual(evidence.MarkerDigest))
-            throw new ScanIoException(SkipReason.ObjectChanged);
-        var remaining = evidence.Artifacts.ToDictionary(artifact => artifact.Entry.Name, StringComparer.Ordinal);
-        foreach (var entry in obj.Entries(Checkpoint))
+        if (evidence.BuildAncestors is not null && !CheckGitAncestors(root))
+            throw new ScanIoException(SkipReason.GitUnverified);
+        using var git = evidence.BuildAncestors is null ? null : OpenRootGit(root.Leaf);
+        if (evidence.BuildAncestors is { } ancestors)
         {
-            if (!remaining.Remove(entry.Name, out var observed) || observed.Entry != entry)
-                throw new ScanIoException(SkipReason.ObjectChanged);
-            using var file = OpenObserved(obj, entry);
-            if (file.Initial != observed.Stamp
-                || !SHA256.HashData(file.ReadStableBytes(2 * 1024 * 1024, Checkpoint)).AsSpan().SequenceEqual(observed.Digest))
+            if (!BuildAncestors(parent, root.Leaf.Identity, git).SequenceEqual(ancestors))
                 throw new ScanIoException(SkipReason.ObjectChanged);
         }
-        if (remaining.Count != 0)
+        using var marker = OpenObserved(parent, evidence.MarkerEntry);
+        if (marker.Initial != evidence.MarkerStamp
+            || !SHA256.HashData(marker.ReadStableBytes(128 * 1024, Checkpoint)).AsSpan().SequenceEqual(evidence.MarkerDigest))
             throw new ScanIoException(SkipReason.ObjectChanged);
-        VerifyObservation(obj);
+        RecheckDirectory(parent, 0);
         VerifyObservation(marker);
+        if (evidence.BuildAncestors is not null)
+        {
+            BuildAncestors(parent, root.Leaf.Identity, git);
+            git?.Guard();
+        }
         root.Leaf.GuardChain();
+
+        void RecheckDirectory(WindowsNode containing, int index)
+        {
+            var snapshot = evidence.Directories[index];
+            if (evidence.BuildAncestors is not null && Excluded(containing, snapshot.Entry))
+                throw new ScanIoException(SkipReason.ObjectChanged);
+            using var directory = OpenObserved(containing, snapshot.Entry);
+            if (directory.Initial != snapshot.Stamp)
+                throw new ScanIoException(SkipReason.ObjectChanged);
+            if (evidence.BuildAncestors is not null)
+                RequireBuildDirectory(directory, git);
+            if (index + 1 == evidence.Directories.Length)
+                RecheckArtifacts(directory, evidence.Artifacts, evidence.BuildAncestors is not null, git);
+            else
+                RecheckDirectory(directory, index + 1);
+            VerifyObservation(directory);
+        }
     }
 
-    private sealed record ProjectFolderEvidence(DotnetRestoreFolderObservation Observation, ManualRootAnchor Root,
-        string ParentPath, FileIdentity ParentIdentity, DirectoryEntry DirectoryEntry, FileStamp DirectoryStamp,
-        DirectoryEntry MarkerEntry, FileStamp MarkerStamp, byte[] MarkerDigest, List<Artifact> Artifacts);
+    private void RecheckArtifacts(WindowsNode directory, List<Artifact> artifacts, bool build, LocalGitIndex? git)
+    {
+        var remaining = artifacts.ToDictionary(artifact => artifact.Entry.Name, StringComparer.Ordinal);
+        var opened = new List<WindowsNode>(artifacts.Count);
+        try
+        {
+            foreach (var entry in directory.Entries(Checkpoint))
+            {
+                if (!remaining.Remove(entry.Name, out var observed) || observed.Entry != entry || build && Excluded(directory, entry))
+                    throw new ScanIoException(SkipReason.ObjectChanged);
+                var file = OpenObserved(directory, entry);
+                opened.Add(file);
+                if (git?.Tracks(file) == true)
+                    throw new ScanIoException(SkipReason.TrackedByGit);
+                if (file.Initial != observed.Stamp
+                    || !SHA256.HashData(file.ReadStableBytes(2 * 1024 * 1024, Checkpoint)).AsSpan().SequenceEqual(observed.Digest))
+                    throw new ScanIoException(SkipReason.ObjectChanged);
+            }
+            if (remaining.Count != 0)
+                throw new ScanIoException(SkipReason.ObjectChanged);
+            git?.Guard();
+            foreach (var file in opened)
+                VerifyObservation(file);
+        }
+        finally
+        {
+            foreach (var file in opened)
+                file.Dispose();
+        }
+    }
 
+    private sealed record ProjectFolderEvidence(ProjectFolderObservation Observation, ManualRootAnchor Root,
+        string ParentPath, FileIdentity ParentIdentity, DirectorySnapshot[] Directories,
+        DirectoryEntry MarkerEntry, FileStamp MarkerStamp, byte[] MarkerDigest, List<Artifact> Artifacts,
+        (FileIdentity Identity, FileStamp Stamp)[]? BuildAncestors = null);
+
+    private readonly record struct DirectorySnapshot(DirectoryEntry Entry, FileStamp Stamp);
     private readonly record struct Artifact(DirectoryEntry Entry, FileStamp Stamp, byte[] Digest);
 }

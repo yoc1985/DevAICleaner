@@ -253,6 +253,30 @@ public sealed class InspectionDiagnosticsTests
     }
 
     [Fact]
+    public void BuildOutputDiagnosisShowsOnlyTheExactFolderAndDoesNotInventFilesOrActions()
+    {
+        const string root = @"Q:\project";
+        const string output = root + @"\bin\Debug\net10.0";
+        ImmutableArray<InspectionProjectFolder> folders = [new(output, IsBuildOutput: true),
+            new(root + @"\obj", IsBuildOutput: false)];
+        var diagnosis = Project(CleanMode.AiDev, ManualScopeKind.Folders);
+
+        Assert.Contains($"Carpeta .NET bin con estructura de compilación reconocida · {output}", diagnosis.Lines);
+        Assert.Contains($"Carpeta .NET obj con estructura de restauración verificada · {root}\\obj", diagnosis.Lines);
+        Assert.Contains(diagnosis.Lines, line => line.Contains("no para toda la carpeta bin", StringComparison.Ordinal));
+        Assert.Contains(diagnosis.Lines, line => line.Contains("no se habilitan acciones", StringComparison.Ordinal));
+        Assert.Empty(diagnosis.Groups);
+        Assert.Equal(0, diagnosis.FileCount);
+        Assert.Equal(0, diagnosis.ObservedBytes);
+        Assert.Empty(Project(CleanMode.General, ManualScopeKind.Folders).ProjectFolders);
+        Assert.Empty(Project(CleanMode.AiDev, ManualScopeKind.Volumes).ProjectFolders);
+        Assert.Empty(Project(CleanMode.AiDev, ManualScopeKind.WholeComputer).ProjectFolders);
+
+        InspectionDiagnosis Project(CleanMode mode, ManualScopeKind scope) =>
+            InspectionDiagnosis.FromObservations(mode, scope, ScanStatus.Complete, [], [], [], folders);
+    }
+
+    [Fact]
     public async Task RealFactoryDotnetObservationRemainsSpecificAndInspectionOnly()
     {
         using var fixture = new Fixture();

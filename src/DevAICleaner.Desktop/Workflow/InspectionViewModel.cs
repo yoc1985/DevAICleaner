@@ -464,7 +464,7 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
                 projectFolder = new(current, preferences?.Snapshot, source, token);
             InspectionResult result;
             ScanResult? savedResult = null;
-            ImmutableArray<DotnetRestoreFolderObservation> projectFolders = [];
+            ImmutableArray<ProjectFolderObservation> projectFolders = [];
             if (plan is not null && manualScanner is not null)
             {
                 ScanResult scan;
@@ -530,7 +530,8 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
                 preparation is not null && result.Status is ScanStatus.Complete or ScanStatus.Partial)
             {
                 var next = InspectionDiagnosis.FromObservations(scanMode, scope, result.Status,
-                    preparation.Roots, scanOmissions, result.Items, projectFolders);
+                    preparation.Roots, scanOmissions, result.Items,
+                    [.. projectFolders.Select(folder => new InspectionProjectFolder(folder.FullPath, folder is DotnetBuildFolderObservation))]);
                 OnPropertyChanging(nameof(Diagnostics));
                 // A notification can cancel this scan or start a new generation. No callbacks
                 // between checking ownership and replacing the diagnosis.

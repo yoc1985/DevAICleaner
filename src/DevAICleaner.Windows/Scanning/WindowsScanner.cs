@@ -236,7 +236,7 @@ internal sealed partial class ScanOperation(ScanRequest request, ScanProtectionC
     private ImmutableArray<DetectionRule> customRules = [];
     private bool factoryEnabled = true;
 
-    internal ImmutableArray<DotnetRestoreFolderObservation> ProjectFolders =>
+    internal ImmutableArray<ProjectFolderObservation> ProjectFolders =>
         status is ScanStatus.Complete or ScanStatus.Partial ? [.. projectFolders.Select(evidence => evidence.Observation)] : [];
 
     internal ScanResult Run()

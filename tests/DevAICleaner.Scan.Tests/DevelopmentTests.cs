@@ -427,7 +427,7 @@ public sealed class DevelopmentTests : Fixture
         }
     };
 
-    private static string Index(string directory, string? tracked = null)
+    internal static string Index(string directory, string? tracked = null)
     {
         var git = Directory.CreateDirectory(Path.Combine(directory, ".git")).FullName;
         Write(Path.Combine(git, "HEAD"), "ref: refs/heads/main\n");
