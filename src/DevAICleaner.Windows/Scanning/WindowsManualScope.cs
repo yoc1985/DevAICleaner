@@ -112,6 +112,7 @@ public sealed partial class WindowsScanner
         var request = new ScanRequest(prepared.Request.Mode, prepared.Roots.Select(root => root.Target.Path.Value),
             prepared.Request.Settings, prepared.Request.Limits);
         var wait = new ScanWait(request.Limits.MaxElapsed, cancellationToken, null);
+        ManualProjectScanResult? primary = null;
         void Report(ManualScanProgress snapshot)
         {
             if (!wait.IsStopped())
@@ -121,15 +122,30 @@ public sealed partial class WindowsScanner
             {
                 var operation = new ScanOperation(request, context, clock, wait.IsStopped, wait,
                     manual: new(prepared.Policy, prepared.Roots, prepared.Preview, Report, prepared.Catalog, inspectProjectFolders));
-                var scan = operation.Run();
-                return new ManualProjectScanResult(scan, operation.ProjectFolders);
-            },
-            stop => new(stop switch
+                var result = new ManualProjectScanResult(operation.Run(), operation.ProjectFolders);
+                if (!operation.HasPendingBuildInspection || wait.IsStopped())
+                    return result;
+
+                // Only an already-completed primary report can survive a supplemental wall timeout.
+                Volatile.Write(ref primary, result);
+                return operation.CompleteBuildInspection(result);
+            }, StopReport);
+
+        ManualProjectScanResult StopReport(ReadStop stop)
+        {
+            if (stop == ReadStop.Elapsed && Volatile.Read(ref primary) is { } finished)
+            {
+                if (!cancellationToken.IsCancellationRequested)
+                    return finished with { BuildOmissions = finished.BuildOmissions.Add(SkipReason.ElapsedLimit, 1) };
+                stop = ReadStop.Cancelled;
+            }
+            return new(stop switch
             {
                 ReadStop.Cancelled => wait.Stop(ScanStatus.Cancelled, SkipReason.Cancelled),
                 ReadStop.Busy => wait.Stop(ScanStatus.Refused, SkipReason.ScanBusy),
                 _ => wait.Stop(ScanStatus.Partial, SkipReason.ElapsedLimit)
-            }, []));
+            }, []);
+        }
     }
 
     public async Task<ScanRevalidation> RevalidateManualAsync(ManualScanPlan plan, CleanItem item,

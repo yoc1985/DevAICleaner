@@ -277,6 +277,20 @@ public sealed class InspectionDiagnosticsTests
     }
 
     [Fact]
+    public void BuildOmissionsAreSeparateFromThePrimaryFileStatusAndOmissions()
+    {
+        var diagnosis = Project(ManualScopeKind.Folders);
+        Assert.Equal(ScanStatus.Complete, diagnosis.Status);
+        Assert.Empty(diagnosis.Omissions);
+        Assert.Equal(SkipReason.ElapsedLimit, Assert.Single(diagnosis.BuildOmissions).Reason);
+        Assert.Contains("Omisiones de la inspección de carpetas .NET bin (solo lectura):", diagnosis.Lines);
+        Assert.Empty(Project(ManualScopeKind.Volumes).BuildOmissions);
+
+        static InspectionDiagnosis Project(ManualScopeKind scope) => InspectionDiagnosis.FromObservations(
+            CleanMode.AiDev, scope, ScanStatus.Complete, [], [], [], buildOmissions: [new(SkipReason.ElapsedLimit, 1)]);
+    }
+
+    [Fact]
     public async Task RealFactoryDotnetObservationRemainsSpecificAndInspectionOnly()
     {
         using var fixture = new Fixture();

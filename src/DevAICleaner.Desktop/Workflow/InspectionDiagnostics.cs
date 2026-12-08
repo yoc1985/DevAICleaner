@@ -35,7 +35,7 @@ internal sealed record InspectionProjectFolder(string FullPath, bool IsBuildOutp
 internal sealed record InspectionDiagnosis(CleanMode Mode, ManualScopeKind Scope, ScanStatus Status,
     ImmutableArray<ManualRootSelection> Roots, ImmutableArray<ScanOmission> Omissions,
     ImmutableArray<InspectionDiagnosticGroup> Groups, int FileCount, long ObservedBytes,
-    ImmutableArray<InspectionProjectFolder> ProjectFolders)
+    ImmutableArray<InspectionProjectFolder> ProjectFolders, ImmutableArray<ScanOmission> BuildOmissions)
 {
     public string Header => Scope == ManualScopeKind.Folders ? "Hallazgos por _carpeta" : "Diag_nóstico del análisis";
     public string Title => Scope == ManualScopeKind.Folders ? "Hallazgos por carpeta" : "Diagnóstico del análisis";
@@ -74,6 +74,8 @@ internal sealed record InspectionDiagnosis(CleanMode Mode, ManualScopeKind Scope
                     ? new[] { "Cobertura no confirmada: no se sabe qué raíces previstas se recorrieron por completo." } : [],
                 Omissions.IsEmpty ? "Omisiones del análisis: ninguna registrada." : "Omisiones globales del análisis (no por grupo):",
                 .. Omissions.Select(omission => omission.Text),
+                .. BuildOmissions.IsEmpty ? [] : new[] { "Omisiones de la inspección de carpetas .NET bin (solo lectura):" },
+                .. BuildOmissions.Select(omission => omission.Text),
                 .. ProjectFolders.IsEmpty ? [] : new[] { "Carpetas .NET (solo lectura): se comprobó la estructura de cada carpeta "
                     + "mostrada. No se acredita quién la generó, no se recomienda borrarla y no se habilitan acciones. No se aplica un filtro de fecha." },
                 .. ProjectFolders.Where(folder => !folder.IsBuildOutput)
@@ -90,7 +92,8 @@ internal sealed record InspectionDiagnosis(CleanMode Mode, ManualScopeKind Scope
 
     internal static InspectionDiagnosis FromObservations(CleanMode mode, ManualScopeKind scope, ScanStatus status,
         ImmutableArray<ManualRootSelection> roots, ImmutableArray<ScanOmission> omissions,
-        ImmutableArray<InspectionObservation> observations, ImmutableArray<InspectionProjectFolder> projectFolders = default)
+        ImmutableArray<InspectionObservation> observations, ImmutableArray<InspectionProjectFolder> projectFolders = default,
+        ImmutableArray<ScanOmission> buildOmissions = default)
     {
         var groups = new Dictionary<(InspectionFamily, string?), InspectionDiagnosticGroup>(new LocationComparer());
         var seen = new HashSet<FileIdentity>();
@@ -120,12 +123,14 @@ internal sealed record InspectionDiagnosis(CleanMode Mode, ManualScopeKind Scope
             groups[key] = group with { FileCount = group.FileCount + 1, ObservedBytes = AddBytes(group.ObservedBytes, item.EstimatedBytes) };
         }
 
+        var projectScope = mode == CleanMode.AiDev && scope == ManualScopeKind.Folders;
         return new(mode, scope, status, roots, omissions,
             [.. groups.Values.OrderByDescending(group => group.ObservedBytes).ThenBy(group => group.Family)
                 .ThenBy(group => group.Folder, StringComparer.OrdinalIgnoreCase).ThenBy(group => group.Folder, StringComparer.Ordinal)],
-            fileCount, bytes, mode == CleanMode.AiDev && scope == ManualScopeKind.Folders && !projectFolders.IsDefaultOrEmpty
+            fileCount, bytes, projectScope && !projectFolders.IsDefaultOrEmpty
                 ? [.. projectFolders.OrderBy(folder => folder.FullPath, StringComparer.OrdinalIgnoreCase)
-                    .ThenBy(folder => folder.FullPath, StringComparer.Ordinal)] : []);
+                    .ThenBy(folder => folder.FullPath, StringComparer.Ordinal)] : [],
+            projectScope && !buildOmissions.IsDefaultOrEmpty ? buildOmissions : []);
     }
 
     private static long AddBytes(long sum, long bytes) => sum + Math.Min(Math.Max(0L, bytes), long.MaxValue - sum);

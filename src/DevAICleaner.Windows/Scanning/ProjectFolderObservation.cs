@@ -10,4 +10,7 @@ internal sealed record DotnetRestoreFolderObservation(string FullPath, string Se
 internal sealed record DotnetBuildFolderObservation(string FullPath, string SearchRoot)
     : ProjectFolderObservation(FullPath, SearchRoot);
 
-internal sealed record ManualProjectScanResult(ScanResult Scan, ImmutableArray<ProjectFolderObservation> ProjectFolders);
+internal sealed record ManualProjectScanResult(ScanResult Scan, ImmutableArray<ProjectFolderObservation> ProjectFolders)
+{
+    internal ImmutableDictionary<SkipReason, int> BuildOmissions { get; init; } = ImmutableDictionary<SkipReason, int>.Empty;
+}

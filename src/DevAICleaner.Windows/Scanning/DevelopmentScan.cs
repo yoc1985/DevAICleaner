@@ -93,7 +93,7 @@ internal sealed partial class ScanOperation
             }
 
             if (bin is { } build && markerCount == 1 && marker is { } sdkProject && activeManualRoot is { } root)
-                InspectBuildOutputs(directory, build, sdkProject, root.Target, git);
+                buildProjects.Add(new(root.Target, directory.FullPath, BuildAncestry(directory, root.Target.Identity), build, sdkProject));
         }
         catch (ScanIoException ex) { Record(ex.Reason); }
     }
@@ -343,6 +343,8 @@ internal sealed partial class ScanOperation
         {
             foreach (var entry in directory.Entries(Checkpoint))
             {
+                if (build)
+                    AdvanceBuildEntry();
                 if (!remaining.Remove(entry.Name, out var observed) || observed.Entry != entry || build && Excluded(directory, entry))
                     throw new ScanIoException(SkipReason.ObjectChanged);
                 var file = OpenObserved(directory, entry);

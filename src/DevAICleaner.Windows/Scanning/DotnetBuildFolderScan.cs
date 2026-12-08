@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using System.Reflection.Metadata;
 using System.Reflection.PortableExecutable;
 using System.Security.Cryptography;
@@ -12,9 +13,88 @@ internal sealed partial class ScanOperation
 {
     private const string BuildTarget = "net10.0";
     private const string RuntimeTarget = ".NETCoreApp,Version=v10.0";
+    private readonly List<BuildProject> buildProjects = [];
+    private Dictionary<SkipReason, int>? buildOmissions;
+    private int buildEntries;
+
+    internal bool HasPendingBuildInspection => buildProjects.Count != 0 && status is ScanStatus.Complete or ScanStatus.Partial;
+
+    internal ManualProjectScanResult CompleteBuildInspection(ManualProjectScanResult primary)
+    {
+        buildOmissions = [];
+        var firstBuild = projectFolders.Count;
+        try
+        {
+            foreach (var project in buildProjects)
+            {
+                Checkpoint();
+                if (visited + buildEntries >= request.Limits.MaxEntries)
+                    throw new StopScan(SkipReason.EntryLimit);
+                try { InspectBuildProject(project, firstBuild); }
+                catch (ScanIoException ex) { Record(ex.Reason); }
+            }
+            for (var index = projectFolders.Count - 1; index >= firstBuild; index--)
+            {
+                try { RecheckProjectFolder(projectFolders[index]); }
+                catch (ScanIoException ex)
+                {
+                    Record(ex.Reason);
+                    projectFolders.RemoveAt(index);
+                }
+            }
+            Checkpoint();
+        }
+        catch (StopScan ex)
+        {
+            projectFolders.RemoveRange(firstBuild, projectFolders.Count - firstBuild);
+            Record(ex.Reason);
+        }
+        return primary with { ProjectFolders = ProjectFolders, BuildOmissions = buildOmissions.ToImmutableDictionary() };
+    }
+
+    private void AdvanceBuildEntry()
+    {
+        Checkpoint();
+        if (visited + buildEntries >= request.Limits.MaxEntries)
+            throw new StopScan(SkipReason.EntryLimit);
+        buildEntries++;
+    }
+
+    private void InspectBuildProject(BuildProject project, int firstBuild)
+    {
+        using var root = OpenManualAnchor(project.Root, request.Mode);
+        if (!CheckGitAncestors(root))
+            return;
+        if (!ScanPath.TryParse(project.ParentPath, allowVolume: false, out var path))
+            throw new ScanIoException(SkipReason.ObjectChanged);
+        using var parent = ManualRootAnchor.Open(environment, protection, path, request.Mode, Checkpoint, project.Root.VolumeRoot);
+        if (!PhysicalPath.Of(root.Leaf).Contains(PhysicalPath.Of(parent.Leaf))
+            || !BuildAncestry(parent.Leaf, project.Root.Identity).SequenceEqual(project.Ancestors))
+            throw new ScanIoException(SkipReason.ObjectChanged);
+        using var git = OpenRootGit(root.Leaf);
+        if (Excluded(parent.Leaf, project.Bin) || Excluded(parent.Leaf, project.Marker))
+            return;
+        InspectBuildOutputs(parent.Leaf, project.Bin, project.Marker, project.Root, git, firstBuild);
+    }
+
+    // Collect only stamps from the ordinary walk; supplemental I/O must not delay the primary walk.
+    private static (FileIdentity Identity, FileStamp Stamp)[] BuildAncestry(WindowsNode parent, FileIdentity root)
+    {
+        var ancestors = new List<(FileIdentity, FileStamp)>();
+        for (WindowsNode? node = parent; node is not null; node = node.Parent)
+        {
+            ancestors.Add((node.Identity, node.Initial));
+            if (node.Identity == root)
+                return [.. ancestors];
+        }
+        return [];
+    }
+
+    private sealed record BuildProject(ManualRootAnchor Root, string ParentPath,
+        (FileIdentity Identity, FileStamp Stamp)[] Ancestors, DirectoryEntry Bin, DirectoryEntry Marker);
 
     private void InspectBuildOutputs(WindowsNode parent, DirectoryEntry binEntry, DirectoryEntry project,
-        ManualRootAnchor root, LocalGitIndex? git)
+        ManualRootAnchor root, LocalGitIndex? git, int firstBuild)
     {
         if (Path.GetExtension(project.Name) != ".csproj")
             return;
@@ -27,7 +107,7 @@ internal sealed partial class ScanOperation
         RequireBuildDirectory(bin, git);
         foreach (var configEntry in bin.Entries(Checkpoint))
         {
-            AdvanceEntry();
+            AdvanceBuildEntry();
             if (configEntry is not { Name: "Debug" or "Release", Directory: true } || Excluded(bin, configEntry))
                 continue;
             try
@@ -36,7 +116,7 @@ internal sealed partial class ScanOperation
                 RequireBuildDirectory(config, git);
                 foreach (var targetEntry in config.Entries(Checkpoint))
                 {
-                    AdvanceEntry();
+                    AdvanceBuildEntry();
                     if (targetEntry is not { Name: BuildTarget, Directory: true } || Excluded(config, targetEntry))
                         continue;
                     using var target = OpenObserved(config, targetEntry);
@@ -50,7 +130,7 @@ internal sealed partial class ScanOperation
                     VerifyObservation(target);
                     VerifyObservation(config);
                     VerifyObservation(bin);
-                    if (projectFolders.Count >= request.Limits.MaxCandidates)
+                    if (projectFolders.Count - firstBuild >= request.Limits.MaxCandidates - candidatesAccepted)
                         throw new StopScan(SkipReason.CandidateLimit);
                     projectFolders.Add(new(new DotnetBuildFolderObservation(target.FullPath, root.Path.Value), root,
                         parent.FullPath, parent.Identity, [new(binEntry, bin.Initial), new(configEntry, config.Initial),
@@ -99,7 +179,7 @@ internal sealed partial class ScanOperation
         var artifacts = new List<Artifact>(names.Length);
         foreach (var entry in target.Entries(Checkpoint))
         {
-            AdvanceEntry();
+            AdvanceBuildEntry();
             if (Excluded(target, entry))
                 return null;
             using var file = OpenObserved(target, entry);
@@ -169,7 +249,7 @@ internal sealed partial class ScanOperation
             && element.EnumerateObject().Count() == names.Length && names.All(name => element.TryGetProperty(name, out _));
     }
 
-    private static bool MatchesBuildAssembly(byte[] dll, byte[] pdb, string assembly, string pdbName)
+    private bool MatchesBuildAssembly(byte[] dll, byte[] pdb, string assembly, string pdbName)
     {
         try
         {
@@ -186,6 +266,15 @@ internal sealed partial class ScanOperation
             if (metadata.GetString(definition.Name) != assembly || definition.Version != new Version(1, 0, 0, 0)
                 || !HasBuildTarget(metadata, definition))
                 return false;
+
+            // Validate structural method bodies without loading assemblies or interpreting IL.
+            foreach (var handle in metadata.MethodDefinitions)
+            {
+                Checkpoint();
+                var rva = metadata.GetMethodDefinition(handle).RelativeVirtualAddress;
+                if (rva != 0)
+                    _ = pe.GetMethodBody(rva);
+            }
 
             var debug = pe.ReadDebugDirectory();
             if (debug.Length != 3 || debug.Count(entry => entry.Type == DebugDirectoryEntryType.Reproducible) != 1)

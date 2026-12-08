@@ -164,7 +164,7 @@ public sealed class RestoreProvenanceTests : Fixture
         Assert.All(preserved, entry => Assert.Equal(entry.Value, HashFile(entry.Key)));
         var mixed = await scanner.ScanManualProjectFoldersAsync(plan);
         Assert.DoesNotContain(mixed.ProjectFolders, folder => folder is DotnetBuildFolderObservation);
-        Assert.Contains(SkipReason.UnclassifiedArtifact, mixed.Scan.Omissions.Keys);
+        Assert.Contains(SkipReason.UnclassifiedArtifact, mixed.BuildOmissions.Keys);
         Assert.Empty(Directory.EnumerateFileSystemEntries(Path.Combine(Root, "empty-source")));
         Assert.Empty(Directory.EnumerateFileSystemEntries(Path.Combine(Root, "fixture-packages")));
 
@@ -182,6 +182,170 @@ public sealed class RestoreProvenanceTests : Fixture
             Assert.Equal((FileAttributes)0, File.GetAttributes(path) & (FileAttributes.Directory | FileAttributes.ReparsePoint));
             Assert.Equal("Example", AssemblyName.GetAssemblyName(path).Name);
             return HashFile(path);
+        }
+    }
+
+    [Fact]
+    public async Task FolderDiagnosticBudgetMustNotConsumeExistingFlatRows()
+    {
+        var first = Path.Combine(Root, "alpha");
+        var second = Path.Combine(Root, "bravo");
+        var (project, firstObj) = CreateProject(first);
+        var (restoreProject, secondObj) = CreateProject(second);
+        await RestoreOffline(project);
+        await BuildDebug(project);
+        Directory.Move(firstObj, Path.Combine(Root, "saved-alpha-obj"));
+        await RestoreOffline(restoreProject);
+
+        var scanner = Scanner();
+        var flat = await scanner.ScanManualAsync(await Prepare(scanner, first, second));
+        Assert.Equal(ScanStatus.Complete, flat.Status);
+        Assert.Equal(5, flat.Items.Length);
+        Assert.All(flat.Items, item => Assert.Equal(secondObj, Path.GetDirectoryName(item.FullPath)));
+        var limits = new ScanLimits(flat.EntriesVisited, ScanLimits.Default.MaxCandidates, ScanLimits.Default.MaxElapsed);
+        var setup = await scanner.PrepareManualAsync(new(CleanMode.AiDev, ManualScopeKind.Folders, [first, second], limits: limits));
+        Assert.Equal(ScanStatus.Complete, setup.Status);
+        var plan = Assert.IsAssignableFrom<ManualScanPlan>(setup.Plan);
+        AssertPrimaryParity(flat, await scanner.ScanManualAsync(plan));
+
+        var target = Path.Combine(first, "bin", "Debug", "net10.0");
+        var hashes = Directory.GetFiles(target).Concat(Directory.GetFiles(secondObj)).ToDictionary(path => path, HashFile);
+        var report = await scanner.ScanManualProjectFoldersAsync(plan);
+        Assert.All(hashes, file => Assert.Equal(file.Value, HashFile(file.Key)));
+        Assert.True(report.Scan.Status == flat.Status && report.Scan.Items.Length == flat.Items.Length,
+            $"Entry cap {limits.MaxEntries}: primary {flat.Status}, {flat.Items.Length} rows/{flat.EstimatedBytes} bytes; "
+            + $"folder report {report.Scan.Status}, {report.Scan.Items.Length} rows/{report.Scan.EstimatedBytes} bytes.");
+        AssertPrimaryParity(flat, report.Scan);
+        Assert.Equal(Path.GetDirectoryName(flat.Items[0].FullPath), Assert.Single(report.ProjectFolders).FullPath);
+        Assert.Contains(SkipReason.EntryLimit, report.BuildOmissions.Keys);
+
+        var candidateLimits = new ScanLimits(ScanLimits.Default.MaxEntries, flat.Items.Length, ScanLimits.Default.MaxElapsed);
+        var candidateSetup = await scanner.PrepareManualAsync(new(CleanMode.AiDev, ManualScopeKind.Folders,
+            [first, second], limits: candidateLimits));
+        var candidateReport = await scanner.ScanManualProjectFoldersAsync(Assert.IsAssignableFrom<ManualScanPlan>(candidateSetup.Plan));
+        AssertPrimaryParity(flat, candidateReport.Scan);
+        Assert.Single(candidateReport.ProjectFolders);
+        Assert.Contains(SkipReason.CandidateLimit, candidateReport.BuildOmissions.Keys);
+
+        static void AssertPrimaryParity(ScanResult expected, ScanResult actual)
+        {
+            Assert.Equal(expected.Status, actual.Status);
+            Assert.Equal(expected.EntriesVisited, actual.EntriesVisited);
+            Assert.Equal(expected.Progress.CandidatesFound, actual.Progress.CandidatesFound);
+            Assert.Equal(expected.EstimatedBytes, actual.EstimatedBytes);
+            Assert.Equal(expected.Omissions.OrderBy(entry => entry.Key), actual.Omissions.OrderBy(entry => entry.Key));
+            Assert.Equal(expected.Items.Select(Describe), actual.Items.Select(Describe));
+
+            static object Describe(CleanItem item) => (item.FullPath, item.Kind, item.IsDirectory, item.InspectionReason,
+                item.Identity, item.Rule.Id, item.EstimatedBytes, item.LastWriteTimeUtc, item.RecyclingAvailable);
+        }
+    }
+
+    [Fact]
+    public async Task InvalidMethodHeaderDoesNotSuppressAValidConfigurationSibling()
+    {
+        var (project, _) = CreateProject();
+        await RestoreOffline(project);
+        await BuildDebug(project);
+        await BuildLibrary(project, "Release");
+        var debug = Path.Combine(Root, "bin", "Debug", "net10.0");
+        var release = Path.Combine(Root, "bin", "Release", "net10.0");
+        var scanner = Scanner();
+        var plan = await Prepare(scanner, Root);
+        Assert.Equal(new[] { debug, release }, Outputs(await scanner.ScanManualProjectFoldersAsync(plan)));
+
+        var dll = Path.Combine(release, "Example.dll");
+        var bytes = File.ReadAllBytes(dll);
+        // The owned Value => 42 Release method: tiny header, ldc.i4.s 42, ret.
+        ReadOnlySpan<byte> method = [0x0e, 0x1f, 0x2a, 0x2a];
+        var offset = bytes.AsSpan().IndexOf(method);
+        Assert.True(offset > 0);
+        Assert.Equal(-1, bytes.AsSpan(offset + method.Length).IndexOf(method));
+        bytes[offset] = 0;
+        File.WriteAllBytes(dll, bytes);
+
+        var hashes = Directory.GetFiles(debug).Concat(Directory.GetFiles(release)).ToDictionary(path => path, HashFile);
+        var report = await scanner.ScanManualProjectFoldersAsync(plan);
+        Assert.All(hashes, file => Assert.Equal(file.Value, HashFile(file.Key)));
+        Assert.Equal(new[] { debug }, Outputs(report));
+        Assert.Contains(SkipReason.UnclassifiedArtifact, report.BuildOmissions.Keys);
+
+        static string[] Outputs(ManualProjectScanResult report) => report.ProjectFolders.Select(folder => folder.FullPath)
+            .Where(path => path.Contains("\\bin\\", StringComparison.Ordinal)).Order(StringComparer.Ordinal).ToArray();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SupplementalWallDeadlinePreservesPrimaryButCancellationWithholdsIt(bool cancel)
+    {
+        var (project, obj) = CreateProject();
+        await RestoreOffline(project);
+        await BuildDebug(project);
+        Directory.Move(obj, Path.Combine(Root, "saved-obj"));
+        // There is no obj recheck. The next timestamp after the final primary progress
+        // callback is the first supplemental checkpoint, after the primary result is frozen.
+        using var release = new ManualResetEventSlim();
+        using var cts = new CancellationTokenSource();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var watchdog = TimeSpan.FromSeconds(5);
+        var clock = new BuildBoundaryClock(() => { entered.SetResult(); Assert.True(release.Wait(watchdog)); });
+        var scanner = Scanner(clock);
+        var limits = new ScanLimits(ScanLimits.Default.MaxEntries, ScanLimits.Default.MaxCandidates, TimeSpan.FromSeconds(2));
+        var setup = await scanner.PrepareManualAsync(new(CleanMode.AiDev, ManualScopeKind.Folders, [Root], limits: limits));
+        var plan = Assert.IsAssignableFrom<ManualScanPlan>(setup.Plan);
+        var baseline = await scanner.ScanManualAsync(plan);
+        Assert.Equal(ScanStatus.Complete, baseline.Status);
+        Assert.True(baseline.EntriesVisited > 0);
+        var pending = scanner.ScanManualProjectFoldersAsync(plan, cts.Token, new InlineProgress(progress =>
+        {
+            if (progress.Totals.EntriesVisited == baseline.EntriesVisited)
+                clock.Arm();
+        }));
+        try
+        {
+            await entered.Task.WaitAsync(watchdog);
+            if (cancel)
+                cts.Cancel();
+            var report = await pending.WaitAsync(watchdog);
+            Assert.Empty(report.ProjectFolders);
+            if (cancel)
+            {
+                Assert.Equal(ScanStatus.Cancelled, report.Scan.Status);
+                Assert.Empty(report.Scan.Items);
+                Assert.Empty(report.BuildOmissions);
+            }
+            else
+            {
+                Assert.Equal(baseline.Status, report.Scan.Status);
+                Assert.Equal(baseline.Progress, report.Scan.Progress);
+                Assert.Equal(baseline.Omissions, report.Scan.Omissions);
+                Assert.Contains(SkipReason.ElapsedLimit, report.BuildOmissions.Keys);
+            }
+            var draining = Assert.IsAssignableFrom<Task>(scanner.ActiveRead);
+            Assert.False(draining.IsCompleted);
+            Assert.Contains(SkipReason.ScanBusy, (await scanner.ScanManualAsync(plan)).Omissions.Keys);
+            release.Set();
+            await draining.WaitAsync(watchdog);
+            Assert.Single((await scanner.ScanManualProjectFoldersAsync(plan)).ProjectFolders);
+        }
+        finally
+        {
+            release.Set();
+            await pending.WaitAsync(watchdog);
+        }
+    }
+
+    private sealed class BuildBoundaryClock(Action onArmedTimestamp) : TimeProvider
+    {
+        private int armed;
+        internal void Arm() => Volatile.Write(ref armed, 1);
+        public override DateTimeOffset GetUtcNow() => Now;
+        public override long GetTimestamp()
+        {
+            if (Interlocked.Exchange(ref armed, 0) != 0)
+                onArmedTimestamp();
+            return 0;
         }
     }
 
@@ -205,6 +369,7 @@ public sealed class RestoreProvenanceTests : Fixture
         var protectedReport = await protectedScanner.ScanManualProjectFoldersAsync(await Prepare(protectedScanner, Root));
         Assert.DoesNotContain(protectedReport.ProjectFolders, folder => folder.FullPath == target);
         Assert.Contains(SkipReason.ProtectedPath, protectedReport.Scan.Omissions.Keys);
+        Assert.Contains(SkipReason.ProtectedPath, protectedReport.BuildOmissions.Keys);
 
         var manifest = File.ReadAllText(deps);
         await RejectEdit(deps, () => File.WriteAllText(deps, manifest.Replace("Example/1.0.0", "Other/1.0.0", StringComparison.Ordinal)));
@@ -222,7 +387,7 @@ public sealed class RestoreProvenanceTests : Fixture
             File.WriteAllText(stream, "Owned alternate stream.");
             var report = await scanner.ScanManualProjectFoldersAsync(plan);
             Assert.DoesNotContain(report.ProjectFolders, folder => folder.FullPath == target);
-            Assert.Contains(SkipReason.UnsafeFile, report.Scan.Omissions.Keys);
+            Assert.Contains(SkipReason.UnsafeFile, report.BuildOmissions.Keys);
             Assert.Equal("Owned alternate stream.", File.ReadAllText(stream));
             File.Delete(stream);
         }
@@ -230,7 +395,7 @@ public sealed class RestoreProvenanceTests : Fixture
         DevelopmentTests.Index(Root, "bin/Debug/net10.0/Example.dll");
         var tracked = await scanner.ScanManualProjectFoldersAsync(plan);
         Assert.DoesNotContain(tracked.ProjectFolders, folder => folder.FullPath == target);
-        Assert.Contains(SkipReason.TrackedByGit, tracked.Scan.Omissions.Keys);
+        Assert.Contains(SkipReason.TrackedByGit, tracked.BuildOmissions.Keys);
 
         async Task RejectEdit(string path, Action edit)
         {
@@ -286,8 +451,8 @@ public sealed class RestoreProvenanceTests : Fixture
         }));
 
         Assert.True(edited);
-        Assert.Equal(ScanStatus.Partial, report.Scan.Status);
-        Assert.Contains(SkipReason.ObjectChanged, report.Scan.Omissions.Keys);
+        Assert.Equal(change == "replace-root" ? ScanStatus.Partial : ScanStatus.Complete, report.Scan.Status);
+        Assert.Contains(change == "replace-root" ? SkipReason.ObjectChanged : SkipReason.UnclassifiedArtifact, report.BuildOmissions.Keys);
         Assert.Equal(new DotnetBuildFolderObservation(otherTarget, second), Assert.Single(report.ProjectFolders.OfType<DotnetBuildFolderObservation>()));
     }
 
@@ -303,10 +468,12 @@ public sealed class RestoreProvenanceTests : Fixture
         return Assert.IsAssignableFrom<ManualScanPlan>(preparation.Plan);
     }
 
-    private async Task BuildDebug(string project)
+    private Task BuildDebug(string project) => BuildLibrary(project, "Debug");
+
+    private async Task BuildLibrary(string project, string configuration)
     {
         Write(Path.Combine(Path.GetDirectoryName(project)!, "Library.cs"), "public static class Library { public static int Value => 42; }");
-        var build = await RunFixtureDotnet(["build", project, "--configuration", "Debug", "--no-restore",
+        var build = await RunFixtureDotnet(["build", project, "--configuration", configuration, "--no-restore",
             "--disable-build-servers", .. NoDirectoryImports]);
         Assert.True(build.ExitCode == 0, $"Offline build exit {build.ExitCode}: {build.Output}{build.Errors}");
     }
