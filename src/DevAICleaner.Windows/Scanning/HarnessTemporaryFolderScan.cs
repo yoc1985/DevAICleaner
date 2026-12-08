@@ -14,6 +14,10 @@ public sealed class HarnessTemporaryFolderScan(ScanProtectionContext? context = 
 {
     private readonly ScanLimits budget = limits ?? new(12_000, 1_000, TimeSpan.FromSeconds(15));
     private readonly SemaphoreSlim worker = new(1, 1);
+    private readonly Action? afterObservation;
+
+    internal HarnessTemporaryFolderScan(ScanProtectionContext context, ScanLimits? limits, Action afterObservation)
+        : this(context, limits) => this.afterObservation = afterObservation;
 
     public async Task<HarnessTemporaryFolderResult> InspectAsync(string root, DateTimeOffset cutoff,
         ScanSettings? restrictions = null, CancellationToken cancellationToken = default)
@@ -33,7 +37,6 @@ public sealed class HarnessTemporaryFolderScan(ScanProtectionContext? context = 
         var started = Stopwatch.GetTimestamp();
         var visited = 0;
         var unverified = 0;
-        var folders = new List<HarnessTemporaryFolder>();
         if (!OperatingSystem.IsWindows())
             return Refuse(SkipReason.UnsupportedVolume);
         if (!ScanPath.TryParse(root, allowVolume: false, out var path))
@@ -70,17 +73,18 @@ public sealed class HarnessTemporaryFolderScan(ScanProtectionContext? context = 
                 return Refuse(physicalBlock);
             Native.RequireManualDrive(path.Drive, parent.Identity.VolumeId);
             parent.RequireNoDirectoryDataStreams();
+            var candidates = new List<(DirectoryEntry Entry, Dictionary<string, EntryStamp> Observed)>();
             foreach (var entry in parent.Entries(Checkpoint))
             {
                 CountEntry();
                 if (!entry.Directory)
                     continue;
 
-                var fileCount = 0;
-                var newest = DateTimeOffset.MinValue;
+                var observed = new Dictionary<string, EntryStamp>(StringComparer.Ordinal);
                 try
                 {
-                    InspectEntry(parent, entry, ref fileCount, ref newest);
+                    if (ReadTree(entry, observed, rechecking: false).FileCount == 0)
+                        continue;
                 }
                 catch (ScanIoException ex)
                 {
@@ -89,50 +93,95 @@ public sealed class HarnessTemporaryFolderScan(ScanProtectionContext? context = 
                     continue;
                 }
 
-                if (fileCount == 0)
-                    continue;
-                if (folders.Count == budget.MaxCandidates)
+                if (candidates.Count == budget.MaxCandidates)
                     throw new BudgetExceeded(SkipReason.CandidateLimit);
-                folders.Add(new(WindowsNode.Join(parent.FullPath, entry.Name), newest, fileCount));
+                candidates.Add((entry, observed));
             }
+
+            // In-place writes need not change any enclosing directory stamp. Reopen every
+            // candidate from the pinned parent and match its metadata without retaining tree handles.
+            afterObservation?.Invoke();
+            Checkpoint();
+            parent.RequireNoDirectoryDataStreams();
+            var folders = new List<HarnessTemporaryFolder>();
+            foreach (var (entry, observed) in candidates)
+            {
+                CountEntry();
+                try
+                {
+                    var (fileCount, newest) = ReadTree(entry, observed, rechecking: true);
+                    folders.Add(new(WindowsNode.Join(parent.FullPath, entry.Name), newest, fileCount));
+                }
+                catch (ScanIoException) { unverified++; }
+            }
+
             Checkpoint();
             Native.RequireManualDrive(path.Drive, parent.Identity.VolumeId);
+            parent.GuardChain();
             parent.RequireNoDirectoryDataStreams();
-            return new(ScanStatus.Complete, [.. folders.OrderBy(folder => folder.FullPath, StringComparer.OrdinalIgnoreCase)], unverified);
+            var result = new HarnessTemporaryFolderResult(ScanStatus.Complete,
+                [.. folders.OrderBy(folder => folder.FullPath, StringComparer.OrdinalIgnoreCase)], unverified);
+            Checkpoint();
+            return result;
 
-            void InspectEntry(WindowsNode directory, DirectoryEntry entry, ref int fileCount, ref DateTimeOffset newest)
+            (int FileCount, DateTimeOffset Newest) ReadTree(DirectoryEntry rootEntry,
+                Dictionary<string, EntryStamp> observed, bool rechecking)
             {
-                Checkpoint();
-                if (protection.CheckEntry(directory, entry, mode) is { } rejected)
-                    throw new ScanIoException(rejected);
-                using var node = directory.Open(entry.Name, entry.Id, exactName: true);
-                if (node.Initial.Attributes != entry.Attributes)
+                var fileCount = 0;
+                var newest = DateTimeOffset.MinValue;
+                Visit(parent, rootEntry);
+                if (rechecking && observed.Count != 0)
                     throw new ScanIoException(SkipReason.ObjectChanged);
+                return (fileCount, newest);
 
-                if (node.Directory)
+                void Visit(WindowsNode directory, DirectoryEntry entry)
                 {
-                    node.RequireNoDirectoryDataStreams();
-                    foreach (var descendant in node.Entries(Checkpoint))
-                    {
-                        CountEntry();
-                        InspectEntry(node, descendant, ref fileCount, ref newest);
-                    }
-                    node.RequireNoDirectoryDataStreams();
-                    return;
-                }
+                    Checkpoint();
+                    if (protection.CheckEntry(directory, entry, mode) is { } rejected)
+                        throw new ScanIoException(rejected);
+                    using var node = directory.Open(entry.Name, entry.Id, exactName: true);
+                    if (node.Initial.Attributes != entry.Attributes)
+                        throw new ScanIoException(SkipReason.ObjectChanged);
 
-                if (node.Initial.Links != 1)
-                    throw new ScanIoException(SkipReason.UnsafeFile);
-                node.RequireUnnamedStream();
-                node.GuardChain();
-                if (node.ReadStamp() != node.Initial)
-                    throw new ScanIoException(SkipReason.ObjectChanged);
-                var written = node.Initial.LastWriteUtc;
-                if (written > cutoff)
-                    throw new ScanIoException(SkipReason.NotOldEnough);
-                if (written > newest)
-                    newest = written;
-                fileCount++;
+                    var stamp = new EntryStamp(node.Identity, node.Initial);
+                    if (rechecking)
+                    {
+                        if (!observed.Remove(node.FullPath, out var previous) || previous != stamp)
+                            throw new ScanIoException(SkipReason.ObjectChanged);
+                    }
+                    else if (!observed.TryAdd(node.FullPath, stamp))
+                        throw new ScanIoException(SkipReason.ObjectChanged);
+
+                    if (node.Directory)
+                    {
+                        node.RequireNoDirectoryDataStreams();
+                        foreach (var descendant in node.Entries(Checkpoint))
+                        {
+                            CountEntry();
+                            Visit(node, descendant);
+                        }
+                        node.RequireNoDirectoryDataStreams();
+                    }
+                    else
+                    {
+                        if (node.Initial.Links != 1)
+                            throw new ScanIoException(SkipReason.UnsafeFile);
+                        node.RequireUnnamedStream();
+                    }
+
+                    node.GuardChain();
+                    if (node.ReadStamp() != node.Initial)
+                        throw new ScanIoException(SkipReason.ObjectChanged);
+                    if (node.Directory)
+                        return;
+
+                    var written = node.Initial.LastWriteUtc;
+                    if (written > cutoff)
+                        throw new ScanIoException(SkipReason.NotOldEnough);
+                    if (written > newest)
+                        newest = written;
+                    fileCount++;
+                }
             }
         }
         catch (BudgetExceeded ex)
@@ -168,6 +217,8 @@ public sealed class HarnessTemporaryFolderScan(ScanProtectionContext? context = 
             return new(ScanStatus.Refused, [], 0, reason);
         }
     }
+
+    private readonly record struct EntryStamp(FileIdentity Identity, FileStamp Stamp);
 
     private sealed class BudgetExceeded(SkipReason reason) : Exception
     {
