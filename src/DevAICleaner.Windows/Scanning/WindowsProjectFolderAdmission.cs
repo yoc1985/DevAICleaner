@@ -13,7 +13,10 @@ internal sealed record ProjectFolderSnapshot(DotnetCleanupFolderEvidence Tree, P
 
 public sealed partial class WindowsScanner
 {
-    internal Task<ProjectFolderSnapshot?> ObserveProjectFolderAsync(ManualScanPlan plan,
+    private long folderObservationRevision;
+    private (PreparedManualScan Plan, ProjectFolderSnapshot Snapshot)? latestFolderObservation;
+
+    internal async Task<ProjectFolderSnapshot?> ObserveProjectFolderAsync(ManualScanPlan plan,
         DotnetCleanupFolderEvidence finding, CancellationToken token)
     {
         if (plan is not PreparedManualScan
@@ -21,22 +24,30 @@ public sealed partial class WindowsScanner
                 Request: { Mode: CleanMode.AiDev, Scope: ManualScopeKind.Folders, Selections.Length: 1 },
                 Roots: [var selected], Preview: [{ Omission: null }]
             } prepared || !ReferenceEquals(prepared.Owner, this))
-            return Task.FromResult<ProjectFolderSnapshot?>(null);
+            return null;
 
         var anchor = selected.Target;
-        var relative = finding.Kind switch
-        {
-            DotnetCleanupFolderKind.Bin => "bin",
-            DotnetCleanupFolderKind.RestoreObj => "obj",
-            _ => null
-        };
+        var relative = ProjectFolderName(finding.Kind);
         if (relative is null || finding.ProjectPath != anchor.Path.Value || finding.SearchRoot != anchor.Path.Value
             || finding.ProjectIdentity != anchor.Identity || finding.Entries is not [{ RelativePath: "", Directory: true } target, ..]
             || finding.FullPath != Path.Combine(anchor.Path.Value, relative.Replace('/', '\\')))
-            return Task.FromResult<ProjectFolderSnapshot?>(null);
+            return null;
 
+        long revision;
+        lock (ownerLock)
+        {
+            revision = ++folderObservationRevision;
+            latestFolderObservation = null;
+        }
         var wait = new ScanWait(prepared.Request.Limits.MaxElapsed, token, null);
-        return ReadAsync<ProjectFolderSnapshot?>(wait, token, Observe, _ => null);
+        var snapshot = await ReadAsync<ProjectFolderSnapshot?>(wait, token, Observe, _ => null).ConfigureAwait(false);
+        lock (ownerLock)
+        {
+            if (snapshot is null || revision != folderObservationRevision || token.IsCancellationRequested)
+                return null;
+            latestFolderObservation = (prepared, snapshot);
+            return snapshot;
+        }
 
         ProjectFolderSnapshot? Observe()
         {
@@ -44,7 +55,7 @@ public sealed partial class WindowsScanner
             try
             {
                 var (policy, catalog) = ReloadPermanentPolicy(prepared, Check);
-                if (!PolicyMatches(policy, catalog))
+                if (!ProjectFolderPolicyMatches(prepared, policy, catalog))
                     return null;
 
                 var environment = new ScanEnvironment(context, Check, scoped: true);
@@ -62,7 +73,7 @@ public sealed partial class WindowsScanner
                     if (candidate.Identity != git.Candidate || ProjectFolderGitEvidence.Probe(project, relative, Check) != git)
                         throw new ScanIoException(SkipReason.GitUnverified);
                     var (finalPolicy, finalCatalog) = ReloadPermanentPolicy(prepared, Check);
-                    if (!PolicyMatches(finalPolicy, finalCatalog) || !SameCleanupRevision(catalog, finalCatalog))
+                    if (!ProjectFolderPolicyMatches(prepared, finalPolicy, finalCatalog) || !SameCleanupRevision(catalog, finalCatalog))
                         throw new ScanPolicyException(SkipReason.SnapshotChanged);
                 });
                 if (tree is null)
@@ -78,9 +89,16 @@ public sealed partial class WindowsScanner
                 return null;
             }
         }
-
-        bool PolicyMatches(EffectiveScanPolicy current, CatalogSnapshot? catalog) =>
-            !current.IsDisabled(CleanMode.AiDev) && prepared.Policy.SameAs(current)
-            && (prepared.Catalog is null || catalog is not null && SameDetectionPolicy(prepared.Catalog, catalog.Catalog));
     }
+
+    private static string? ProjectFolderName(DotnetCleanupFolderKind kind) => kind switch
+    {
+        DotnetCleanupFolderKind.Bin => "bin",
+        DotnetCleanupFolderKind.RestoreObj => "obj",
+        _ => null
+    };
+
+    private static bool ProjectFolderPolicyMatches(PreparedManualScan prepared, EffectiveScanPolicy current,
+        CatalogSnapshot? catalog) => !current.IsDisabled(CleanMode.AiDev) && prepared.Policy.SameAs(current)
+        && (prepared.Catalog is null || catalog is not null && SameDetectionPolicy(prepared.Catalog, catalog.Catalog));
 }
