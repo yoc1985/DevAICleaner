@@ -5,7 +5,7 @@ using DevAICleaner.Core;
 
 namespace DevAICleaner.Windows.Scanning;
 
-internal enum DotnetCleanupFolderKind { Debug, Release, RestoreObj }
+internal enum DotnetCleanupFolderKind { Debug, Release, RestoreObj, Bin }
 
 // Read-only evidence of a supported regenerable layout, not producer authorship, Git proof or consent.
 // Entries are ordinally sorted; the empty relative path is the candidate root. Compare entries by value.
@@ -57,25 +57,39 @@ internal sealed partial class ScanOperation
         buildOmissions ??= [];
         try
         {
-            var observed = new List<(ProjectFolderEvidence Source, DotnetCleanupFolderEvidence Manifest)>();
+            var observed = new List<(ProjectFolderEvidence Source, ProjectFolderEvidence[]? BinSources, DotnetCleanupFolderEvidence Manifest)>();
             foreach (var evidence in projectFolders)
             {
                 Checkpoint();
                 if (observed.Count >= request.Limits.MaxCandidates - candidatesAccepted)
                     return [];
-                try { observed.Add((evidence, ReadWholeDotnetFolder(evidence))); }
+                try { observed.Add((evidence, null, ReadWholeDotnetFolder(evidence))); }
+                catch (ScanIoException ex) { Record(ex.Reason); }
+            }
+
+            // Legacy findings take priority under the candidate cap. A whole bin still must
+            // account for every on-disk child, not just the configurations that qualified above.
+            var bins = observed.Where(item => item.Source.Observation is DotnetBuildFolderObservation)
+                .GroupBy(item => (item.Source.Root, item.Source.ParentPath))
+                .Select(group => group.Select(item => item.Source).ToArray()).ToArray();
+            foreach (var sources in bins)
+            {
+                Checkpoint();
+                if (observed.Count >= request.Limits.MaxCandidates - candidatesAccepted)
+                    break;
+                try { observed.Add((sources[0], sources, ReadWholeBinFolder(sources))); }
                 catch (ScanIoException ex) { Record(ex.Reason); }
             }
 
             // After all candidates have been observed, check them again within the same budget.
             // A read-only sweep is not atomic; action-time checks must still reopen the target.
             var result = ImmutableArray.CreateBuilder<DotnetCleanupFolderEvidence>();
-            foreach (var (source, manifest) in observed)
+            foreach (var (source, binSources, manifest) in observed)
             {
                 Checkpoint();
                 try
                 {
-                    var refreshed = ReadWholeDotnetFolder(source);
+                    var refreshed = binSources is null ? ReadWholeDotnetFolder(source) : ReadWholeBinFolder(binSources);
                     if (!refreshed.Matches(manifest))
                         throw new ScanIoException(SkipReason.ObjectChanged);
                     result.Add(refreshed);
@@ -112,13 +126,16 @@ internal sealed partial class ScanOperation
         catch (StopScan) { return null; }
     }
 
+    private DotnetCleanupFolderEvidence ReadWholeBinFolder(ProjectFolderEvidence[] sources) =>
+        ReadWholeDotnetFolder(sources[0], binSources: sources);
+
     private DotnetCleanupFolderEvidence ReadWholeDotnetFolder(ProjectFolderEvidence evidence,
-        Action<WindowsNode, WindowsNode>? verifyContext = null)
+        Action<WindowsNode, WindowsNode>? verifyContext = null, ProjectFolderEvidence[]? binSources = null)
     {
         // The existing recognizers admitted these exact payloads during this read. Reopen them
         // and require that the larger tree is closed, including the configuration directory.
         var build = evidence.Observation is DotnetBuildFolderObservation;
-        RequireLayout(build || evidence is { Directories: [{ Entry.Name: "obj" }], Artifacts.Count: 5 });
+        RequireLayout(build ? IsBuildLayout(evidence) : evidence is { Directories: [{ Entry.Name: "obj" }], Artifacts.Count: 5 });
         using var root = OpenManualAnchor(evidence.Root, request.Mode);
         if (!CheckGitAncestors(root) || !ScanPath.TryParse(evidence.ParentPath, false, out var path))
             throw new ScanIoException(SkipReason.GitUnverified);
@@ -140,32 +157,111 @@ internal sealed partial class ScanOperation
         RequireLayout(Path.GetExtension(marker.Name) == ".csproj" && IsDefaultLibrary(markerBytes));
 
         using var first = OpenDirectory(parent, evidence.Directories[0]);
-        using var config = build ? OpenDirectory(first, evidence.Directories[1]) : null;
-        if (config is not null)
+        var candidate = first;
+        var kind = DotnetCleanupFolderKind.RestoreObj;
+        var manifest = new List<DotnetCleanupEntry>();
+        var held = new List<WindowsNode>();
+        try
         {
-            // No other frameworks, runtime outputs, empty directories or opaque leaves are allowed.
-            RequireLayout(evidence.Directories is [{ Entry.Name: "bin" }, { Entry.Name: "Debug" or "Release" }, { Entry.Name: BuildTarget }]);
-            var targetEntry = evidence.Directories[2].Entry;
+            Dictionary<string, byte[]> restore;
+            if (build)
+            {
+                if (binSources is not null)
+                {
+                    ReadBinConfigurations(binSources);
+                    kind = DotnetCleanupFolderKind.Bin;
+                }
+                else
+                {
+                    candidate = ReadConfiguration(evidence, "");
+                    kind = candidate.Name == "Debug" ? DotnetCleanupFolderKind.Debug : DotnetCleanupFolderKind.Release;
+                }
+                restore = ReadBinRestoreSet(parent, marker, git, held);
+            }
+            else
+                restore = ReadArtifacts(first, evidence.Artifacts, "");
+
+            manifest.Add(Describe(candidate, "", null));
+            RequireLayout(MatchesPinnedRestore(restore, marker.Name));
+            var restoreDigest = BuildDigest(writer =>
+            {
+                foreach (var (name, bytes) in restore.OrderBy(item => item.Key, StringComparer.Ordinal))
+                {
+                    writer.Write(name);
+                    writer.Write(SHA256.HashData(bytes));
+                }
+            });
+
+            verifyContext?.Invoke(parent, candidate);
+            git?.Guard();
+            for (var index = held.Count - 1; index >= 0; index--)
+                VerifyObservation(held[index]);
+            VerifyObservation(marker);
+            VerifyObservation(first);
+            VerifyObservation(parent);
+            root.Leaf.GuardChain();
+            return new(kind, candidate.FullPath, parent.FullPath, evidence.Root.Path.Value, parent.Identity, marker.Identity,
+                Convert.ToHexString(markerDigest), restoreDigest, [.. manifest.OrderBy(entry => entry.RelativePath, StringComparer.Ordinal)]);
+        }
+        finally
+        {
+            for (var index = held.Count - 1; index >= 0; index--)
+                held[index].Dispose();
+        }
+
+        void ReadBinConfigurations(ProjectFolderEvidence[] sources)
+        {
+            var remaining = new Dictionary<string, ProjectFolderEvidence>(StringComparer.Ordinal);
+            foreach (var source in sources)
+            {
+                Checkpoint();
+                RequireLayout(IsBuildLayout(source) && source.ParentIdentity == evidence.ParentIdentity
+                    && source.Directories[0] == evidence.Directories[0]
+                    && source.MarkerEntry == evidence.MarkerEntry && source.MarkerStamp == evidence.MarkerStamp
+                    && source.MarkerDigest.AsSpan().SequenceEqual(markerDigest)
+                    && source.BuildAncestors?.SequenceEqual(ancestors) == true
+                    && remaining.TryAdd(source.Directories[1].Entry.Name, source));
+            }
+            foreach (var entry in first.Entries(Checkpoint))
+            {
+                AdvanceBuildEntry();
+                if (!remaining.Remove(entry.Name, out var source) || entry != source.Directories[1].Entry)
+                    throw new ScanIoException(SkipReason.UnclassifiedArtifact);
+                var config = ReadConfiguration(source, entry.Name);
+                manifest.Add(Describe(config, entry.Name, null));
+            }
+            RequireLayout(remaining.Count == 0);
+        }
+
+        WindowsNode ReadConfiguration(ProjectFolderEvidence source, string prefix)
+        {
+            var config = OpenDirectory(first, source.Directories[1]);
+            held.Add(config);
+            var targetSnapshot = source.Directories[2];
             var count = 0;
             foreach (var entry in config.Entries(Checkpoint))
             {
                 AdvanceBuildEntry();
-                RequireLayout(++count == 1 && entry == targetEntry);
+                RequireLayout(++count == 1 && entry == targetSnapshot.Entry);
             }
             RequireLayout(count == 1);
-        }
-        using var target = config is not null ? OpenDirectory(config, evidence.Directories[2]) : null;
-        var candidate = config ?? first;
-        var container = target ?? candidate;
-        var manifest = new List<DotnetCleanupEntry> { Describe(candidate, "", null) };
-        if (target is not null)
-            manifest.Add(Describe(target, BuildTarget, null));
 
-        var remaining = evidence.Artifacts.ToDictionary(item => item.Entry.Name, StringComparer.Ordinal);
-        var held = new List<WindowsNode>(remaining.Count);
-        var payloads = new Dictionary<string, byte[]>(remaining.Count, StringComparer.Ordinal);
-        try
+            var target = OpenDirectory(config, targetSnapshot);
+            held.Add(target);
+            var relativeTarget = Path.Combine(prefix, BuildTarget);
+            manifest.Add(Describe(target, relativeTarget, null));
+            var payloads = ReadArtifacts(target, source.Artifacts, relativeTarget);
+            var assembly = Path.GetFileNameWithoutExtension(marker.Name);
+            var pdb = Path.Combine(parent.FullPath, "obj", config.Name, BuildTarget, assembly + ".pdb");
+            RequireLayout(MatchesBuildAssembly(payloads[assembly + ".dll"], payloads[assembly + ".pdb"],
+                assembly, assembly + ".pdb", pdb));
+            return config;
+        }
+
+        Dictionary<string, byte[]> ReadArtifacts(WindowsNode container, List<Artifact> artifacts, string prefix)
         {
+            var remaining = artifacts.ToDictionary(item => item.Entry.Name, StringComparer.Ordinal);
+            var payloads = new Dictionary<string, byte[]>(remaining.Count, StringComparer.Ordinal);
             foreach (var entry in container.Entries(Checkpoint))
             {
                 AdvanceBuildEntry();
@@ -179,51 +275,10 @@ internal sealed partial class ScanOperation
                 if (file.Initial != artifact.Stamp || !digest.AsSpan().SequenceEqual(artifact.Digest))
                     throw new ScanIoException(SkipReason.ObjectChanged);
                 payloads.Add(file.Name, bytes);
-                manifest.Add(Describe(file, build ? WindowsNode.Join(BuildTarget, file.Name) : file.Name, Convert.ToHexString(digest)));
+                manifest.Add(Describe(file, Path.Combine(prefix, file.Name), Convert.ToHexString(digest)));
             }
             RequireLayout(remaining.Count == 0);
-            var assembly = Path.GetFileNameWithoutExtension(marker.Name);
-            var restore = payloads;
-            if (config is not null)
-            {
-                var pdb = Path.Combine(parent.FullPath, "obj", config.Name, BuildTarget, assembly + ".pdb");
-                RequireLayout(MatchesBuildAssembly(payloads[assembly + ".dll"], payloads[assembly + ".pdb"],
-                    assembly, assembly + ".pdb", pdb));
-                restore = ReadBinRestoreSet(parent, marker, git, held);
-            }
-            RequireLayout(MatchesPinnedRestore(restore, marker.Name));
-            var restoreDigest = BuildDigest(writer =>
-            {
-                foreach (var (name, bytes) in restore.OrderBy(item => item.Key, StringComparer.Ordinal))
-                {
-                    writer.Write(name);
-                    writer.Write(SHA256.HashData(bytes));
-                }
-            });
-
-            verifyContext?.Invoke(parent, candidate);
-            git?.Guard();
-            foreach (var file in held)
-                VerifyObservation(file);
-            VerifyObservation(marker);
-            VerifyObservation(container);
-            VerifyObservation(candidate);
-            VerifyObservation(first);
-            VerifyObservation(parent);
-            root.Leaf.GuardChain();
-            var kind = config?.Name switch
-            {
-                "Debug" => DotnetCleanupFolderKind.Debug,
-                "Release" => DotnetCleanupFolderKind.Release,
-                _ => DotnetCleanupFolderKind.RestoreObj
-            };
-            return new(kind, candidate.FullPath, parent.FullPath, evidence.Root.Path.Value, parent.Identity, marker.Identity,
-                Convert.ToHexString(markerDigest), restoreDigest, [.. manifest.OrderBy(entry => entry.RelativePath, StringComparer.Ordinal)]);
-        }
-        finally
-        {
-            for (var index = held.Count - 1; index >= 0; index--)
-                held[index].Dispose();
+            return payloads;
         }
 
         WindowsNode OpenDirectory(WindowsNode containing, DirectorySnapshot snapshot)
@@ -243,6 +298,9 @@ internal sealed partial class ScanOperation
             }
         }
     }
+
+    private static bool IsBuildLayout(ProjectFolderEvidence source) => source.Directories is
+        [{ Entry.Name: "bin" }, { Entry.Name: "Debug" or "Release" }, { Entry.Name: BuildTarget }];
 
     private Dictionary<string, byte[]> ReadBinRestoreSet(WindowsNode project, WindowsNode marker, LocalGitIndex? git,
         List<WindowsNode> held)
