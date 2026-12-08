@@ -15,7 +15,7 @@ public sealed partial class RestoreProvenanceTests
         var fixture = await PreparePermanentFolder(kind);
         using var lifetime = new CancellationTokenSource();
         var result = await fixture.Scanner.DeleteProjectFolderPermanentAsync(fixture.Plan, fixture.Reviewed,
-            static admit => admit(), lifetime.Token);
+            static admit => admit(), static () => true, lifetime.Token);
 
         Assert.True(result.Status == ProjectFolderPermanentStatus.Deleted, result.ToString());
         Assert.Equal(fixture.Reviewed.Tree.Entries.Length, result.ConfirmedRemoved);
@@ -81,7 +81,7 @@ public sealed partial class RestoreProvenanceTests
                     delayedCommit = admit;
                 else
                     admit();
-            }, lifetime.Token);
+            }, static () => true, lifetime.Token);
             Assert.Equal(ProjectFolderPermanentStatus.Refused, result.Status);
             Assert.Equal(0, result.ConfirmedRemoved);
             if (change == "locked")
@@ -97,7 +97,7 @@ public sealed partial class RestoreProvenanceTests
                 Assert.NotNull(delayedCommit);
                 delayedCommit();
                 var replay = await fixture.Scanner.DeleteProjectFolderPermanentAsync(fixture.Plan, reviewed,
-                    static admit => admit(), lifetime.Token);
+                    static admit => admit(), static () => true, lifetime.Token);
                 Assert.Equal(ManualPermanentReason.InvalidObservation, replay.Reason);
             }
         }
@@ -129,7 +129,7 @@ public sealed partial class RestoreProvenanceTests
                 Write(Path.Combine(git, "refs", "heads", "main"), StoreAdmissionCommit(git, tree) + "\n");
             }
             admit();
-        }, lifetime.Token);
+        }, static () => true, lifetime.Token);
 
         Assert.Equal(ProjectFolderPermanentStatus.Refused, result.Status);
         Assert.Equal(SkipReason.GitUnverified, result.Detail);
@@ -151,7 +151,7 @@ public sealed partial class RestoreProvenanceTests
         });
         using var lifetime = new CancellationTokenSource();
         var result = await fixture.Scanner.DeleteProjectFolderPermanentAsync(fixture.Plan, fixture.Reviewed,
-            static admit => admit(), lifetime.Token);
+            static admit => admit(), static () => true, lifetime.Token);
 
         Assert.Equal(1, observed);
         Assert.True(result.Status == ProjectFolderPermanentStatus.Refused, result.ToString());
@@ -162,6 +162,29 @@ public sealed partial class RestoreProvenanceTests
         var relative = Path.GetRelativePath(Root, changed);
         Assert.Equal(fixture.ProjectBefore.Where(entry => entry.Path != relative),
             TreeOutsidePermanentTarget(fixture.Target).Where(entry => entry.Path != relative));
+    }
+
+    [Fact]
+    public async Task ProjectFolderPermanentTests_FinalConsentRefusalPreservesTheReviewedTree()
+    {
+        var preflightComplete = false;
+        var finalCheckRan = false;
+        var fixture = await PreparePermanentFolder("obj", () => preflightComplete = true);
+        using var lifetime = new CancellationTokenSource();
+        var result = await fixture.Scanner.DeleteProjectFolderPermanentAsync(fixture.Plan, fixture.Reviewed,
+            static admit => admit(), () =>
+            {
+                finalCheckRan = true;
+                Assert.True(preflightComplete);
+                return false;
+            }, lifetime.Token);
+
+        Assert.True(finalCheckRan);
+        Assert.Equal(ProjectFolderPermanentStatus.Refused, result.Status);
+        Assert.Equal(ManualPermanentReason.CommitRefused, result.Reason);
+        Assert.Equal(0, result.ConfirmedRemoved);
+        Assert.Equal(fixture.TargetBefore, Tree(fixture.Target));
+        Assert.Equal(fixture.ProjectBefore, TreeOutsidePermanentTarget(fixture.Target));
     }
 
     [Fact]
@@ -216,7 +239,7 @@ public sealed partial class RestoreProvenanceTests
                 }
             }
             admit();
-        }, lifetime.Token);
+        }, static () => true, lifetime.Token);
 
         Assert.True(result.Status == ProjectFolderPermanentStatus.Partial, result.ToString());
         Assert.Equal(1, result.ConfirmedRemoved);

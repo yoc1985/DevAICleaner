@@ -10,7 +10,7 @@ namespace DevAICleaner.Desktop.Workflow;
 internal sealed record InspectionProjectFolderServices(
     Func<ManualScanPlan, CancellationToken, Task<ImmutableArray<DotnetCleanupFolderEvidence>>> Find,
     InspectionProjectFolderCleanup Review,
-    Func<ManualScanPlan, ProjectFolderSnapshot, ManualPermanentCommitGate, CancellationToken,
+    Func<ManualScanPlan, ProjectFolderSnapshot, ManualPermanentCommitGate, Func<bool>, CancellationToken,
         Task<ProjectFolderPermanentResult>> Delete);
 
 internal sealed partial class InspectionViewModel
@@ -161,7 +161,7 @@ internal sealed partial class InspectionViewModel
                     return;
                 Interlocked.Increment(ref turns);
                 admit();
-            }, token);
+            }, () => services.Review.IsUnexpired(approved), token);
             if (Volatile.Read(ref turns) == 0 && outcome.Value.Status == ProjectFolderPermanentStatus.Deleted)
                 outcome = new(ProjectFolderPermanentStatus.Indeterminate, ManualPermanentReason.CompletionUnverified, 0);
         }

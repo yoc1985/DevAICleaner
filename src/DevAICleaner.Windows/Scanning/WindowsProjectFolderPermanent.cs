@@ -25,9 +25,11 @@ public sealed partial class WindowsScanner
     // The local owner must supply the live, action-specific authority turn for this exact review.
     // A snapshot is comparison evidence, not consent. The scanner accepts it at most once.
     internal Task<ProjectFolderPermanentResult> DeleteProjectFolderPermanentAsync(ManualScanPlan plan,
-        ProjectFolderSnapshot reviewed, ManualPermanentCommitGate commitGate, CancellationToken token)
+        ProjectFolderSnapshot reviewed, ManualPermanentCommitGate commitGate, Func<bool> hasLiveConsent,
+        CancellationToken token)
     {
         ArgumentNullException.ThrowIfNull(commitGate);
+        ArgumentNullException.ThrowIfNull(hasLiveConsent);
         long revision;
         PreparedManualScan prepared;
         lock (ownerLock)
@@ -50,7 +52,7 @@ public sealed partial class WindowsScanner
         // Do not detach on timeout/revocation. Close and verify any already accepted disposition.
         return Task.Run(() =>
         {
-            try { return DisposeProjectFolder(prepared, reviewed, revision, commitGate, wait, token); }
+            try { return DisposeProjectFolder(prepared, reviewed, revision, commitGate, hasLiveConsent, wait, token); }
             finally { Volatile.Write(ref activePermanentOperation, 0); }
         });
 
@@ -59,7 +61,7 @@ public sealed partial class WindowsScanner
     }
 
     private ProjectFolderPermanentResult DisposeProjectFolder(PreparedManualScan plan, ProjectFolderSnapshot reviewed,
-        long revision, ManualPermanentCommitGate gate, ScanWait wait, CancellationToken token)
+        long revision, ManualPermanentCommitGate gate, Func<bool> hasLiveConsent, ScanWait wait, CancellationToken token)
     {
         const CleanMode mode = CleanMode.AiDev;
         var confirmed = 0;
@@ -85,6 +87,7 @@ public sealed partial class WindowsScanner
             {
                 Check();
                 var entry = manifest[index];
+                var consentExpired = false;
                 var decision = PermanentCommit.Run(ownerLock, () => revision == folderObservationRevision, token, Dispatch, () =>
                 {
                     var policy = RequirePolicy();
@@ -116,11 +119,20 @@ public sealed partial class WindowsScanner
                             throw new ScanIoException(SkipReason.GitUnverified);
                     }
                     Check();
+                    // Preflight can outlast the Desktop review even when the scan budget remains.
+                    if (!hasLiveConsent())
+                    {
+                        consentExpired = true;
+                        return;
+                    }
+                    token.ThrowIfCancellationRequested();
                     node.SetPermanentDisposition();
                     committed = true;
                 });
                 if (decision != ManualPermanentReason.None)
                     return Stopped(decision);
+                if (consentExpired)
+                    return Stopped(ManualPermanentReason.CommitRefused);
 
                 var disposed = opened[entry.RelativePath];
                 disposed.Dispose();

@@ -201,7 +201,7 @@ public sealed class InspectionProjectFolderActionTests
         }
 
         Task<ProjectFolderPermanentResult> Execute(ManualScanPlan plan, ProjectFolderSnapshot snapshot,
-            ManualPermanentCommitGate gate, CancellationToken token)
+            ManualPermanentCommitGate gate, Func<bool> hasLiveConsent, CancellationToken token)
         {
             handoffs++;
             retiredGate = gate;
@@ -211,10 +211,10 @@ public sealed class InspectionProjectFolderActionTests
             {
                 Assert.False(dispatcher.CheckAccess());
                 if (scenario is "partial" or "indeterminate")
-                    gate(() => admitted++);
+                    gate(RecordDisposition);
                 workerStarted.SetResult();
                 await resume.Task;
-                gate(() => admitted++);
+                gate(RecordDisposition);
                 return scenario switch
                 {
                     "partial" => new(ProjectFolderPermanentStatus.Partial, ManualPermanentReason.Cancelled, 1),
@@ -222,6 +222,12 @@ public sealed class InspectionProjectFolderActionTests
                     _ when token.IsCancellationRequested => new(ProjectFolderPermanentStatus.Refused, ManualPermanentReason.Cancelled, 0),
                     _ => new(ProjectFolderPermanentStatus.Deleted, ManualPermanentReason.None, snapshot.Tree.Entries.Length)
                 };
+
+                void RecordDisposition()
+                {
+                    if (hasLiveConsent())
+                        admitted++;
+                }
             });
         }
     });
