@@ -1,0 +1,130 @@
+using DevAICleaner.Desktop.Cleanup;
+using DevAICleaner.Windows.Scanning;
+
+namespace DevAICleaner.Desktop.Workflow;
+
+// The local owner retires this lifetime on any change of selection, scope, scan or preferences.
+internal sealed record ProjectFolderReviewSelection(ManualScanPlan Plan, DotnetCleanupFolderEvidence Finding,
+    CancellationToken Lifetime);
+
+internal sealed record ProjectFolderConfirmation(string FullPath, string ActionText, string WholeFolderText, string GitNotice);
+
+// Compared state only. It retains no handles and cannot replace a final checked native handoff.
+internal sealed record ValidatedProjectFolderRequest(CleanupAction Action, ManualScanPlan Plan, ProjectFolderSnapshot Snapshot);
+
+internal sealed class InspectionProjectFolderCleanup
+{
+    private static readonly TimeSpan ReviewLifetime = TimeSpan.FromMinutes(2);
+    private readonly object gate = new();
+    private readonly Func<ManualScanPlan, DotnetCleanupFolderEvidence, CancellationToken, Task<ProjectFolderSnapshot?>> observe;
+    private readonly TimeProvider clock;
+    private Offer? pending;
+    private bool busy;
+    private long revision;
+
+    private sealed record Offer(ProjectFolderReviewSelection Selection, CleanupAction Action,
+        ProjectFolderConfirmation Presentation, ProjectFolderSnapshot Snapshot, CancellationToken RequestToken, long Started);
+
+    internal InspectionProjectFolderCleanup(WindowsScanner scanner) : this(scanner.ObserveProjectFolderAsync, TimeProvider.System) { }
+
+    internal InspectionProjectFolderCleanup(
+        Func<ManualScanPlan, DotnetCleanupFolderEvidence, CancellationToken, Task<ProjectFolderSnapshot?>> observe,
+        TimeProvider clock) => (this.observe, this.clock) = (observe, clock);
+
+    internal async Task<ProjectFolderConfirmation?> PrepareAsync(ProjectFolderReviewSelection selection, CleanupAction action,
+        CancellationToken token = default)
+    {
+        long captured;
+        lock (gate)
+        {
+            if (busy)
+                return null;
+            pending = null;
+            if (action is not (CleanupAction.Recycle or CleanupAction.PermanentDelete) || !selection.Lifetime.CanBeCanceled)
+                return null;
+            busy = true;
+            captured = revision;
+        }
+
+        try
+        {
+            var started = clock.GetTimestamp();
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(selection.Lifetime, token);
+            if (!IsCurrent(captured, started, linked.Token))
+                return null;
+            var snapshot = await observe(selection.Plan, selection.Finding, linked.Token);
+            lock (gate)
+            {
+                if (snapshot is null || !IsCurrent(captured, started, linked.Token))
+                    return null;
+                var presentation = new ProjectFolderConfirmation(snapshot.Tree.FullPath,
+                    action == CleanupAction.Recycle ? "Mover a la Papelera" : "Eliminar permanentemente",
+                    action == CleanupAction.Recycle ? "Se moverá la carpeta completa, incluidos todos sus archivos y subcarpetas."
+                        : "Se eliminará la carpeta completa, incluidos todos sus archivos y subcarpetas. No se puede deshacer.",
+                    "Se comprueban el índice y HEAD del repositorio local identificado. No se puede descartar que un " +
+                    "repositorio externo sin indicios locales incluya archivos de esta carpeta.");
+                pending = new(selection, action, presentation, snapshot, token, started);
+                return presentation;
+            }
+        }
+        finally { Release(); }
+    }
+
+    internal async Task<ValidatedProjectFolderRequest?> ConfirmAsync(ProjectFolderConfirmation? review,
+        ProjectFolderReviewSelection selection, CleanupAction action, Func<ProjectFolderConfirmation, bool> present,
+        CancellationToken token = default)
+    {
+        Offer offer;
+        long captured;
+        lock (gate)
+        {
+            if (busy || pending is not { } found)
+                return null;
+            pending = null;
+            if (!ReferenceEquals(review, found.Presentation) || !ReferenceEquals(selection, found.Selection) || action != found.Action)
+                return null;
+            busy = true;
+            (offer, captured) = (found, revision);
+        }
+
+        try
+        {
+            using var request = CancellationTokenSource.CreateLinkedTokenSource(offer.RequestToken, token);
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(selection.Lifetime, request.Token);
+            if (!IsCurrent(captured, offer.Started, linked.Token))
+                return null;
+            bool confirmed;
+            try { confirmed = present(offer.Presentation); }
+            catch (Exception) { return null; } // Presentation failure is not consent.
+            if (!confirmed || !IsCurrent(captured, offer.Started, linked.Token))
+                return null;
+
+            var fresh = await observe(offer.Selection.Plan, offer.Selection.Finding, linked.Token);
+            lock (gate)
+                return fresh is not null && offer.Snapshot.Matches(fresh) && IsCurrent(captured, offer.Started, linked.Token)
+                    ? new(offer.Action, offer.Selection.Plan, fresh) : null;
+        }
+        finally { Release(); }
+    }
+
+    internal void Revoke()
+    {
+        lock (gate)
+        {
+            ++revision;
+            pending = null;
+        }
+    }
+
+    private bool IsCurrent(long captured, long started, CancellationToken token)
+    {
+        lock (gate)
+            return revision == captured && !token.IsCancellationRequested && clock.GetElapsedTime(started) < ReviewLifetime;
+    }
+
+    private void Release()
+    {
+        lock (gate)
+            busy = false;
+    }
+}
