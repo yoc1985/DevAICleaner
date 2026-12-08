@@ -26,8 +26,7 @@ public sealed partial class WindowsScanner
         var anchor = selected.Target;
         var relative = finding.Kind switch
         {
-            DotnetCleanupFolderKind.Debug => "bin/Debug",
-            DotnetCleanupFolderKind.Release => "bin/Release",
+            DotnetCleanupFolderKind.Bin => "bin",
             DotnetCleanupFolderKind.RestoreObj => "obj",
             _ => null
         };
