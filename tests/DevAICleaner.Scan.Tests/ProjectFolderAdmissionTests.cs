@@ -13,6 +13,8 @@ public sealed partial class RestoreProvenanceTests
     [InlineData("unchanged")]
     [InlineData("Debug")]
     [InlineData("Release")]
+    [InlineData("Both")]
+    [InlineData("bin-new-child")]
     [InlineData("unknown-descendant")]
     [InlineData("replacement")]
     [InlineData("index")]
@@ -26,11 +28,15 @@ public sealed partial class RestoreProvenanceTests
         await RestoreOffline(project);
         var target = obj;
         var relative = "obj";
-        if (change is "Debug" or "Release")
+        var binCase = change is "Debug" or "Release" or "Both" or "bin-new-child";
+        var configurations = change == "Both" ? new[] { "Debug", "Release" }
+            : new[] { change == "Release" ? "Release" : "Debug" };
+        if (binCase)
         {
-            await BuildLibrary(project, change);
-            target = Path.Combine(Root, "bin", change);
-            relative = "bin/" + change;
+            foreach (var configuration in configurations)
+                await BuildLibrary(project, configuration);
+            target = Path.Combine(Root, "bin");
+            relative = "bin";
         }
         var git = Path.Combine(Root, ".git");
         foreach (var name in new[] { "objects/info", "objects/pack", "refs/heads", "info" })
@@ -46,7 +52,16 @@ public sealed partial class RestoreProvenanceTests
         var settings = Path.Combine(Root, "settings.json");
         var scanner = new WindowsScanner(new ScanProtectionContext(Temp, [], settings));
         var plan = await Prepare(scanner, Root);
-        var finding = Assert.Single(await scanner.InspectDotnetCleanupFoldersAsync(plan), folder => folder.FullPath == target);
+        var findings = await scanner.InspectDotnetCleanupFoldersAsync(plan);
+        var finding = Assert.Single(findings, folder => folder.FullPath == target);
+        if (binCase)
+        {
+            foreach (var configuration in configurations)
+            {
+                var child = Assert.Single(findings, folder => folder.FullPath == Path.Combine(target, configuration));
+                Assert.Null(await scanner.ObserveProjectFolderAsync(plan, child, default));
+            }
+        }
         var before = Tree(target);
         var legacy = await scanner.ScanManualAsync(plan);
 
@@ -61,6 +76,9 @@ public sealed partial class RestoreProvenanceTests
 
         switch (change)
         {
+            case "bin-new-child":
+                Write(Path.Combine(target, "notes.txt"), "Owned notes.");
+                break;
             case "unknown-descendant":
                 Write(Path.Combine(obj, "notes.txt"), "Owned notes.");
                 break;
@@ -98,7 +116,7 @@ public sealed partial class RestoreProvenanceTests
         }
 
         var fresh = await scanner.ObserveProjectFolderAsync(plan, finding, default);
-        Assert.Equal(change is "unchanged" or "Debug" or "Release", reviewed.Matches(fresh));
+        Assert.Equal(change is "unchanged" or "Debug" or "Release" or "Both", reviewed.Matches(fresh));
         if (change is "unrelated-index-update" or "unrelated-head-update")
         {
             Assert.NotNull(fresh);
@@ -106,7 +124,7 @@ public sealed partial class RestoreProvenanceTests
             Assert.NotEqual(reviewed.Git.MetadataDigest, fresh.Git.MetadataDigest);
         }
         Assert.True(File.Exists(project));
-        if (change != "unknown-descendant")
+        if (change is not ("unknown-descendant" or "bin-new-child"))
             Assert.Equal(before, Tree(target));
         Assert.Null(await scanner.ObserveProjectFolderAsync(plan, finding, new CancellationToken(true)));
         Assert.Null(await Scanner().ObserveProjectFolderAsync(plan, finding, default));

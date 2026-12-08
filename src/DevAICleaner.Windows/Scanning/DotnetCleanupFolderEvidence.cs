@@ -133,14 +133,30 @@ internal sealed partial class ScanOperation
         if (status != ScanStatus.Complete || candidatesAccepted >= request.Limits.MaxCandidates)
             return null;
 
-        var observedPath = finding.Kind == DotnetCleanupFolderKind.RestoreObj
-            ? finding.FullPath : Path.Combine(finding.FullPath, BuildTarget);
         try
         {
+            if (finding.Kind == DotnetCleanupFolderKind.Bin)
+            {
+                var sources = new List<ProjectFolderEvidence>();
+                foreach (var source in projectFolders)
+                {
+                    Checkpoint();
+                    if (source.ParentPath == finding.ProjectPath && source.Observation is DotnetBuildFolderObservation)
+                        sources.Add(source);
+                }
+                if (sources.Count == 0)
+                    return null;
+
+                var fresh = ReadWholeDotnetFolder(sources[0], verifyContext, [.. sources]);
+                return fresh.Matches(finding) ? fresh : null;
+            }
+            if (finding.Kind != DotnetCleanupFolderKind.RestoreObj)
+                return null;
+
             foreach (var source in projectFolders)
             {
                 Checkpoint();
-                if (source.ParentPath != finding.ProjectPath || source.Observation.FullPath != observedPath)
+                if (source.ParentPath != finding.ProjectPath || source.Observation.FullPath != finding.FullPath)
                     continue;
 
                 var fresh = ReadWholeDotnetFolder(source, verifyContext);
