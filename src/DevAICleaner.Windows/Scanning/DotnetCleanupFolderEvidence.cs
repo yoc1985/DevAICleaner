@@ -11,7 +11,11 @@ internal enum DotnetCleanupFolderKind { Debug, Release, RestoreObj }
 // Entries are ordinally sorted; the empty relative path is the candidate root. Compare entries by value.
 internal sealed record DotnetCleanupFolderEvidence(DotnetCleanupFolderKind Kind, string FullPath, string ProjectPath,
     string SearchRoot, FileIdentity ProjectIdentity, FileIdentity MarkerIdentity, string MarkerDigest, string RestoreDigest,
-    ImmutableArray<DotnetCleanupEntry> Entries);
+    ImmutableArray<DotnetCleanupEntry> Entries)
+{
+    internal bool Matches(DotnetCleanupFolderEvidence other) =>
+        this with { Entries = other.Entries } == other && Entries.SequenceEqual(other.Entries);
+}
 
 internal sealed record DotnetCleanupEntry(string RelativePath, bool Directory, FileIdentity Identity, FileStamp Stamp,
     string? Sha256);
@@ -26,18 +30,20 @@ public sealed partial class WindowsScanner
             || !ReferenceEquals(prepared.Owner, this))
             return Task.FromResult(ImmutableArray<DotnetCleanupFolderEvidence>.Empty);
 
+        var wait = new ScanWait(prepared.Request.Limits.MaxElapsed, cancellationToken, null);
+        return ReadAsync(wait, cancellationToken, () => RunDotnetFolderScan(prepared, wait).InspectWholeDotnetFolders(), _ => []);
+    }
+
+    private ScanOperation RunDotnetFolderScan(PreparedManualScan prepared, ScanWait wait)
+    {
         var request = new ScanRequest(prepared.Request.Mode, prepared.Roots.Select(root => root.Target.Path.Value),
             prepared.Request.Settings, prepared.Request.Limits);
-        var wait = new ScanWait(request.Limits.MaxElapsed, cancellationToken, null);
-        return ReadAsync(wait, cancellationToken, () =>
-        {
-            var operation = new ScanOperation(request, context, clock, wait.IsStopped, wait,
-                manual: new(prepared.Policy, prepared.Roots, prepared.Preview, _ => { }, prepared.Catalog, InspectProjectFolders: true));
-            var primary = new ManualProjectScanResult(operation.Run(), operation.ProjectFolders);
-            if (operation.HasPendingBuildInspection)
-                operation.CompleteBuildInspection(primary);
-            return operation.InspectWholeDotnetFolders();
-        }, _ => []);
+        var operation = new ScanOperation(request, context, clock, wait.IsStopped, wait,
+            manual: new(prepared.Policy, prepared.Roots, prepared.Preview, _ => { }, prepared.Catalog, InspectProjectFolders: true));
+        var primary = new ManualProjectScanResult(operation.Run(), operation.ProjectFolders);
+        if (operation.HasPendingBuildInspection)
+            operation.CompleteBuildInspection(primary);
+        return operation;
     }
 }
 
@@ -70,8 +76,7 @@ internal sealed partial class ScanOperation
                 try
                 {
                     var refreshed = ReadWholeDotnetFolder(source);
-                    if (refreshed with { Entries = manifest.Entries } != manifest
-                        || !refreshed.Entries.SequenceEqual(manifest.Entries))
+                    if (!refreshed.Matches(manifest))
                         throw new ScanIoException(SkipReason.ObjectChanged);
                     result.Add(refreshed);
                 }
@@ -83,7 +88,32 @@ internal sealed partial class ScanOperation
         catch (StopScan) { return []; }
     }
 
-    private DotnetCleanupFolderEvidence ReadWholeDotnetFolder(ProjectFolderEvidence evidence)
+    internal DotnetCleanupFolderEvidence? ReadSelectedDotnetFolder(DotnetCleanupFolderEvidence finding,
+        Action<WindowsNode, WindowsNode> verifyContext)
+    {
+        if (status != ScanStatus.Complete || candidatesAccepted >= request.Limits.MaxCandidates)
+            return null;
+
+        var observedPath = finding.Kind == DotnetCleanupFolderKind.RestoreObj
+            ? finding.FullPath : Path.Combine(finding.FullPath, BuildTarget);
+        try
+        {
+            foreach (var source in projectFolders)
+            {
+                Checkpoint();
+                if (source.ParentPath != finding.ProjectPath || source.Observation.FullPath != observedPath)
+                    continue;
+
+                var fresh = ReadWholeDotnetFolder(source, verifyContext);
+                return fresh.Matches(finding) ? fresh : null;
+            }
+            return null;
+        }
+        catch (StopScan) { return null; }
+    }
+
+    private DotnetCleanupFolderEvidence ReadWholeDotnetFolder(ProjectFolderEvidence evidence,
+        Action<WindowsNode, WindowsNode>? verifyContext = null)
     {
         // The existing recognizers admitted these exact payloads during this read. Reopen them
         // and require that the larger tree is closed, including the configuration directory.
@@ -171,6 +201,7 @@ internal sealed partial class ScanOperation
                 }
             });
 
+            verifyContext?.Invoke(parent, candidate);
             git?.Guard();
             foreach (var file in held)
                 VerifyObservation(file);
