@@ -28,7 +28,8 @@ internal sealed record ProjectFolderGitEvidence
 
     internal static ProjectFolderGitEvidence? Probe(WindowsNode project, string relativeCandidate, Action checkpoint)
     {
-        if (relativeCandidate is not ("obj" or "bin/Debug" or "bin/Release") || project.Parent is null || !project.Directory)
+        // The per-configuration cases remain internal during the admission migration.
+        if (relativeCandidate is not ("obj" or "bin" or "bin/Debug" or "bin/Release") || project.Parent is null || !project.Directory)
             return null;
         try
         {

@@ -19,6 +19,7 @@ public sealed class ProjectFolderGitEvidenceTests : Fixture
 
     [Theory]
     [InlineData("obj", "obj-other")]
+    [InlineData("bin", "bin-other")]
     [InlineData("bin/Debug", "bin/Debugger")]
     [InlineData("bin/Release", "bin/Release-notes")]
     public void WholeComponentSiblingDoesNotIntersectInIndexOrHead(string candidate, string sibling)
@@ -38,6 +39,10 @@ public sealed class ProjectFolderGitEvidenceTests : Fixture
     [InlineData("bin/Debug", "BIN/deBug/not-on-disk.dat", 2)]
     [InlineData("bin/Release", "bin/release", 3)]
     [InlineData("bin/Release", "bin", 0)]
+    [InlineData("bin", "bin/Debug/absent.dat", 0)]
+    [InlineData("bin", "bin/Release/absent.dat", 1)]
+    [InlineData("bin", "BIN/other/absent.dat", 2)]
+    [InlineData("bin", "bin/absent.dat", 3)]
     public void AnyIndexStageOrAncestorLeafBlocksTheCandidate(string candidate, string path, int stage)
     {
         var oid = Initialize(candidate);
@@ -50,6 +55,8 @@ public sealed class ProjectFolderGitEvidenceTests : Fixture
     [InlineData("obj", "oBJ/deeper/not-on-disk.txt")]
     [InlineData("bin/Debug", "bin/DEBUG")]
     [InlineData("bin/Release", "bin")]
+    [InlineData("bin", "BIN/other/absent.dat")]
+    [InlineData("bin", "bin")]
     public void HeadAloneBlocksTrackedPathsMissingFromDisk(string candidate, string path)
     {
         var oid = Initialize(candidate);

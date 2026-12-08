@@ -173,7 +173,7 @@ public sealed partial class RestoreProvenanceTests
         var target = Path.Combine(home, "bin", "Debug");
         var scanner = Scanner();
         var plan = await Prepare(scanner, home);
-        Assert.Equal(target, Assert.Single(await scanner.InspectDotnetCleanupFoldersAsync(plan)).FullPath);
+        Assert.Single(await scanner.InspectDotnetCleanupFoldersAsync(plan), item => item.FullPath == target);
 
         Write(Path.Combine(Root, "Directory.Build.rsp"), "-p:BaseOutputPath=diverted/");
         var result = await scanner.InspectDotnetCleanupFoldersAsync(plan);
@@ -233,7 +233,7 @@ public sealed partial class RestoreProvenanceTests
         Assert.Equal(savedSibling, Tree(bravoObj));
     }
 
-    private sealed class WholeFolderClock(Action mutate) : TimeProvider
+    private sealed class WholeFolderClock(Action mutate, string reading = "ReadWholeDotnetFolder") : TimeProvider
     {
         private bool visitedTree;
         internal bool Armed { get; set; }
@@ -246,7 +246,7 @@ public sealed partial class RestoreProvenanceTests
                 var frames = new StackTrace().GetFrames().Select(frame => frame.GetMethod()?.Name).ToArray();
                 if (frames.Contains("InspectWholeDotnetFolders"))
                 {
-                    if (frames.Contains("ReadWholeDotnetFolder"))
+                    if (frames.Contains(reading))
                         visitedTree = true;
                     else if (visitedTree)
                     {
@@ -302,6 +302,142 @@ public sealed partial class RestoreProvenanceTests
         Assert.Equal(expected, Tree(previous));
         Assert.Equal(siblingBefore, Tree(sibling));
         Assert.All(preserved, item => Assert.Equal(item.Value, HashFile(item.Key)));
+
+        foreach (var configuration in configurations)
+            File.SetLastWriteTimeUtc(Path.Combine(bin, configuration, "net10.0", "Example.dll"),
+                configuration == "Debug" ? Now.UtcDateTime.AddYears(-1) : Now.UtcDateTime.AddDays(1));
+
+        var scanner = Scanner();
+        var plan = await Prepare(scanner, home);
+        var findings = await scanner.InspectDotnetCleanupFoldersAsync(plan);
+        Assert.All(configurations, configuration => Assert.Single(findings, item => item.FullPath == Path.Combine(bin, configuration)));
+        if (name == "obj")
+        {
+            // Rebuilding this owned fixture is not a content validator for a discovered built obj.
+            Assert.DoesNotContain(findings, item => item.FullPath == obj);
+        }
+        else
+        {
+            var wholeBin = Assert.Single(findings, item => item.FullPath == bin);
+            Assert.Equal(DotnetCleanupFolderKind.Bin, wholeBin.Kind);
+            Assert.Equal(home, wholeBin.ProjectPath);
+            Assert.Equal(home, wholeBin.SearchRoot);
+            Assert.Equal(HashFile(project), wholeBin.MarkerDigest);
+            Assert.Equal(expected.Prepend(("", null)), wholeBin.Entries.Select(item =>
+                (item.Directory && item.RelativePath != "" ? item.RelativePath + "\\" : item.RelativePath, item.Sha256)));
+            Assert.All(wholeBin.Entries, item => Assert.NotEqual(Guid.Empty, item.Identity.FileId));
+        }
+    }
+
+    [Fact]
+    public async Task DotnetWholeFolderEvidenceTests_WholeBinWithholdsAnyUnclassifiedOrProtectedChild()
+    {
+        var (project, _) = CreateProject();
+        await RestoreOffline(project);
+        await BuildLibrary(project, "Debug");
+        var bin = Path.Combine(Root, "bin");
+        var debug = Path.Combine(bin, "Debug");
+        var scanner = Scanner();
+        var plan = await Prepare(scanner, Root);
+        var legacy = await scanner.ScanManualProjectFoldersAsync(plan);
+        Assert.Single(legacy.ProjectFolders.OfType<DotnetBuildFolderObservation>());
+        Assert.Single(await scanner.InspectDotnetCleanupFoldersAsync(plan), item => item.FullPath == bin);
+
+        var extra = Path.Combine(bin, "keep.txt");
+        Write(extra, "Owned file next to Debug.");
+        await AssertOnlyDebug();
+        Assert.Equal("Owned file next to Debug.", File.ReadAllText(extra));
+        File.Delete(extra);
+
+        var unknown = Directory.CreateDirectory(Path.Combine(bin, "Custom")).FullName;
+        await AssertOnlyDebug();
+        Assert.Empty(Directory.GetFileSystemEntries(unknown));
+        Directory.Delete(unknown);
+
+        var stream = bin + ":fixture";
+        File.WriteAllText(stream, "Owned stream on bin.");
+        Assert.Empty(await scanner.InspectDotnetCleanupFoldersAsync(plan));
+        Assert.Equal("Owned stream on bin.", File.ReadAllText(stream));
+        File.Delete(stream);
+
+        var emptyRelease = Directory.CreateDirectory(Path.Combine(bin, "Release")).FullName;
+        await AssertOnlyDebug();
+        Directory.Delete(emptyRelease);
+
+        var outside = Directory.CreateDirectory(Path.Combine(Root, "outside")).FullName;
+        var sentinel = Path.Combine(outside, "keep.txt");
+        Write(sentinel, "Owned data outside bin.");
+        var alias = Path.Combine(bin, "Release");
+        Directory.CreateSymbolicLink(alias, outside);
+        await AssertOnlyDebug();
+        Assert.Equal("Owned data outside bin.", File.ReadAllText(sentinel));
+        Directory.Delete(alias);
+
+        await BuildLibrary(project, "Release");
+        var releaseDll = Path.Combine(bin, "Release", "net10.0", "Example.dll");
+        var protectedScanner = Scanner(releaseDll);
+        var protectedPlan = await Prepare(protectedScanner, Root);
+        Assert.Equal(debug, Assert.Single(await protectedScanner.InspectDotnetCleanupFoldersAsync(protectedPlan)).FullPath);
+        Assert.Single(await scanner.InspectDotnetCleanupFoldersAsync(plan), item => item.FullPath == bin);
+
+        async Task AssertOnlyDebug()
+        {
+            Assert.Equal(debug, Assert.Single(await scanner.InspectDotnetCleanupFoldersAsync(plan)).FullPath);
+            Assert.Equal(legacy.ProjectFolders, (await scanner.ScanManualProjectFoldersAsync(plan)).ProjectFolders.AsEnumerable());
+        }
+    }
+
+    [Fact]
+    public async Task DotnetWholeFolderEvidenceTests_WholeBinBudgetPreservesLegacyConfiguration()
+    {
+        var (project, _) = CreateProject();
+        await RestoreOffline(project);
+        await BuildLibrary(project, "Debug");
+        var scanner = Scanner();
+        var plan = await Prepare(scanner, Root);
+        var report = await scanner.ScanManualProjectFoldersAsync(plan);
+        var legacy = Assert.Single(await scanner.InspectDotnetCleanupFoldersAsync(plan),
+            item => item.Kind == DotnetCleanupFolderKind.Debug);
+
+        // Find the first entry ceiling that allows the legacy-only configuration result.
+        // A second candidate slot is enough to try whole bin, but must not take away the first.
+        for (var entries = report.Scan.EntriesVisited; entries < report.Scan.EntriesVisited + 64; entries++)
+        {
+            if ((await InspectWithLimits(entries, extraCandidates: 1)).IsEmpty)
+                continue;
+
+            var extended = await InspectWithLimits(entries, extraCandidates: 2);
+            Assert.True(legacy.Matches(Assert.Single(extended)));
+            return;
+        }
+        Assert.Fail("No bounded entry ceiling completed the legacy configuration observation.");
+
+        async Task<ImmutableArray<DotnetCleanupFolderEvidence>> InspectWithLimits(int entries, int extraCandidates)
+        {
+            var limits = new ScanLimits(entries, report.Scan.Items.Length + extraCandidates, ScanLimits.Default.MaxElapsed);
+            var prepared = await scanner.PrepareManualAsync(new(CleanMode.AiDev, ManualScopeKind.Folders,
+                [Root], limits: limits));
+            return await scanner.InspectDotnetCleanupFoldersAsync(Assert.IsAssignableFrom<ManualScanPlan>(prepared.Plan));
+        }
+    }
+
+    [Fact]
+    public async Task DotnetWholeFolderEvidenceTests_ChangedBinMembershipBeforePublicationIsWithheld()
+    {
+        var (project, _) = CreateProject();
+        await RestoreOffline(project);
+        await BuildLibrary(project, "Debug");
+        var bin = Path.Combine(Root, "bin");
+        var extra = Path.Combine(bin, "Custom");
+        var clock = new WholeFolderClock(() => Directory.CreateDirectory(extra), "ReadWholeBinFolder");
+        var scanner = Scanner(clock);
+        var plan = await Prepare(scanner, Root);
+        Assert.Single(await scanner.InspectDotnetCleanupFoldersAsync(plan), item => item.FullPath == bin);
+
+        clock.Armed = true;
+        Assert.DoesNotContain(await scanner.InspectDotnetCleanupFoldersAsync(plan), item => item.FullPath == bin);
+        Assert.True(clock.Fired);
+        Assert.True(Directory.Exists(extra));
     }
 
     private static (string Path, string? Digest)[] Tree(string root) => Directory
