@@ -137,6 +137,33 @@ public sealed partial class RestoreProvenanceTests
         Assert.Equal(fixture.TargetBefore, Tree(fixture.Target));
     }
 
+    [Theory]
+    [InlineData("obj", "index.lock", "Owned pending index update.")]
+    [InlineData("bin", "config", "[core]\nrepositoryformatversion = 0\nbare = false\nignorecase = true\n")]
+    public async Task ProjectFolderPermanentTests_RefusesGitChangeAfterHeldPreflight(string kind, string metadata, string contents)
+    {
+        var changed = Path.Combine(Root, "project", ".git", metadata);
+        var observed = 0;
+        var fixture = await PreparePermanentFolder(kind, () =>
+        {
+            File.WriteAllText(changed, contents);
+            observed++;
+        });
+        using var lifetime = new CancellationTokenSource();
+        var result = await fixture.Scanner.DeleteProjectFolderPermanentAsync(fixture.Plan, fixture.Reviewed,
+            static admit => admit(), lifetime.Token);
+
+        Assert.Equal(1, observed);
+        Assert.True(result.Status == ProjectFolderPermanentStatus.Refused, result.ToString());
+        Assert.Equal(SkipReason.GitUnverified, result.Detail);
+        Assert.Equal(0, result.ConfirmedRemoved);
+        Assert.Equal(contents, File.ReadAllText(changed));
+        Assert.Equal(fixture.TargetBefore, Tree(fixture.Target));
+        var relative = Path.GetRelativePath(Root, changed);
+        Assert.Equal(fixture.ProjectBefore.Where(entry => entry.Path != relative),
+            TreeOutsidePermanentTarget(fixture.Target).Where(entry => entry.Path != relative));
+    }
+
     [Fact]
     public async Task ProjectFolderPermanentTests_NativeDispositionRefusesAnOwnedNonemptyDirectory()
     {
@@ -211,7 +238,7 @@ public sealed partial class RestoreProvenanceTests
         Assert.Equal(fixture.ProjectBefore, TreeOutsidePermanentTarget(fixture.Target));
     }
 
-    private async Task<PermanentFolderFixture> PreparePermanentFolder(string kind)
+    private async Task<PermanentFolderFixture> PreparePermanentFolder(string kind, Action? observeHeldPreflight = null)
     {
         var home = Path.Combine(Root, "project");
         var (project, obj) = CreateProject(home);
@@ -238,7 +265,10 @@ public sealed partial class RestoreProvenanceTests
             Write(Path.Combine(home, "bin", "sibling.txt"), "An unrelated owned sibling output.");
 
         var settings = Path.Combine(Temp, "settings.json");
-        var scanner = WindowsScanner.CreateIsolatedPermanentScanner(new(Temp, [], settings), new TestClock(Now));
+        var context = new ScanProtectionContext(Temp, [], settings);
+        var scanner = observeHeldPreflight is null
+            ? WindowsScanner.CreateIsolatedPermanentScanner(context, new TestClock(Now))
+            : WindowsScanner.CreateIsolatedProjectFolderPermanentScanner(context, new TestClock(Now), observeHeldPreflight);
         var plan = await Prepare(scanner, home);
         var finding = Assert.Single(await scanner.InspectDotnetCleanupFoldersAsync(plan), folder => folder.FullPath == target);
         var reviewed = Assert.IsType<ProjectFolderSnapshot>(await scanner.ObserveProjectFolderAsync(plan, finding, default));

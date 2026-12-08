@@ -12,6 +12,16 @@ internal readonly record struct ProjectFolderPermanentResult(ProjectFolderPerman
 
 public sealed partial class WindowsScanner
 {
+    private Action? observeHeldFolderPreflight;
+
+    internal static WindowsScanner CreateIsolatedProjectFolderPermanentScanner(ScanProtectionContext fixture,
+        TimeProvider clock, Action observeHeldPreflight)
+    {
+        var scanner = CreateIsolatedPermanentScanner(fixture, clock);
+        scanner.observeHeldFolderPreflight = observeHeldPreflight;
+        return scanner;
+    }
+
     // The local owner must supply the live, action-specific authority turn for this exact review.
     // A snapshot is comparison evidence, not consent. The scanner accepts it at most once.
     internal Task<ProjectFolderPermanentResult> DeleteProjectFolderPermanentAsync(ManualScanPlan plan,
@@ -96,6 +106,14 @@ public sealed partial class WindowsScanner
                         node.RequireUnnamedStream();
                         if (node.ReadStamp() != node.Initial)
                             throw new ScanIoException(SkipReason.SnapshotChanged);
+                    }
+                    if (confirmed == 0)
+                    {
+                        observeHeldFolderPreflight?.Invoke();
+                        // Finish the reviewed Git proof with the exclusive tree still held.
+                        // Stay in the same authority turn: only the final checkpoint and native call follow.
+                        if (ProjectFolderGitEvidence.ProbeHeld(anchorChain.Leaf, name, opened.Values, Check) != reviewed.Git)
+                            throw new ScanIoException(SkipReason.GitUnverified);
                     }
                     Check();
                     node.SetPermanentDisposition();

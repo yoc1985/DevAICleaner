@@ -26,14 +26,24 @@ internal sealed record ProjectFolderGitEvidence
     internal string RepositoryRelativePath { get; }
     internal string MetadataDigest { get; }
 
-    internal static ProjectFolderGitEvidence? Probe(WindowsNode project, string relativeCandidate, Action checkpoint)
+    internal static ProjectFolderGitEvidence? Probe(WindowsNode project, string relativeCandidate, Action checkpoint) =>
+        Probe(project, relativeCandidate, checkpoint, held: null);
+
+    // The adapter owns these already verified, exclusive handles; the proof cannot close them.
+    internal static ProjectFolderGitEvidence? ProbeHeld(WindowsNode project, string relativeCandidate,
+        IReadOnlyCollection<WindowsNode> held, Action checkpoint) =>
+        relativeCandidate is "obj" or "bin" && held.Count is >= 2 and <= 11
+            ? Probe(project, relativeCandidate, checkpoint, held) : null;
+
+    private static ProjectFolderGitEvidence? Probe(WindowsNode project, string relativeCandidate, Action checkpoint,
+        IReadOnlyCollection<WindowsNode>? held)
     {
         // The per-configuration cases remain internal during the admission migration.
         if (relativeCandidate is not ("obj" or "bin" or "bin/Debug" or "bin/Release") || project.Parent is null || !project.Directory)
             return null;
         try
         {
-            using var observation = new Observation(checkpoint);
+            using var observation = new Observation(checkpoint, held);
             return observation.Observe(project, relativeCandidate);
         }
         catch (Exception ex) when (ex is ScanIoException or IOException or InvalidDataException or DecoderFallbackException)
@@ -53,7 +63,7 @@ internal sealed record ProjectFolderGitEvidence
 
     private static ScanIoException Unknown() => new(SkipReason.GitUnverified);
 
-    private sealed class Observation(Action checkpoint) : IDisposable
+    private sealed class Observation(Action checkpoint, IReadOnlyCollection<WindowsNode>? held) : IDisposable
     {
         private const int MaxHandles = 512;
         private const int MaxEntries = 32_768;
@@ -61,6 +71,7 @@ internal sealed record ProjectFolderGitEvidence
         private const int MaxObjectBytes = 512 * 1024;
         private static readonly UTF8Encoding Utf8 = new(false, true);
         private readonly List<WindowsNode> nodes = [];
+        private readonly Dictionary<(WindowsNode Parent, string Name), WindowsNode>? unvisited = held is null ? null : [];
         private readonly List<(WindowsNode Parent, string Name)> absent = [];
         private readonly Dictionary<string, WindowsNode> buckets = new(StringComparer.Ordinal);
         private readonly Dictionary<string, byte[]> trees = new(StringComparer.Ordinal);
@@ -74,6 +85,10 @@ internal sealed record ProjectFolderGitEvidence
         {
             RequireConventionalEnvironment();
             project.GuardChain();
+            if (held is not null)
+                foreach (var node in held)
+                    if (node.Parent is not { } parent || !unvisited!.TryAdd((parent, node.Name), node))
+                        throw Unknown();
             var (worktree, git, prefix) = Bind(project);
             var path = prefix + relative;
             if (!ScanPath.TryParse(@"X:\" + path.Replace('/', '\\'), false, out _))
@@ -83,7 +98,8 @@ internal sealed record ProjectFolderGitEvidence
             {
                 if (candidate != project)
                     ForbidBareRepository(candidate);
-                candidate = Directory(candidate, part, exactName: false);
+                candidate = unvisited is null ? Directory(candidate, part, exactName: false)
+                    : Borrow(candidate, part, expected: null);
                 Forbid(candidate, ".git");
             }
             var chain = new Stack<WindowsNode>();
@@ -109,6 +125,8 @@ internal sealed record ProjectFolderGitEvidence
             var tree = CommitTree(ReadObject(objects, head, "commit"));
             CheckTree(objects, tree, "", path, candidateChain, 0);
             CheckNested(candidate);
+            if (unvisited is { Count: not 0 })
+                throw Unknown();
 
             // NTFS share-read pins the consumed objects; parent checks also catch newly
             // published metadata and nested repositories that were absent on first pass.
@@ -119,12 +137,17 @@ internal sealed record ProjectFolderGitEvidence
                 if (unexpected is not null)
                     throw Unknown();
             }
+            if (held is not null)
+                foreach (var node in held)
+                {
+                    checkpoint();
+                    node.RequireLiveFileIdentity();
+                    RequireUnchanged(node);
+                }
             foreach (var node in nodes)
             {
                 checkpoint();
-                node.GuardChain();
-                if (node.ReadStamp() != node.Initial)
-                    throw Unknown();
+                RequireUnchanged(node);
             }
             RequireConventionalEnvironment();
             checkpoint();
@@ -175,9 +198,39 @@ internal sealed record ProjectFolderGitEvidence
                 CountEntry();
                 if (!ScanPath.ValidName(entry.Name) || ProtectionPolicy.IsGit(entry.Name) || entry.Reparse)
                     throw Unknown();
-                if (entry.Directory)
+                if (unvisited is not null)
+                {
+                    var child = Borrow(directory, entry.Name, entry);
+                    if (child.Directory)
+                        CheckNested(child);
+                }
+                else if (entry.Directory)
                     CheckNested(Directory(directory, entry.Name, id: entry.Id));
             }
+        }
+
+        private WindowsNode Borrow(WindowsNode parent, string name, DirectoryEntry? expected)
+        {
+            checkpoint();
+            // Match the exact name under this very parent handle, then corroborate the live
+            // path and identity. For descendants the directory listing must agree as well.
+            if (!unvisited!.Remove((parent, name), out var node) ||
+                (expected is { } entry
+                    ? node.Identity.FileId != entry.Id || node.Initial.Attributes != entry.Attributes
+                    : !node.Directory))
+                throw Unknown();
+            RequireUnchanged(node);
+            node.RequireLiveFileIdentity();
+            if (node.Directory)
+                node.RequireNoDirectoryDataStreams();
+            return node;
+        }
+
+        private static void RequireUnchanged(WindowsNode node)
+        {
+            node.GuardChain();
+            if (node.ReadStamp() != node.Initial)
+                throw Unknown();
         }
 
         private void ForbidBareRepository(WindowsNode directory)
