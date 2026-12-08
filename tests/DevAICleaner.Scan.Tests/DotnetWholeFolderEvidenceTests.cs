@@ -1,4 +1,5 @@
 using System.Collections.Immutable;
+using System.Diagnostics;
 using System.Text.Json.Nodes;
 using DevAICleaner.Core;
 using DevAICleaner.Windows.Scanning;
@@ -159,6 +160,103 @@ public sealed partial class RestoreProvenanceTests
 
         Task<ImmutableArray<DotnetCleanupFolderEvidence>> Inspect() =>
             scanner.InspectDotnetCleanupFoldersAsync(plan);
+    }
+
+    [Fact]
+    public async Task DotnetWholeFolderEvidenceTests_AncestorResponseRedirectsTheBuild()
+    {
+        var home = Path.Combine(Root, "selected");
+        var (project, _) = CreateProject(home);
+        Write(Path.Combine(home, "Code.cs"), "public sealed class Code { public int Value => 91; }");
+        await RestoreOffline(project);
+        await BuildLibrary(project, "Debug");
+        var target = Path.Combine(home, "bin", "Debug");
+        var scanner = Scanner();
+        var plan = await Prepare(scanner, home);
+        Assert.Equal(target, Assert.Single(await scanner.InspectDotnetCleanupFoldersAsync(plan)).FullPath);
+
+        Write(Path.Combine(Root, "Directory.Build.rsp"), "-p:BaseOutputPath=diverted/");
+        var result = await scanner.InspectDotnetCleanupFoldersAsync(plan);
+        var original = Tree(target);
+        var saved = Path.Combine(Root, "saved-debug");
+        Directory.Move(target, saved);
+        await BuildLibrary(project, "Debug");
+
+        Assert.False(Directory.Exists(target));
+        Assert.True(File.Exists(Path.Combine(home, "diverted", "Debug", "net10.0", "Example.dll")));
+        Assert.Equal(original, Tree(saved));
+        Assert.Empty(result);
+    }
+
+    [Theory]
+    [InlineData("add")]
+    [InlineData("replace")]
+    [InlineData("edit")]
+    public async Task DotnetWholeFolderEvidenceTests_ChangedEarlierTreeRetiresButSiblingSurvives(string change)
+    {
+        var (alpha, alphaObj) = CreateProject(Path.Combine(Root, "alpha"));
+        var (bravo, bravoObj) = CreateProject(Path.Combine(Root, "bravo"));
+        await RestoreOffline(alpha);
+        await RestoreOffline(bravo);
+        var savedSibling = Tree(bravoObj);
+        var clock = new WholeFolderClock(() =>
+        {
+            if (change == "add")
+                Write(Path.Combine(alphaObj, "owned.txt"), "Owned data from another process.");
+            else if (change == "replace")
+            {
+                var previous = alphaObj + "-original";
+                Directory.Move(alphaObj, previous);
+                Directory.CreateDirectory(alphaObj);
+                foreach (var file in Directory.EnumerateFiles(previous))
+                    File.Copy(file, Path.Combine(alphaObj, Path.GetFileName(file)));
+            }
+            else
+            {
+                var cache = Path.Combine(alphaObj, "project.nuget.cache");
+                var written = File.GetLastWriteTimeUtc(cache);
+                var bytes = File.ReadAllBytes(cache);
+                bytes[^2] = bytes[^2] == (byte)' ' ? (byte)'\t' : (byte)' ';
+                File.WriteAllBytes(cache, bytes);
+                File.SetLastWriteTimeUtc(cache, written);
+            }
+        });
+        var scanner = Scanner(clock);
+        var plan = await Prepare(scanner, Path.GetDirectoryName(alpha)!, Path.GetDirectoryName(bravo)!);
+        Assert.Equal(new[] { alphaObj, bravoObj }, (await scanner.InspectDotnetCleanupFoldersAsync(plan)).Select(x => x.FullPath));
+        clock.Armed = true;
+
+        var result = await scanner.InspectDotnetCleanupFoldersAsync(plan);
+
+        Assert.True(clock.Fired);
+        Assert.Equal(bravoObj, Assert.Single(result).FullPath);
+        Assert.Equal(savedSibling, Tree(bravoObj));
+    }
+
+    private sealed class WholeFolderClock(Action mutate) : TimeProvider
+    {
+        private bool visitedTree;
+        internal bool Armed { get; set; }
+        internal bool Fired { get; private set; }
+        public override DateTimeOffset GetUtcNow() => Now;
+        public override long GetTimestamp()
+        {
+            if (Armed && !Fired)
+            {
+                var frames = new StackTrace().GetFrames().Select(frame => frame.GetMethod()?.Name).ToArray();
+                if (frames.Contains("InspectWholeDotnetFolders"))
+                {
+                    if (frames.Contains("ReadWholeDotnetFolder"))
+                        visitedTree = true;
+                    else if (visitedTree)
+                    {
+                        Fired = true;
+                        mutate();
+                    }
+                }
+            }
+            return 0;
+        }
     }
 
     private static (string Path, string? Digest)[] Tree(string root) => Directory

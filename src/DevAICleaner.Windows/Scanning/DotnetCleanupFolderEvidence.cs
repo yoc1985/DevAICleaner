@@ -51,13 +51,30 @@ internal sealed partial class ScanOperation
         buildOmissions ??= [];
         try
         {
-            var result = ImmutableArray.CreateBuilder<DotnetCleanupFolderEvidence>();
+            var observed = new List<(ProjectFolderEvidence Source, DotnetCleanupFolderEvidence Manifest)>();
             foreach (var evidence in projectFolders)
             {
                 Checkpoint();
-                if (result.Count >= request.Limits.MaxCandidates - candidatesAccepted)
+                if (observed.Count >= request.Limits.MaxCandidates - candidatesAccepted)
                     return [];
-                try { result.Add(ReadWholeDotnetFolder(evidence)); }
+                try { observed.Add((evidence, ReadWholeDotnetFolder(evidence))); }
+                catch (ScanIoException ex) { Record(ex.Reason); }
+            }
+
+            // After all candidates have been observed, check them again within the same budget.
+            // A read-only sweep is not atomic; action-time checks must still reopen the target.
+            var result = ImmutableArray.CreateBuilder<DotnetCleanupFolderEvidence>();
+            foreach (var (source, manifest) in observed)
+            {
+                Checkpoint();
+                try
+                {
+                    var refreshed = ReadWholeDotnetFolder(source);
+                    if (refreshed with { Entries = manifest.Entries } != manifest
+                        || !refreshed.Entries.SequenceEqual(manifest.Entries))
+                        throw new ScanIoException(SkipReason.ObjectChanged);
+                    result.Add(refreshed);
+                }
                 catch (ScanIoException ex) { Record(ex.Reason); }
             }
             Checkpoint();
@@ -235,7 +252,7 @@ internal sealed partial class ScanOperation
     private void RefuseDirectoryBuildOverrides(WindowsNode project)
     {
         for (WindowsNode? ancestor = project; ancestor is not null; ancestor = ancestor.Parent)
-            foreach (var name in new[] { "Directory.Build.props", "Directory.Build.targets", "Directory.Packages.props" })
+            foreach (var name in new[] { "Directory.Build.props", "Directory.Build.targets", "Directory.Build.rsp", "Directory.Packages.props" })
             {
                 Checkpoint();
                 try { using var present = ancestor.Open(name); }
