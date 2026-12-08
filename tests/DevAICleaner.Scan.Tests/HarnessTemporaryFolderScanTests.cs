@@ -88,6 +88,63 @@ public sealed class HarnessTemporaryFolderScanTests : Fixture
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Service().InspectAsync(Temp, Cutoff, cancellationToken: stop.Token));
     }
 
+    [Theory]
+    [InlineData("newer")]
+    [InlineData("edited-at-cutoff")]
+    [InlineData("same-name-replacement")]
+    [InlineData("directory-stream")]
+    public async Task ChangedNestedEntriesAreUnverifiedWithoutWithholdingAnUnchangedSibling(string change)
+    {
+        var target = TempFile(@"changed\deep\old.tmp", Cutoff);
+        TempFile(@"unchanged\deep\old.tmp", Cutoff);
+        var backup = Directory.CreateDirectory(Path.Combine(Root, "backup")).FullName;
+        var scanner = new HarnessTemporaryFolderScan(new ScanProtectionContext(Temp, []), null, () =>
+        {
+            switch (change)
+            {
+                case "newer":
+                    File.SetLastWriteTimeUtc(target, Cutoff.AddSeconds(1).UtcDateTime);
+                    break;
+                case "edited-at-cutoff":
+                    File.AppendAllText(target, "edited in place");
+                    File.SetLastWriteTimeUtc(target, Cutoff.UtcDateTime);
+                    break;
+                case "same-name-replacement":
+                    File.Move(target, Path.Combine(backup, "original.tmp"));
+                    TempFile(@"changed\deep\old.tmp", Cutoff);
+                    break;
+                case "directory-stream":
+                    File.WriteAllText(Path.GetDirectoryName(target)! + ":fixture", "New directory stream.");
+                    break;
+            }
+        });
+
+        var result = await scanner.InspectAsync(Temp, Cutoff);
+
+        Assert.Equal(ScanStatus.Complete, result.Status);
+        var folder = Assert.Single(result.Folders);
+        Assert.Equal(Path.Combine(Temp, "unchanged"), folder.FullPath);
+        Assert.Equal(Cutoff, folder.NewestWriteTimeUtc);
+        Assert.Equal(1, folder.FileCount);
+        Assert.Equal(1, result.UnverifiedFolders);
+    }
+
+    [Fact]
+    public async Task EntryBudgetAlsoCoversRecheckAndWithholdsAlreadyRecheckedFolders()
+    {
+        TempFile(@"first\old.tmp");
+        TempFile(@"second\old.tmp");
+        // Four entries for initial observation, then room for only one tree in the recheck.
+        var scanner = new HarnessTemporaryFolderScan(new ScanProtectionContext(Temp, []),
+            new ScanLimits(6, 10, TimeSpan.FromSeconds(5)));
+
+        var result = await scanner.InspectAsync(Temp, Cutoff);
+
+        Assert.Equal(ScanStatus.Partial, result.Status);
+        Assert.Equal(SkipReason.EntryLimit, result.Reason);
+        Assert.Empty(result.Folders);
+    }
+
     [Fact]
     public async Task LinksAndAlternateStreamsDisqualifyTheWholeTree()
     {
