@@ -17,7 +17,8 @@ namespace DevAICleaner.Desktop;
 public partial class MainWindow : Window
 {
     public MainWindow() : this(new WindowsScanner(), DetectionCatalogStore.ForCurrentUser,
-        testPresenter: null, includeRecycle: true, createApprovedRoots: ApprovedRootRegistry.ForCurrentUser) { }
+        testPresenter: null, includeRecycle: true, createApprovedRoots: ApprovedRootRegistry.ForCurrentUser,
+        includeProjectFolderPermanent: true) { }
 
     internal static MainWindow CreateForPermanentCleanupFixture(ScanProtectionContext fixture,
         Func<DetectionCatalogStore> createStore, Func<CleanupReviewBinding, bool> testPresenter) =>
@@ -31,10 +32,12 @@ public partial class MainWindow : Window
 
     private MainWindow(WindowsScanner scanner, Func<DetectionCatalogStore> createStore,
         Func<CleanupReviewBinding, bool>? testPresenter, bool includeRecycle,
-        Func<ApprovedRootRegistry>? createApprovedRoots = null)
+        Func<ApprovedRootRegistry>? createApprovedRoots = null, bool includeProjectFolderPermanent = false)
         : this(scanner, createStore, source => new InspectionView(source,
             recycle: includeRecycle ? new RecycleCleanupOperation(source) : null,
-            permanentDelete: new PermanentCleanupOperation(source), testPresenter), createApprovedRoots) { }
+            permanentDelete: new PermanentCleanupOperation(source), testPresenter,
+            projectFolders: includeProjectFolderPermanent ? new(source.InspectDotnetCleanupFoldersAsync,
+                new InspectionProjectFolderCleanup(source), source.DeleteProjectFolderPermanentAsync) : null), createApprovedRoots) { }
 
     internal MainWindow(WindowsScanner scanner, Func<DetectionCatalogStore> createStore)
         : this(scanner, createStore, source => new InspectionView(source)) { }

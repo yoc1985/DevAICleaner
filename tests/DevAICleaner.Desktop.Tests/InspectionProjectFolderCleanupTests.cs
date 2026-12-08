@@ -17,24 +17,8 @@ public sealed class InspectionProjectFolderCleanupTests
     [InlineData(true)]
     public async Task ExplicitConfirmationRechecksOwnedFolderAndGit(bool addNotes)
     {
-        var parent = Environment.GetEnvironmentVariable("DEV_AICLEANER_DESKTOP_FIXTURE_PARENT");
-        Assert.True(parent is not null && Path.IsPathFullyQualified(parent)
-            && !string.Equals(Path.GetPathRoot(parent), Path.GetPathRoot(Environment.SystemDirectory), StringComparison.OrdinalIgnoreCase));
-        var root = Directory.CreateDirectory(Path.Combine(parent, Guid.NewGuid().ToString("N"))).FullName;
-        var project = Directory.CreateDirectory(Path.Combine(root, "project")).FullName;
-        var temp = Directory.CreateDirectory(Path.Combine(root, "temp")).FullName;
+        var (_, project, temp) = await CreateOwnedProject(build: false);
         var target = Path.Combine(project, "obj");
-        await RestoreOwnedProject(root, project);
-        var git = Path.Combine(project, ".git");
-        foreach (var name in new[] { "objects/info", "objects/pack", "refs/heads", "info" })
-            Directory.CreateDirectory(Path.Combine(git, name));
-        File.WriteAllText(Path.Combine(git, "config"), "[core]\nrepositoryformatversion = 0\nbare = false\n");
-        File.WriteAllText(Path.Combine(git, "HEAD"), "ref: refs/heads/main\n");
-        var tree = StoreObject("tree", []);
-        File.WriteAllText(Path.Combine(git, "refs", "heads", "main"), StoreObject("commit", Encoding.ASCII.GetBytes(
-            $"tree {tree}\nauthor Fixture <fixture@example.invalid> 1 +0000\ncommitter Fixture <fixture@example.invalid> 1 +0000\n\nOwned fixture\n")) + "\n");
-        byte[] emptyIndex = [.. "DIRC"u8, 0, 0, 0, 2, 0, 0, 0, 0];
-        File.WriteAllBytes(Path.Combine(git, "index"), [.. emptyIndex, .. SHA1.HashData(emptyIndex)]);
 
         var scanner = new WindowsScanner(new ScanProtectionContext(temp, []));
         var preparation = await scanner.PrepareManualAsync(new(CleanMode.AiDev, ManualScopeKind.Folders, [project]));
@@ -65,6 +49,28 @@ public sealed class InspectionProjectFolderCleanupTests
         else
             Assert.Equal("Owned notes.", File.ReadAllText(notes));
         Assert.Equal(addNotes ? 6 : 5, Directory.GetFiles(target).Length);
+    }
+
+    internal static async Task<(string Root, string Project, string Temp)> CreateOwnedProject(bool build)
+    {
+        var parent = Environment.GetEnvironmentVariable("DEV_AICLEANER_DESKTOP_FIXTURE_PARENT");
+        Assert.True(parent is not null && Path.IsPathFullyQualified(parent)
+            && !string.Equals(Path.GetPathRoot(parent), Path.GetPathRoot(Environment.SystemDirectory), StringComparison.OrdinalIgnoreCase));
+        var root = Directory.CreateDirectory(Path.Combine(parent, Guid.NewGuid().ToString("N"))).FullName;
+        var project = Directory.CreateDirectory(Path.Combine(root, "project")).FullName;
+        var temp = Directory.CreateDirectory(Path.Combine(root, "temp")).FullName;
+        var git = Path.Combine(project, ".git");
+        foreach (var name in new[] { "objects/info", "objects/pack", "refs/heads", "info" })
+            Directory.CreateDirectory(Path.Combine(git, name));
+        File.WriteAllText(Path.Combine(git, "config"), "[core]\nrepositoryformatversion = 0\nbare = false\n");
+        File.WriteAllText(Path.Combine(git, "HEAD"), "ref: refs/heads/main\n");
+        var tree = StoreObject("tree", []);
+        File.WriteAllText(Path.Combine(git, "refs", "heads", "main"), StoreObject("commit", Encoding.ASCII.GetBytes(
+            $"tree {tree}\nauthor Fixture <fixture@example.invalid> 1 +0000\ncommitter Fixture <fixture@example.invalid> 1 +0000\n\nOwned fixture\n")) + "\n");
+        byte[] emptyIndex = [.. "DIRC"u8, 0, 0, 0, 2, 0, 0, 0, 0];
+        File.WriteAllBytes(Path.Combine(git, "index"), [.. emptyIndex, .. SHA1.HashData(emptyIndex)]);
+        await GenerateOwnedProject(root, project, build);
+        return (root, project, temp);
 
         string StoreObject(string kind, ReadOnlySpan<byte> payload)
         {
@@ -78,7 +84,7 @@ public sealed class InspectionProjectFolderCleanupTests
         }
     }
 
-    private static async Task RestoreOwnedProject(string root, string project)
+    private static async Task GenerateOwnedProject(string root, string project, bool build)
     {
         var pin = new DirectoryInfo(AppContext.BaseDirectory);
         while (pin is not null && !File.Exists(Path.Combine(pin.FullName, "DevAICleaner.slnx")))
@@ -90,38 +96,47 @@ public sealed class InspectionProjectFolderCleanupTests
         var config = Path.Combine(root, "NuGet.Config");
         var feed = Directory.CreateDirectory(Path.Combine(root, "feed")).FullName;
         File.WriteAllText(config, "<configuration><packageSources><clear /></packageSources><fallbackPackageFolders><clear /></fallbackPackageFolders></configuration>");
-        var start = new ProcessStartInfo(Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") ?? "dotnet.exe")
+        if (build)
+            File.WriteAllText(Path.Combine(project, "Library.cs"), "public static class Library { public static int Value => 42; }");
+        string[] protections = ["--disable-build-servers", "-p:ImportDirectoryBuildProps=false",
+            "-p:ImportDirectoryBuildTargets=false", "-p:ImportDirectoryPackagesProps=false"];
+        await Run(["restore", marker, "--configfile", config, "--source", feed, "--packages",
+            Path.Combine(root, "packages"), "-p:NuGetAudit=false", .. protections]);
+        if (build)
+            await Run(["build", marker, "--configuration", "Debug", "--no-restore", .. protections]);
+
+        async Task Run(string[] args)
         {
-            WorkingDirectory = project, UseShellExecute = false, CreateNoWindow = true,
-            RedirectStandardOutput = true, RedirectStandardError = true
-        };
-        string[] args = ["restore", marker, "--configfile", config, "--source", feed, "--packages",
-            Path.Combine(root, "packages"), "--disable-build-servers", "-p:NuGetAudit=false",
-            "-p:ImportDirectoryBuildProps=false", "-p:ImportDirectoryBuildTargets=false", "-p:ImportDirectoryPackagesProps=false"];
-        foreach (var arg in args)
-            start.ArgumentList.Add(arg);
-        var home = Directory.CreateDirectory(Path.Combine(root, "home")).FullName;
-        foreach (var key in new[] { "HOME", "USERPROFILE", "DOTNET_CLI_HOME", "LOCALAPPDATA", "APPDATA" })
-            start.Environment[key] = home;
-        start.Environment["DOTNET_ADD_GLOBAL_TOOLS_TO_PATH"] = "false";
-        start.Environment["DOTNET_GENERATE_ASPNET_CERTIFICATE"] = "false";
-        start.Environment["DOTNET_CLI_TELEMETRY_OPTOUT"] = "1";
-        start.Environment["DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE"] = "true";
-        using var child = Process.Start(start)!;
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-        var output = child.StandardOutput.ReadToEndAsync(timeout.Token);
-        var errors = child.StandardError.ReadToEndAsync(timeout.Token);
-        try
-        {
-            await child.WaitForExitAsync(timeout.Token);
-            Assert.True(child.ExitCode == 0, $"Offline restore failed: {await output}{await errors}");
-        }
-        finally
-        {
-            if (!child.HasExited)
+            var start = new ProcessStartInfo(Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") ?? "dotnet.exe")
             {
-                child.Kill(entireProcessTree: true);
-                Assert.True(child.WaitForExit(5_000), "Owned fixture dotnet did not stop.");
+                WorkingDirectory = project, UseShellExecute = false, CreateNoWindow = true,
+                RedirectStandardOutput = true, RedirectStandardError = true
+            };
+            foreach (var arg in args)
+                start.ArgumentList.Add(arg);
+            var home = Directory.CreateDirectory(Path.Combine(root, "home")).FullName;
+            foreach (var key in new[] { "HOME", "USERPROFILE", "DOTNET_CLI_HOME", "LOCALAPPDATA", "APPDATA" })
+                start.Environment[key] = home;
+            start.Environment["DOTNET_ADD_GLOBAL_TOOLS_TO_PATH"] = "false";
+            start.Environment["DOTNET_GENERATE_ASPNET_CERTIFICATE"] = "false";
+            start.Environment["DOTNET_CLI_TELEMETRY_OPTOUT"] = "1";
+            start.Environment["DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE"] = "true";
+            using var child = Process.Start(start)!;
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            var output = child.StandardOutput.ReadToEndAsync(timeout.Token);
+            var errors = child.StandardError.ReadToEndAsync(timeout.Token);
+            try
+            {
+                await child.WaitForExitAsync(timeout.Token);
+                Assert.True(child.ExitCode == 0, $"Offline SDK fixture generation failed: {await output}{await errors}");
+            }
+            finally
+            {
+                if (!child.HasExited)
+                {
+                    child.Kill(entireProcessTree: true);
+                    Assert.True(child.WaitForExit(5_000), "Owned fixture dotnet did not stop.");
+                }
             }
         }
     }

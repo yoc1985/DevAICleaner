@@ -54,12 +54,15 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
     internal InspectionViewModel(IInspectionScanner scanner, IInspectionPathActions paths, TimeProvider? clock = null,
         WindowsScanner? manualScanner = null, IManualCleanupOperation? recycle = null,
         IManualCleanupOperation? permanentDelete = null, Func<CleanupReviewBinding, bool>? presentCleanup = null,
-        Func<string, string?>? pickManualFile = null)
+        Func<string, string?>? pickManualFile = null, InspectionProjectFolderServices? projectFolderServices = null,
+        Func<ProjectFolderConfirmation, bool>? presentProjectFolder = null)
     {
         this.scanner = scanner;
         this.paths = paths;
         this.clock = clock ?? TimeProvider.System;
         this.manualScanner = manualScanner;
+        this.projectFolderServices = projectFolderServices;
+        this.presentProjectFolder = presentProjectFolder;
         // A superseded caller can finish after the current operation has started. The VM's
         // generation/owner checks, not the command's last Task, govern publication.
         const AsyncRelayCommandOptions supersedable = AsyncRelayCommandOptions.AllowConcurrentExecutions;
@@ -68,8 +71,8 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
         RemoveManualFileCommand = new(RemoveManualFile, CanRemoveManualFile);
         ClearManualFilesCommand = new(ClearManualFiles, () => !manualPickActive && !ManualFiles.Rows.IsEmpty);
         AnalyzeCommand = new(AnalyzeAsync, CanAnalyze, supersedable);
-        PrepareScopeCommand = new(token => cleanupRun is null ? PrepareScopeAsync(token) : Task.CompletedTask,
-            () => cleanupRun is null && CanPrepareScope(), supersedable);
+        PrepareScopeCommand = new(token => CanStartPreparing() ? PrepareScopeAsync(token) : Task.CompletedTask,
+            CanStartPreparing, supersedable);
         ReviewFolderCommand = new(ReviewDiagnosticFolderAsync, CanReviewFolder);
         SimulateCommand = new(SimulateAsync, CanSimulate, supersedable);
         OpenFolderCommand = new(OpenFolderAsync, CanOpenFolder, supersedable);
@@ -90,7 +93,13 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
                 PermanentDeleteCommand = new(() => RunCleanupAsync(CleanupAction.PermanentDelete, permanentDelete), CanReviewCleanup);
         }
         StopCleanupCommand = new(StopCleanup, () => CanStopCleanup);
+        ReviewProjectFolderPermanentCommand = new(ReviewProjectFolderPermanentAsync, CanReviewProjectFolderPermanent);
+        StopProjectFolderCommand = new(RevokeProjectFolderAction, () => IsProjectFolderActionRunning);
+        AnalyzeCommand.CanExecuteChanged += (_, _) => ReviewProjectFolderPermanentCommand.NotifyCanExecuteChanged();
+        OpenFolderCommand.CanExecuteChanged += (_, _) => ReviewProjectFolderPermanentCommand.NotifyCanExecuteChanged();
     }
+
+    private bool CanStartPreparing() => ActiveProjectFolder is null && cleanupRun is null && CanPrepareScope();
 
     public AsyncRelayCommand AnalyzeCommand { get; }
     public RelayCommand CancelScanCommand { get; }
@@ -277,7 +286,8 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
     private bool CanOwnFolderDiagnosis(FolderDiagnosisOwner owner) =>
         !disposed && Mode == CleanMode.AiDev && IsFolderScope && owner.Generation == generation &&
         PreferencesReady && ReferenceEquals(preferences?.Snapshot, owner.Preferences) &&
-        ReferenceEquals(savedScope, owner.Source) && !cancelRequested && !owner.ScanToken.IsCancellationRequested;
+        ReferenceEquals(savedScope, owner.Source) &&
+        (!owner.ScanToken.CanBeCanceled || !cancelRequested && !owner.ScanToken.IsCancellationRequested);
 
     public SimulationPreview? Preview
     {
@@ -410,7 +420,7 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
             NotifySelection();
     }
 
-    private bool CanAnalyze() => !disposed && PreferencesReady && !IsScanning && cleanupRun is null &&
+    private bool CanAnalyze() => !disposed && PreferencesReady && !IsScanning && cleanupRun is null && ActiveProjectFolder is null &&
         (manualScanner is null ? !Roots.IsEmpty : prepared?.Plan is not null);
 
     private async Task AnalyzeAsync(CancellationToken token)
@@ -445,6 +455,7 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
         var pump = PumpProgressAsync(current, mailbox, stopProgress.Token);
         ManualFileObservation? offer = null;
         FolderDiagnosisOwner? projectFolder = null;
+        ImmutableArray<DotnetCleanupFolderEvidence> exactFindings = [];
         CancellationTokenSource? savedGeneration = null;
         try
         {
@@ -547,6 +558,22 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
                     NotifyDiagnostics(current);
                 }
             }
+
+            // The complete legacy result is already published; a stopped or failed
+            // supplemental pass cannot turn it into a partial file report.
+            if (complete && CanFindProjectFolders() && projectFolder is { } folderOwner &&
+                CanOwnFolderDiagnosis(folderOwner) && projectFolderServices is not null &&
+                preparation is { Status: ScanStatus.Complete, Roots: [{ Omission: null, SearchPath: { } project }] } &&
+                ReferenceEquals(completePlan, plan) && plan is not null)
+            {
+                if (ReferenceEquals(folderDiagnosisOwner, folderOwner))
+                    folderDiagnosisOwner = folderOwner with { ScanToken = default };
+                exactFindings = await FindProjectFoldersAsync(plan, project, token);
+                if (current == generation && token.IsCancellationRequested)
+                    StatusText = "Análisis completo. Se canceló la búsqueda adicional de carpetas completas.";
+                if (!exactFindings.IsEmpty && CanFindProjectFolders() && !await CheckPreferencesAsync(token))
+                    exactFindings = [];
+            }
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
@@ -581,6 +608,25 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
                     NotifySelection();
                 }
                 await pump;
+                if (!exactFindings.IsEmpty && CanFindProjectFolders() && ReferenceEquals(completePlan, plan) &&
+                    projectFolder is { } owner && CanOwnFolderDiagnosis(owner))
+                {
+                    publishingProjectFolders = token;
+                    try
+                    {
+                        SetProjectFolders(exactFindings);
+                        if (current == generation && !CanOwnFolderDiagnosis(owner))
+                        {
+                            RevokeProjectFolderAction();
+                            SetProjectFolders([]);
+                        }
+                    }
+                    finally
+                    {
+                        if (current == generation)
+                            publishingProjectFolders = default;
+                    }
+                }
                 if (current == generation && folderReviewOffer is not null)
                 {
                     settledDiagnosisGeneration = current;
@@ -613,6 +659,9 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
                 }
             }
         }
+
+        bool CanFindProjectFolders() => current == generation && !cancelRequested && !token.IsCancellationRequested &&
+            Roots.Length == 1 && savedScope is null && preferences?.Snapshot is not null;
     }
 
     private void CancelScan()
@@ -932,7 +981,7 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
 
     private void InvalidateFolder()
     {
-        if (folderRun is null)
+        if (folderRun is null || ActiveProjectFolder is not null)
             return;
         folderRun = null;
         OpenFolderCommand.Cancel();
@@ -972,6 +1021,7 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
     private bool ResetScope(string? status)
     {
         var current = ++generation;
+        RevokeProjectFolderAction();
         InvalidateManualScope();
         if (current != generation)
             return false;
@@ -1012,6 +1062,11 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
     private void ClearSnapshot()
     {
         var current = generation;
+        RevokeProjectFolderAction();
+        publishingProjectFolders = default;
+        SetProjectFolders([]);
+        if (current != generation)
+            return;
         InvalidateManualFiles();
         if (current != generation)
             return;

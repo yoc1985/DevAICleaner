@@ -1,16 +1,18 @@
 using DevAICleaner.Desktop.Cleanup;
+using DevAICleaner.Windows.RuleEditing;
 using DevAICleaner.Windows.Scanning;
 
 namespace DevAICleaner.Desktop.Workflow;
 
 // The local owner retires this lifetime on any change of selection, scope, scan or preferences.
 internal sealed record ProjectFolderReviewSelection(ManualScanPlan Plan, DotnetCleanupFolderEvidence Finding,
-    CancellationToken Lifetime);
+    CancellationToken Lifetime, CatalogSnapshot? Preferences = null);
 
 internal sealed record ProjectFolderConfirmation(string FullPath, string ActionText, string WholeFolderText, string GitNotice);
 
 // Compared state only. It retains no handles and cannot replace a final checked native handoff.
-internal sealed record ValidatedProjectFolderRequest(CleanupAction Action, ManualScanPlan Plan, ProjectFolderSnapshot Snapshot);
+internal sealed record ValidatedProjectFolderRequest(CleanupAction Action, ManualScanPlan Plan, ProjectFolderSnapshot Snapshot,
+    long Started);
 
 internal sealed class InspectionProjectFolderCleanup
 {
@@ -55,7 +57,9 @@ internal sealed class InspectionProjectFolderCleanup
             var snapshot = await observe(selection.Plan, selection.Finding, linked.Token);
             lock (gate)
             {
-                if (snapshot is null || !IsCurrent(captured, started, linked.Token))
+                if (snapshot is null || !selection.Finding.Matches(snapshot.Tree) ||
+                    selection.Preferences is { } expected && !expected.IsSameRevision(snapshot.Catalog) ||
+                    !IsCurrent(captured, started, linked.Token))
                     return null;
                 var presentation = new ProjectFolderConfirmation(snapshot.Tree.FullPath,
                     action == CleanupAction.Recycle ? "Mover a la Papelera" : "Eliminar permanentemente",
@@ -102,10 +106,13 @@ internal sealed class InspectionProjectFolderCleanup
             var fresh = await observe(offer.Selection.Plan, offer.Selection.Finding, linked.Token);
             lock (gate)
                 return fresh is not null && offer.Snapshot.Matches(fresh) && IsCurrent(captured, offer.Started, linked.Token)
-                    ? new(offer.Action, offer.Selection.Plan, fresh) : null;
+                    ? new(offer.Action, offer.Selection.Plan, fresh, offer.Started) : null;
         }
         finally { Release(); }
     }
+
+    internal bool IsUnexpired(ValidatedProjectFolderRequest request) =>
+        clock.GetElapsedTime(request.Started) < ReviewLifetime;
 
     internal void Revoke()
     {
