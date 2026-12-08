@@ -9,6 +9,7 @@ namespace DevAICleaner.Windows.Scanning;
 // its config, evaluates ignore rules, or treats index nonmembership as proof against HEAD.
 internal sealed class LocalGitIndex : IDisposable
 {
+    internal const int MaximumBytes = 2 * 1024 * 1024;
     private static readonly UTF8Encoding Utf8 = new(false, true);
     private readonly WindowsNode gitDirectory;
     private readonly WindowsNode index;
@@ -37,7 +38,7 @@ internal sealed class LocalGitIndex : IDisposable
         var index = gitDirectory.Open("index");
         try
         {
-            var bytes = index.ReadStableBytes(2 * 1024 * 1024, checkpoint);
+            var bytes = index.ReadStableBytes(MaximumBytes, checkpoint);
             var (registered, links) = Parse(bytes, checkpoint);
             return new(root, gitDirectory, index, registered, links);
         }
@@ -60,7 +61,20 @@ internal sealed class LocalGitIndex : IDisposable
             throw new ScanIoException(SkipReason.GitUnverified);
     }
 
-    private static (HashSet<string>, HashSet<string>) Parse(ReadOnlySpan<byte> bytes, Action checkpoint)
+    // Keep the existing consumers' interpretation unchanged. The folder probe additionally
+    // rejects ambiguous Windows paths/stages before interpreting the same index entries.
+    internal static void VisitFolderPaths(ReadOnlySpan<byte> bytes, Action checkpoint, Action<string> visit)
+    {
+        var (paths, _) = Parse(bytes, checkpoint, requireUnambiguous: true);
+        foreach (var path in paths)
+        {
+            checkpoint();
+            visit(path);
+        }
+    }
+
+    private static (HashSet<string>, HashSet<string>) Parse(ReadOnlySpan<byte> bytes, Action checkpoint,
+        bool requireUnambiguous = false)
     {
         static ScanIoException Unknown() => new(SkipReason.GitUnverified);
         if (bytes.Length < 32)
@@ -75,8 +89,12 @@ internal sealed class LocalGitIndex : IDisposable
 
         var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var links = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var prefixes = requireUnambiguous
+            ? new Dictionary<string, (string Spelling, bool Directory)>(StringComparer.OrdinalIgnoreCase)
+            : null;
         var offset = 12;
         ReadOnlySpan<byte> previous = [];
+        var previousStage = 0;
         for (var i = 0u; i < count; i++)
         {
             checkpoint();
@@ -102,9 +120,9 @@ internal sealed class LocalGitIndex : IDisposable
             if (entrySize > entry.Length || entry[(nameStart + length)..entrySize].ContainsAnyExcept((byte)0))
                 throw Unknown();
             var name = entry.Slice(nameStart, length);
-            if (previous.SequenceCompareTo(name) > 0)
+            var order = previous.SequenceCompareTo(name);
+            if (order > 0)
                 throw Unknown();
-            previous = name;
 
             string path;
             try { path = Utf8.GetString(name); }
@@ -112,12 +130,35 @@ internal sealed class LocalGitIndex : IDisposable
             if (!ScanPath.TryParse(@"X:\" + path.Replace('/', '\\'), false, out var parsed)
                 || path.Contains('\\') || path.EndsWith('/') || parsed.Parts.Any(ProtectionPolicy.IsGit))
                 throw Unknown();
+            if (prefixes is not null)
+            {
+                var stage = (flags >> 12) & 3;
+                if (!entry.Slice(40, 20).ContainsAnyExcept((byte)0)
+                    || order == 0 && (previousStage == 0 || stage <= previousStage))
+                    throw Unknown();
+                previousStage = stage;
+                var end = 0;
+                foreach (var part in parsed.Parts)
+                {
+                    checkpoint();
+                    if (!ProjectFolderGitEvidence.ConventionalName(part))
+                        throw Unknown();
+                    end += part.Length;
+                    var spelling = path[..end];
+                    var value = (spelling, end < path.Length);
+                    if ((!prefixes.TryAdd(spelling, value) && prefixes[spelling] != value) || prefixes.Count > 32_768)
+                        throw Unknown();
+                    end++;
+                }
+            }
+            previous = name;
             paths.Add(path);
             if (mode == 0xE000)
                 links.Add(path);
             offset += entrySize;
         }
 
+        var knownExtensions = 0;
         while (offset != data.Length)
         {
             checkpoint();
@@ -126,6 +167,15 @@ internal sealed class LocalGitIndex : IDisposable
             var size = BinaryPrimitives.ReadUInt32BigEndian(data[(offset + 4)..]);
             if (size > data.Length - offset - 8)
                 throw Unknown();
+            if (requireUnambiguous)
+            {
+                // Cache-tree and resolve-undo are optional and do not supply current paths.
+                var signature = data.Slice(offset, 4);
+                var flag = signature.SequenceEqual("TREE"u8) ? 1 : signature.SequenceEqual("REUC"u8) ? 2 : 0;
+                if (flag == 0 || (knownExtensions & flag) != 0)
+                    throw Unknown();
+                knownExtensions |= flag;
+            }
             offset += 8 + (int)size;
         }
 
