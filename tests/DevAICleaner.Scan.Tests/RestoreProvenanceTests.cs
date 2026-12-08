@@ -9,7 +9,7 @@ using DevAICleaner.Windows.Scanning;
 
 namespace DevAICleaner.Scan.Tests;
 
-public sealed class RestoreProvenanceTests : Fixture
+public sealed partial class RestoreProvenanceTests : Fixture
 {
     private const string AssetsName = "project.assets.json";
     private static readonly string[] NoDirectoryImports =

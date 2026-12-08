@@ -249,7 +249,7 @@ internal sealed partial class ScanOperation
             && element.EnumerateObject().Count() == names.Length && names.All(name => element.TryGetProperty(name, out _));
     }
 
-    private bool MatchesBuildAssembly(byte[] dll, byte[] pdb, string assembly, string pdbName)
+    private bool MatchesBuildAssembly(byte[] dll, byte[] pdb, string assembly, string pdbName, string? expectedPdbPath = null)
     {
         try
         {
@@ -283,6 +283,7 @@ internal sealed partial class ScanOperation
             var codeView = pe.ReadCodeViewDebugDirectoryData(codeViewEntry);
             var checksum = pe.ReadPdbChecksumDebugDirectoryData(debug.Single(entry => entry.Type == DebugDirectoryEntryType.PdbChecksum));
             if (!codeViewEntry.IsPortableCodeView || codeView.Age != 1 || Path.GetFileName(codeView.Path) != pdbName
+                || expectedPdbPath is not null && !string.Equals(codeView.Path, expectedPdbPath, StringComparison.OrdinalIgnoreCase)
                 || checksum.AlgorithmName != "SHA256")
                 return false;
             using var symbols = MetadataReaderProvider.FromPortablePdbStream(new MemoryStream(pdb, writable: false));
