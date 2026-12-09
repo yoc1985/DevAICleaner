@@ -55,6 +55,111 @@ public sealed class ScanScopeTests : Fixture
     }
 
     [Fact]
+    public async Task PrivateEvidenceUsesTheRootThatActuallyTraversedTheCandidate()
+    {
+        var path = TempFile(@"parent\child\candidate.tmp");
+        var child = Path.GetDirectoryName(path)!;
+        var parent = Path.GetDirectoryName(child)!;
+        var scanner = ScopedScanner();
+        using var scope = Bound(await scanner.BindScopeAsync([Selection(child), Selection(parent)]));
+
+        var alone = await scanner.ScanScopedWithEvidenceAsync(scope, CleanMode.General, [0]);
+        var childProof = Assert.Single(alone.Evidence);
+        Assert.Same(Assert.Single(Assert.IsType<ScanResult>(alone.Result.Scan).Items), childProof.Item);
+        Assert.Equal(path, childProof.Item.FullPath);
+
+        var nested = await scanner.ScanScopedWithEvidenceAsync(scope, CleanMode.General, [0, 1]);
+        Assert.Equal(ScanScopeStatus.Success, nested.Result.Status);
+        var scan = Assert.IsType<ScanResult>(nested.Result.Scan);
+        Assert.Equal(ScanStatus.Complete, scan.Status);
+        var parentProof = Assert.Single(nested.Evidence);
+        Assert.Same(Assert.Single(scan.Items), parentProof.Item);
+        Assert.Equal(childProof.Item.Identity, parentProof.Item.Identity);
+        Assert.NotSame(childProof.Root, parentProof.Root);
+        Assert.Same(parentProof.Root,
+            Assert.Single((await scanner.ScanScopedWithEvidenceAsync(scope, CleanMode.General, [1])).Evidence).Root);
+        Assert.True(scanner.ScopeIssuedEvidenceRoot(scope, parentProof.Root));
+
+        using var rebound = Bound(await scanner.BindScopeAsync([Selection(parent)]));
+        var fresh = Assert.Single((await scanner.ScanScopedWithEvidenceAsync(rebound, CleanMode.General, [0])).Evidence);
+        Assert.NotSame(parentProof.Root, fresh.Root);
+        Assert.False(scanner.ScopeIssuedEvidenceRoot(rebound, parentProof.Root));
+        Assert.False(ScopedScanner().ScopeIssuedEvidenceRoot(scope, parentProof.Root));
+
+        var legacy = await scanner.ScanScopedAsync(scope, CleanMode.General, [0, 1]);
+        Assert.Equal(nested.Result.Status, legacy.Status);
+        Assert.Equal(new[] { "Scan", "Status" }, typeof(ScopedScanResult).GetProperties().Select(p => p.Name).Order().ToArray());
+        Assert.Equal(scan.Items.Select(item => (item.FullPath, item.Identity, item.RecyclingAvailable)),
+            Assert.IsType<ScanResult>(legacy.Scan).Items.Select(item => (item.FullPath, item.Identity, item.RecyclingAvailable)));
+        var alias = await scanner.BindScopeAsync([Selection(parent), Selection(parent + @"\")]);
+        Assert.Equal(ScanScopeStatus.Refused, alias.Status);
+        Assert.Null(alias.Scope);
+    }
+
+    [Fact]
+    public async Task PrivateEvidenceIsWithheldForIncompleteAndRetiredScopes()
+    {
+        var first = TempFile(@"target\first.tmp");
+        TempFile(@"target\second.tmp");
+        var scanner = ScopedScanner();
+        using var scope = Bound(await scanner.BindScopeAsync([Selection(Path.GetDirectoryName(first)!)]));
+
+        var partial = await scanner.ScanScopedWithEvidenceAsync(scope, CleanMode.General, [0],
+            limits: new ScanLimits(1, 10, TimeSpan.FromSeconds(10)));
+        Assert.Equal(ScanScopeStatus.Success, partial.Result.Status);
+        var scan = Assert.IsType<ScanResult>(partial.Result.Scan);
+        Assert.Equal(ScanStatus.Partial, scan.Status);
+        Assert.Single(scan.Items);
+        Assert.Empty(partial.Evidence);
+
+        var complete = await scanner.ScanScopedWithEvidenceAsync(scope, CleanMode.General, [0]);
+        Assert.Equal(2, complete.Evidence.Length);
+        var firstKey = complete.Evidence[0].Root;
+        using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
+        var cancelled = await scanner.ScanScopedWithEvidenceAsync(scope, CleanMode.General, [0],
+            cancellationToken: cancellation.Token);
+        Assert.Equal(ScanScopeStatus.Cancelled, cancelled.Result.Status);
+        Assert.Null(cancelled.Result.Scan);
+        Assert.Empty(cancelled.Evidence);
+        scope.Dispose();
+        Assert.False(scanner.ScopeIssuedEvidenceRoot(scope, firstKey));
+        var retired = await scanner.ScanScopedWithEvidenceAsync(scope, CleanMode.General, [0]);
+        Assert.Equal(ScanScopeStatus.Stale, retired.Result.Status);
+        Assert.Null(retired.Result.Scan);
+        Assert.Empty(retired.Evidence);
+    }
+
+    [Fact]
+    public async Task PrivateEvidenceDoesNotReconstructAnObservationByPath()
+    {
+        var original = TempFile(@"target\original.tmp");
+        var replacement = TempFile(@"other\replacement.tmp");
+        var moved = Path.Combine(Root, "retained-original.tmp");
+        var directory = Path.GetDirectoryName(original)!;
+        var scanner = ScopedScanner();
+        using var scope = Bound(await scanner.BindScopeAsync([Selection(directory)]));
+        var first = await scanner.ScanScopedWithEvidenceAsync(scope, CleanMode.General, [0]);
+        var historical = Assert.Single(first.Evidence);
+        var identity = historical.Item.Identity;
+
+        scope.Dispose();
+        // The original scan is over and its scope is retired before replacing either synthetic file.
+        File.Move(original, moved);
+        File.Move(replacement, original);
+        using var rebound = Bound(await scanner.BindScopeAsync([Selection(directory)]));
+        var latest = await scanner.ScanScopedWithEvidenceAsync(rebound, CleanMode.General, [0]);
+        var current = Assert.Single(latest.Evidence);
+        Assert.Equal(historical.Item.FullPath, current.Item.FullPath);
+        Assert.NotEqual(identity, current.Item.Identity);
+        Assert.Equal(identity, historical.Item.Identity);
+        Assert.Same(Assert.Single(Assert.IsType<ScanResult>(first.Result.Scan).Items), historical.Item);
+        Assert.False(scanner.ScopeIssuedEvidenceRoot(rebound, historical.Root));
+        Assert.True(File.Exists(moved));
+        Assert.True(File.Exists(original));
+    }
+
+    [Fact]
     public async Task ARejectedMultiRootBindDoesNotEnterAnyRootOrLeaveAHandlePinned()
     {
         var allowed = Path.GetDirectoryName(TempFile(@"allowed\first.tmp"))!;
@@ -179,8 +284,10 @@ public sealed class ScanScopeTests : Fixture
         Assert.Null(scan.Scan);
     }
 
-    [Fact]
-    public async Task PolicyChangeAfterObservationsSuppressesTheWholeResult()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PolicyChangeAfterObservationsSuppressesTheWholeResult(bool privateEvidence)
     {
         var path = Path.Combine(Root, "policy.json");
         var candidate = TempFile("old.tmp");
@@ -195,13 +302,16 @@ public sealed class ScanScopeTests : Fixture
             }
         }));
         using var scope = Bound(await scanner.BindScopeAsync([Selection(Temp)]));
-        var scan = await scanner.ScanScopedAsync(scope, CleanMode.General, [0],
-            progress: new InlineProgress(progress.Add));
+        var updates = new InlineProgress(progress.Add);
+        var outcome = privateEvidence
+            ? await scanner.ScanScopedWithEvidenceAsync(scope, CleanMode.General, [0], progress: updates)
+            : new ScopedScanEvidenceResult(await scanner.ScanScopedAsync(scope, CleanMode.General, [0], progress: updates), []);
         Assert.True(reachedEnd);
         Assert.Contains(progress, update => update.EntriesVisited > 0);
         Assert.All(progress, update => Assert.Equal(0, update.CandidatesFound));
-        Assert.Equal(ScanScopeStatus.Stale, scan.Status);
-        Assert.Null(scan.Scan);
+        Assert.Equal(ScanScopeStatus.Stale, outcome.Result.Status);
+        Assert.Null(outcome.Result.Scan);
+        Assert.Empty(outcome.Evidence);
     }
 
     [Fact]

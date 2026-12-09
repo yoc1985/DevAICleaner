@@ -20,6 +20,12 @@ public enum ScanScopeStatus
 public readonly record struct ScanScopeBindResult(ScanScopeStatus Status, WindowsScanScope? Scope);
 public readonly record struct ScopedScanResult(ScanScopeStatus Status, ScanResult? Scan);
 
+// Reference identity only. It never keeps the binding, scanner, or a native handle alive.
+internal sealed class ScopedRootKey;
+internal sealed record ScopedCandidateEvidence(ScopedRootKey Root, CleanItem Item);
+internal readonly record struct ScopedScanEvidenceResult(ScopedScanResult Result,
+    ImmutableArray<ScopedCandidateEvidence> Evidence);
+
 /// <summary>
 /// Opaque, in-process read authority issued by one WindowsScanner. Never serialize it.
 /// The host must dispose it on retirement (including expiry); disposal is idempotent.
@@ -113,7 +119,12 @@ public sealed partial class WindowsScanner
     /// </summary>
     public Task<ScopedScanResult> ScanScopedAsync(WindowsScanScope scope, CleanMode mode,
         IReadOnlyList<int> rootIndices, ScanSettings? sessionSettings = null, ScanLimits? limits = null,
-        CancellationToken cancellationToken = default, IProgress<ScanProgress>? progress = null)
+        CancellationToken cancellationToken = default, IProgress<ScanProgress>? progress = null) =>
+        ScanScopedCoreAsync(scope, mode, rootIndices, sessionSettings, limits, cancellationToken, progress, null);
+
+    private Task<ScopedScanResult> ScanScopedCoreAsync(WindowsScanScope scope, CleanMode mode,
+        IReadOnlyList<int> rootIndices, ScanSettings? sessionSettings, ScanLimits? limits,
+        CancellationToken cancellationToken, IProgress<ScanProgress>? progress, ScopeEvidenceCapture? capture)
     {
         ArgumentNullException.ThrowIfNull(scope);
         ArgumentNullException.ThrowIfNull(rootIndices);
@@ -142,21 +153,55 @@ public sealed partial class WindowsScanner
         {
             var policy = CheckScope(bound, sessionSettings, wait);
             var traversal = new ScopedTraversal(policy, bound.RequireCurrent,
-                (path, opened) => MatchRoot(bound, selected[path.Value], opened, wait, scopeProbe?.TraversalIdentity),
+                (path, opened) =>
+                {
+                    var root = selected[path.Value];
+                    MatchRoot(bound, root, opened, wait, scopeProbe?.TraversalIdentity);
+                    return capture is null ? null : root.EvidenceKey;
+                },
                 () =>
                 {
                     Checkpoint(wait, bound);
                     scopeProbe?.Observe(ScopeReadStage.BeforeTraversal);
                 }, () => scopeProbe?.Observe(ScopeReadStage.BeforeEntryOpen));
-            var scan = new ScanOperation(request, context, clock, wait.IsStopped, wait, traversal).Run();
+            var operation = new ScanOperation(request, context, clock, wait.IsStopped, wait, traversal);
+            var scan = operation.Run();
             if (scan.Status == ScanStatus.Cancelled)
                 return new ScopedScanResult(ScanScopeStatus.Cancelled, null);
             if (scan.Omissions.ContainsKey(SkipReason.ElapsedLimit))
                 return new ScopedScanResult(ScanScopeStatus.TimeBudgetExceeded, null);
             scopeProbe?.Observe(ScopeReadStage.BeforePublicationCheck);
             CheckScope(bound, sessionSettings, wait);
+            if (capture is not null && scan.Status == ScanStatus.Complete)
+            {
+                var accepted = operation.ScopedEvidence;
+                if (accepted.Length == scan.Items.Length)
+                    capture.Items = accepted;
+            }
             return new ScopedScanResult(ScanScopeStatus.Success, scan);
         }, new ScopedScanResult(ScanScopeStatus.Stale, null)), stop => new(ScopeStop(stop), null));
+    }
+
+    internal async Task<ScopedScanEvidenceResult> ScanScopedWithEvidenceAsync(WindowsScanScope scope, CleanMode mode,
+        IReadOnlyList<int> rootIndices, ScanSettings? sessionSettings = null, ScanLimits? limits = null,
+        CancellationToken cancellationToken = default, IProgress<ScanProgress>? progress = null)
+    {
+        var capture = new ScopeEvidenceCapture();
+        var result = await ScanScopedCoreAsync(scope, mode, rootIndices, sessionSettings, limits, cancellationToken,
+            progress, capture).ConfigureAwait(false);
+        // The native read may finish after the caller was stopped. Never expose a late capture.
+        return new(result, result is { Status: ScanScopeStatus.Success, Scan.Status: ScanStatus.Complete }
+            ? capture.Items : []);
+    }
+
+    // Recognition is not a new scope validation, proof of ancestry, or authorization to mutate.
+    internal bool ScopeIssuedEvidenceRoot(WindowsScanScope scope, ScopedRootKey key) =>
+        Owns(scope, out var bound) && bound.IsCurrent
+        && bound.Roots.Any(root => ReferenceEquals(root.EvidenceKey, key));
+
+    private sealed class ScopeEvidenceCapture
+    {
+        internal ImmutableArray<ScopedCandidateEvidence> Items = [];
     }
 
     private ScanScopeBindResult Bind(ImmutableArray<(ScanPath Path, ImmutableArray<CleanMode> Modes)> selections,
@@ -288,7 +333,10 @@ public sealed partial class WindowsScanner
         _ => ScanScopeStatus.TimeBudgetExceeded
     };
 
-    private sealed record BoundRoot(ScanPath Path, ImmutableArray<CleanMode> Modes, WindowsNode Anchor);
+    private sealed record BoundRoot(ScanPath Path, ImmutableArray<CleanMode> Modes, WindowsNode Anchor)
+    {
+        internal ScopedRootKey EvidenceKey { get; } = new();
+    }
 
     private sealed class BoundScope(WindowsScanner owner, EffectiveScanPolicy policy, ImmutableArray<BoundRoot> roots,
         long issued)
@@ -300,10 +348,11 @@ public sealed partial class WindowsScanner
         internal EffectiveScanPolicy Policy { get; } = policy;
         internal ImmutableArray<BoundRoot> Roots { get; } = roots;
         internal bool IsDisposed => Volatile.Read(ref disposed) != 0;
+        internal bool IsCurrent => !IsDisposed && Owner.clock.GetElapsedTime(issued) < ScopeLifetime;
 
         internal void RequireCurrent()
         {
-            if (IsDisposed || Owner.clock.GetElapsedTime(issued) >= ScopeLifetime)
+            if (!IsCurrent)
                 throw new ScopeStaleException();
         }
 

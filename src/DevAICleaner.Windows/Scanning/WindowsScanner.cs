@@ -211,14 +211,16 @@ public sealed partial class WindowsScanner : IReadOnlyScanner
     }
 }
 
-internal sealed record ScopedTraversal(EffectiveScanPolicy Policy, Action RequireCurrent, Action<ScanPath, WindowsNode> VerifyRoot,
-    Action BeforeTraversal, Action BeforeEntryOpen);
+internal sealed record ScopedTraversal(EffectiveScanPolicy Policy, Action RequireCurrent,
+    Func<ScanPath, WindowsNode, ScopedRootKey?> VerifyRoot, Action BeforeTraversal, Action BeforeEntryOpen);
 
 internal sealed partial class ScanOperation(ScanRequest request, ScanProtectionContext? context, TimeProvider clock,
     Func<bool> isStopped, IProgress<ScanProgress> progress, ScopedTraversal? scoped = null, ManualTraversal? manual = null)
 {
     private readonly long started = clock.GetTimestamp();
     private readonly List<CleanItem> items = [];
+    private List<ScopedCandidateEvidence>? scopedEvidence;
+    private ScopedRootKey? activeScopedRoot;
     private readonly List<ProjectFolderEvidence> projectFolders = [];
     private readonly Dictionary<SkipReason, int> omissions = [];
     private readonly HashSet<FileIdentity> published = [];
@@ -238,6 +240,9 @@ internal sealed partial class ScanOperation(ScanRequest request, ScanProtectionC
 
     internal ImmutableArray<ProjectFolderObservation> ProjectFolders =>
         status is ScanStatus.Complete or ScanStatus.Partial ? [.. projectFolders.Select(evidence => evidence.Observation)] : [];
+
+    internal ImmutableArray<ScopedCandidateEvidence> ScopedEvidence =>
+        scopedEvidence is { } accepted ? [.. accepted] : [];
 
     internal ScanResult Run()
     {
@@ -439,6 +444,10 @@ internal sealed partial class ScanOperation(ScanRequest request, ScanProtectionC
             Record(ex.Reason);
             return false;
         }
+        finally
+        {
+            activeScopedRoot = null;
+        }
     }
 
     private readonly record struct ManualSegment(ManualSearchRoot Root, int Start, int Count, int FolderStart, int FolderCount);
@@ -499,7 +508,7 @@ internal sealed partial class ScanOperation(ScanRequest request, ScanProtectionC
         try
         {
             chain = environment.OpenRoot(path, protection, [request.Mode]);
-            scoped?.VerifyRoot(path, chain.Leaf);
+            activeScopedRoot = scoped?.VerifyRoot(path, chain.Leaf);
             return chain;
         }
         catch (ScanIoException) when (scoped is not null)
@@ -719,8 +728,11 @@ internal sealed partial class ScanOperation(ScanRequest request, ScanProtectionC
         candidatesAccepted++;
         published.Add(node.Identity);
         var size = node.Directory ? 0 : node.Initial.Size;
-        items.Add(new(node.FullPath, observedRule ?? rule, kind, node.Identity, size,
-            node.Initial.LastWriteUtc, snapshot, inspectionReason, node.Directory));
+        var item = new CleanItem(node.FullPath, observedRule ?? rule, kind, node.Identity, size,
+            node.Initial.LastWriteUtc, snapshot, inspectionReason, node.Directory);
+        items.Add(item);
+        if (activeScopedRoot is { } root)
+            (scopedEvidence ??= []).Add(new(root, item));
         bytes = size > long.MaxValue - bytes ? long.MaxValue : bytes + size;
         if (scoped is null)
             ReportProgress(ProgressSnapshot());
