@@ -22,14 +22,15 @@ internal sealed partial class AgentAccessService
             Volatile.Write(ref visited, Math.Clamp(value.EntriesVisited, 0, Limits.VisitedEntries));
     }
 
-    private sealed record Observation(Candidate Public, AgentItem Local);
+    private sealed record Observation(Candidate Public, AgentItem Local, AgentCandidateProvenance? Provenance);
 
     private sealed class Retained(OpaqueId id, long completed, ScanState state, int visited, int omitted,
-        ImmutableArray<Observation> items)
+        ImmutableArray<Observation> items, IDisposable? evidenceBinding)
     {
         internal readonly Scan Summary = new(id, state, visited, items.Length, omitted);
         internal readonly long Completed = completed;
         internal readonly ImmutableArray<Observation> Items = items;
+        internal readonly IDisposable? EvidenceBinding = evidenceBinding;
         internal readonly Dictionary<OpaqueId, Observation> ById = items.ToDictionary(i => i.Public.Id);
         internal readonly HashSet<OpaqueId> Submitted = [];
         internal readonly Dictionary<OpaqueId, int> Cursors = [];
@@ -213,6 +214,7 @@ internal sealed partial class AgentAccessService
                 var visited = 0;
                 var omitted = 0;
                 ImmutableArray<Observation> items = [];
+                IDisposable? evidenceBinding = null;
                 if (!elapsed && !job.CancelRequested && data is { Status: ScanScopeStatus.Success } &&
                     state is ScanState.Complete or ScanState.Partial)
                 {
@@ -220,12 +222,16 @@ internal sealed partial class AgentAccessService
                     var itemLimit = Math.Min(visited, Limits.Candidates);
                     if (data.Items.Length > itemLimit || data.Visited != visited)
                         state = ScanState.Partial;
+                    var evidence = state == ScanState.Complete ? MatchHistoricalEvidence(a.Scope, data) : null;
+                    if (evidence is not null)
+                        evidenceBinding = a.Scope;
                     items = [.. data.Items.Take(itemLimit).Select(i => new Observation(
-                        new(NewId(), Math.Max(0, i.EstimatedBytes), i.Risk, i.Rule, i.Reason, false), i))];
+                        new(NewId(), Math.Max(0, i.EstimatedBytes), i.Risk, i.Rule, i.Reason, false), i,
+                        evidence?.GetValueOrDefault(i)))];
                     omitted = Math.Clamp(data.Omitted, 0, visited - items.Length);
                 }
                 if (clock.GetElapsedTime(returnedAt) < Limits.ResultLifetime)
-                    a.Result = new(job.Id, returnedAt, state, visited, omitted, items);
+                    a.Result = new(job.Id, returnedAt, state, visited, omitted, items, evidenceBinding);
                 Record(state switch
                 {
                     ScanState.Complete => AccessEvent.ScanComplete,
@@ -244,6 +250,40 @@ internal sealed partial class AgentAccessService
                 await callbacks.ConfigureAwait(false);
             job.Stop.Dispose();
         }
+    }
+
+    private static Dictionary<AgentItem, AgentCandidateProvenance>? MatchHistoricalEvidence(IDisposable? binding, AgentScan scan)
+    {
+        if (binding is null || scan.Provenance is not { } proof || !ReferenceEquals(binding, proof.Binding)
+            || proof.Rows.IsDefaultOrEmpty || proof.Rows.Length != scan.Items.Length)
+            return null;
+
+        var remaining = new HashSet<AgentItem>(scan.Items, ReferenceEqualityComparer.Instance);
+        var originals = new HashSet<CleanItem>(ReferenceEqualityComparer.Instance);
+        var matched = new Dictionary<AgentItem, AgentCandidateProvenance>(ReferenceEqualityComparer.Instance);
+        foreach (var row in proof.Rows)
+        {
+            if (row is not { RootKey: not null, Original: not null } || !remaining.Remove(row.Row)
+                || !originals.Add(row.Original))
+                return null;
+            matched.Add(row.Row, row);
+        }
+        return remaining.Count == 0 ? matched : null;
+    }
+
+    // Local historical observation only. A future action must independently validate current scope and identity.
+    internal AgentCandidateProvenance? ReadHistoricalCandidate(OpaqueId scanId, OpaqueId candidateId)
+    {
+        dispatcher.VerifyAccess();
+        return active is { } a ? CommitLive<AgentCandidateProvenance?>(a, null, () =>
+        {
+            if (a.Phase != AccessPhase.Connected || a.Job is not null || a.Scope is null || a.Result is not { } result
+                || result.Summary.ScanId != scanId || result.Summary.State != ScanState.Complete
+                || !ReferenceEquals(a.Scope, result.EvidenceBinding)
+                || clock.GetElapsedTime(result.Completed) >= Limits.ResultLifetime)
+                return null;
+            return result.ById.GetValueOrDefault(candidateId)?.Provenance;
+        }) : null;
     }
 
     private static Reply Page(Retained result, OpaqueId? cursor)
