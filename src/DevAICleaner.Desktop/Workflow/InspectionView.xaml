@@ -281,7 +281,7 @@
                         </StackPanel>
                         <TextBox Text="{Binding ProjectFolderActionReport, Mode=OneWay, TargetNullValue=''}" TextWrapping="Wrap"
                                  IsReadOnly="True" MaxHeight="110" VerticalScrollBarVisibility="Auto"
-                                 AutomationProperties.Name="Ruta exacta y resultado de la carpeta"
+                                 AutomationProperties.Name="Rutas exactas y resultados de las carpetas"
                                  AutomationProperties.AutomationId="InspectionProjectFolderOutcome" />
                     </StackPanel>
                 </GroupBox>

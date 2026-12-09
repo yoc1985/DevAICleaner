@@ -84,13 +84,28 @@ public sealed class InspectionProjectFolderCleanupTests
         }
     }
 
+    internal static async Task<(string Root, string Project, string Temp, string Unavailable)> CreateMarkedProject()
+    {
+        var (root, project, temp) = await CreateOwnedProject(build: true);
+        // Keep the five SDK restore files in obj, and move only the generated build
+        // intermediates aside in this disposable fixture. Bin still needs those restore files.
+        var built = Path.Combine(project, "obj", "Debug");
+        Assert.False(File.GetAttributes(built).HasFlag(FileAttributes.ReparsePoint));
+        Directory.Move(built, Path.Combine(root, "fixture-build-intermediates"));
+        var nested = Directory.CreateDirectory(Path.Combine(project, "nested")).FullName;
+        await GenerateOwnedProject(root, nested, build: false);
+        return (root, project, temp, Path.Combine(nested, "obj"));
+    }
+
     private static async Task GenerateOwnedProject(string root, string project, bool build)
     {
         var pin = new DirectoryInfo(AppContext.BaseDirectory);
         while (pin is not null && !File.Exists(Path.Combine(pin.FullName, "DevAICleaner.slnx")))
             pin = pin.Parent;
         Assert.NotNull(pin);
-        File.Copy(Path.Combine(pin.FullName, "global.json"), Path.Combine(root, "global.json"));
+        var sdkPin = Path.Combine(root, "global.json");
+        if (!File.Exists(sdkPin))
+            File.Copy(Path.Combine(pin.FullName, "global.json"), sdkPin);
         var marker = Path.Combine(project, "Sample.csproj");
         File.WriteAllText(marker, """<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>""");
         var config = Path.Combine(root, "NuGet.Config");
