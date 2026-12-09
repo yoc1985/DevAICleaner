@@ -493,7 +493,7 @@ public sealed class InspectionDiagnosticsTests
             Assert.True(path.IsReadOnly);
             Assert.Empty(Descendants(panel).OfType<Button>());
             Assert.Empty(model.ActionRows);
-            Assert.Empty(model.ProjectFolders);
+            Assert.Empty(model.ProjectFolderGroups);
             Assert.Equal(scenario is "cancel" or "detach", retiredDuringPublication);
             Assert.Equal(before, npm.ReadFiles());
 
@@ -615,8 +615,10 @@ public sealed class InspectionDiagnosticsTests
             Assert.True(reattached);
             Assert.Same(model, view.DataContext);
             Assert.Null(model.NpmProjectPath);
-            model.SelectedProjectFolder = Assert.Single(model.ProjectFolders);
-            Assert.Equal(Path.Combine(project, "obj"), model.SelectedProjectFolder!.FullPath);
+        Assert.True(Assert.Single(Assert.Single(model.ProjectFolderGroups).Folders).IsChecked);
+        Assert.True(model.ReviewMarkedProjectFoldersCommand.CanExecute(null));
+        model.ReviewMarkedProjectFoldersCommand.Execute(null);
+        Assert.Equal(Path.Combine(project, "obj"), Assert.IsType<InspectionProjectFolderPreview>(model.ProjectFolderPreview).PathsText);
             Assert.True(model.ReviewProjectFolderPermanentCommand.CanExecute(null));
             var registry = new ApprovedRootRegistry(settingsDirectory, context);
             var current = Assert.IsType<ApprovedRootSnapshot>(registry.Open(ScanSettings.Default).Snapshot);
@@ -637,7 +639,7 @@ public sealed class InspectionDiagnosticsTests
             Assert.Equal("Solo lectura", row.State);
             Assert.Equal("Archivo comprobado en solo lectura. No se autorizó ninguna acción.", model.ManualFiles.Status);
             Assert.Null(model.NpmProjectPath);
-            Assert.Empty(model.ProjectFolders);
+        Assert.Empty(model.ProjectFolderGroups);
             Assert.Empty(model.ActionRows);
             Assert.Equal(before, File.ReadAllBytes(chosen));
         }

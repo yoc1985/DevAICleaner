@@ -18,14 +18,16 @@ namespace DevAICleaner.Desktop.Tests;
 public sealed class InspectionProjectFolderActionTests
 {
     [Fact]
-    public Task FolderControlsAreSeparateAndIdleBeforeAnExplicitSelection() => OnSta(async () =>
+    public Task FolderControlsAreSeparateAndIdleBeforeAnAnalysis() => OnSta(async () =>
     {
         using var view = new InspectionView(new WindowsScanner());
-        var picker = Find<ComboBox>(view, "InspectionProjectFolderPicker");
+        var checklist = Find<ItemsControl>(view, "InspectionProjectFolderChecklist");
+        var marks = Find<Button>(view, "InspectionReviewMarkedProjectFolders");
         var review = Find<Button>(view, "InspectionReviewProjectFolderPermanent");
         await Dispatcher.Yield(DispatcherPriority.Background);
-        Assert.False(picker.IsEditable);
-        Assert.Equal(-1, picker.SelectedIndex);
+        Assert.Empty(checklist.Items);
+        Assert.False(marks.IsDefault);
+        Assert.False(marks.IsEnabled);
         Assert.False(review.IsDefault);
         Assert.False(review.IsEnabled);
     });
@@ -37,6 +39,7 @@ public sealed class InspectionProjectFolderActionTests
     [InlineData("obj", "protect", "No se inició", 0)]
     [InlineData("obj", "settings", "No se inició", 0)]
     [InlineData("obj", "selection", "Eliminación rechazada", 0)]
+    [InlineData("obj", "uncheck-in-dialog", "No se inició", 0)]
     [InlineData("obj", "detach", "Eliminación rechazada", 0)]
     [InlineData("obj", "dispose", "Eliminación rechazada", 0)]
     [InlineData("obj", "scope", "Eliminación rechazada", 0)]
@@ -71,6 +74,7 @@ public sealed class InspectionProjectFolderActionTests
         ImmutableArray<ScanOmission> legacyOmissions = [];
         var dispatcher = Dispatcher.CurrentDispatcher;
         InspectionViewModel model = null!;
+        InspectionProjectFolderRow? rowToUncheck = null;
         using var view = new InspectionView(scanner, null, null, null,
             projectFolders: new(FindFolders, new InspectionProjectFolderCleanup(scanner), Execute),
             testProjectFolderPresenter: Present);
@@ -88,15 +92,26 @@ public sealed class InspectionProjectFolderActionTests
         await model.PrepareScopeCommand.ExecuteAsync(null);
         await model.AnalyzeCommand.ExecuteAsync(null);
 
-        var picker = Find<ComboBox>(view, "InspectionProjectFolderPicker");
+        var marks = Find<Button>(view, "InspectionReviewMarkedProjectFolders");
         var button = Find<Button>(view, "InspectionReviewProjectFolderPermanent");
         var command = Assert.IsType<AsyncRelayCommand>(button.Command);
-        Assert.Null(picker.SelectedItem);
+        Assert.Null(model.ProjectFolderPreview);
         Assert.False(button.IsEnabled);
         Assert.Equal(0, reviews);
         if (message.Length == 0)
         {
-            Assert.Empty(picker.Items);
+            if (scenario is "supplement-cancelled" or "supplement-superseded" or "parent-scope")
+            {
+                Assert.Empty(model.ProjectFolderGroups);
+                Assert.False(marks.IsEnabled);
+            }
+            else
+            {
+                Assert.True(marks.IsEnabled);
+                marks.Command.Execute(null);
+                Assert.Equal(owned, Assert.IsType<InspectionProjectFolderPreview>(model.ProjectFolderPreview).PathsText);
+                Assert.False(button.IsEnabled);
+            }
             await command.ExecuteAsync(null);
             Assert.Equal(0, handoffs);
             Assert.Equal(0, reviews);
@@ -121,19 +136,36 @@ public sealed class InspectionProjectFolderActionTests
             }
             return;
         }
-        Assert.True(picker.HasItems, model.StatusText + " " + string.Join("; ", model.Diagnostics?.Lines ?? []));
-        var finding = Assert.Single(picker.Items.Cast<DotnetCleanupFolderEvidence>());
-        Assert.Equal(owned, finding.FullPath);
+        Assert.NotEmpty(model.ProjectFolderGroups);
+        var row = Assert.Single(model.ProjectFolderGroups.SelectMany(group => group.Folders), folder => folder.FullPath == owned);
+        rowToUncheck = row;
+        Assert.True(row.IsChecked);
+        if (kind == "bin")
+        {
+            var covered = Path.Combine(owned, "Debug", "net10.0");
+            Assert.Contains(model.Diagnostics!.Lines, line => line.Contains(covered, StringComparison.Ordinal));
+            Assert.DoesNotContain(model.ProjectFolderGroups.SelectMany(group => group.Folders), folder => folder.FullPath == covered);
+        }
         Assert.Empty(model.ActionRows);
-        var forged = finding with { };
-        model.SelectedProjectFolder = forged;
-        await command.ExecuteAsync(null);
+        await command.ExecuteAsync(new { FullPath = owned }); // A supplied path cannot replace a live preview.
         Assert.Equal(0, reviews);
 
-        picker.SelectedItem = finding;
+        foreach (var other in model.ProjectFolderGroups.SelectMany(group => group.Folders).Where(folder => !ReferenceEquals(row, folder)))
+            other.IsChecked = false;
+        marks.Command.Execute(null);
+        Assert.Equal(owned, Assert.IsType<InspectionProjectFolderPreview>(model.ProjectFolderPreview).PathsText);
+        row.IsChecked = false;
+        Assert.False(button.IsEnabled);
+        Assert.Null(model.ProjectFolderPreview);
+        await command.ExecuteAsync(null);
+        Assert.Equal(0, reviews);
+        row.IsChecked = true;
+        Assert.False(button.IsEnabled);
+        marks.Command.Execute(null);
         Assert.True(button.IsEnabled);
         var run = command.ExecuteAsync(null);
-        if (scenario is not ("decline" or "protect" or "settings"))
+        var noHandoff = scenario is "decline" or "protect" or "settings" or "uncheck-in-dialog";
+        if (!noHandoff)
         {
             await Task.WhenAny(workerStarted.Task, run);
             try
@@ -144,7 +176,7 @@ public sealed class InspectionProjectFolderActionTests
                 await command.ExecuteAsync(null);
                 Assert.Equal(1, handoffs);
                 if (scenario == "selection")
-                    picker.SelectedItem = null;
+                    row.IsChecked = false;
                 if (scenario == "detach")
                     view.DataContext = null;
                 if (scenario == "dispose")
@@ -159,7 +191,7 @@ public sealed class InspectionProjectFolderActionTests
         await run;
         retiredGate?.Invoke(() => throw new InvalidOperationException("A retired review must never grant another turn."));
         Assert.Equal(1, reviews);
-        Assert.Equal(scenario is "decline" or "protect" or "settings" ? 0 : 1, handoffs);
+        Assert.Equal(noHandoff ? 0 : 1, handoffs);
         Assert.Equal(scenario == "deleted" ? 1 : scenario is "partial" or "indeterminate" ? 1 : 0, admitted);
         if (scenario == "detach")
             view.DataContext = model;
@@ -197,6 +229,8 @@ public sealed class InspectionProjectFolderActionTests
                 Assert.True(model.ProtectPath(owned));
             if (scenario == "settings")
                 preferences.Update(new(RuleEditorChange.Refreshed, CatalogStatus.Ready, null, catalog));
+            if (scenario == "uncheck-in-dialog")
+                Assert.IsType<InspectionProjectFolderRow>(rowToUncheck).IsChecked = false;
             return scenario != "decline";
         }
 
@@ -282,13 +316,15 @@ public sealed class InspectionProjectFolderActionTests
             await model.PrepareScopeCommand.ExecuteAsync(null);
             await model.AnalyzeCommand.ExecuteAsync(null);
 
-            var picker = Find<ComboBox>(view, "InspectionProjectFolderPicker");
             var review = Find<Button>(view, "InspectionReviewProjectFolderPermanent");
-            Assert.Null(picker.SelectedItem);
+            Assert.Null(model.ProjectFolderPreview);
             Assert.False(review.IsEnabled);
-            var finding = Assert.Single(picker.Items.Cast<DotnetCleanupFolderEvidence>());
-            Assert.Equal(owned, finding.FullPath);
-            picker.SelectedItem = finding;
+            var rows = model.ProjectFolderGroups.SelectMany(group => group.Folders).ToArray();
+            Assert.True(Assert.Single(rows, row => row.FullPath == owned).IsChecked);
+            foreach (var row in rows.Where(row => row.FullPath != owned))
+                row.IsChecked = false;
+            Find<Button>(view, "InspectionReviewMarkedProjectFolders").Command.Execute(null);
+            Assert.Equal(owned, Assert.IsType<InspectionProjectFolderPreview>(model.ProjectFolderPreview).PathsText);
             Assert.True(review.IsEnabled);
 
             var hooks = owner.Dispatcher.Hooks;

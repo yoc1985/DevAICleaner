@@ -17,10 +17,8 @@ internal sealed partial class InspectionViewModel
 {
     private readonly InspectionProjectFolderServices? projectFolderServices;
     private readonly Func<ProjectFolderConfirmation, bool>? presentProjectFolder;
-    private ImmutableArray<DotnetCleanupFolderEvidence> projectFolders = [];
     private long projectFolderGeneration;
     private CancellationToken publishingProjectFolders;
-    private DotnetCleanupFolderEvidence? selectedProjectFolder;
     private bool projectFolderViewAttached;
     private string? projectFolderActionReport;
 
@@ -31,25 +29,9 @@ internal sealed partial class InspectionViewModel
 
     public AsyncRelayCommand ReviewProjectFolderPermanentCommand { get; }
     public RelayCommand StopProjectFolderCommand { get; }
-    public ImmutableArray<DotnetCleanupFolderEvidence> ProjectFolders => projectFolders;
-    public bool HasProjectFolderPanel => !projectFolders.IsEmpty || ProjectFolderActionReport is not null;
+    public bool HasProjectFolderPanel => !projectFolderRows.IsEmpty || ProjectFolderActionReport is not null;
     public string? ProjectFolderActionReport => projectFolderActionReport;
     public bool IsProjectFolderActionRunning => ActiveProjectFolder is not null;
-
-    public DotnetCleanupFolderEvidence? SelectedProjectFolder
-    {
-        get => selectedProjectFolder;
-        set
-        {
-            var next = projectFolders.Any(item => ReferenceEquals(item, value)) ? value : null;
-            if (ReferenceEquals(next, selectedProjectFolder))
-                return;
-            RevokeProjectFolderAction();
-            selectedProjectFolder = next;
-            OnPropertyChanged();
-            ReviewProjectFolderPermanentCommand.NotifyCanExecuteChanged();
-        }
-    }
 
     internal void SetProjectFolderViewAttached(bool attached)
     {
@@ -57,11 +39,9 @@ internal sealed partial class InspectionViewModel
             return;
         projectFolderViewAttached = attached;
         if (!attached)
-        {
-            RevokeProjectFolderAction();
-            SelectedProjectFolder = null;
-        }
-        ReviewProjectFolderPermanentCommand.NotifyCanExecuteChanged();
+            InvalidateProjectFolderPreview(); // Keep marks, but retire the preview and any live action.
+        else
+            NotifyProjectFolderCommands();
     }
 
     internal void RevokeProjectFolderAction()
@@ -94,30 +74,15 @@ internal sealed partial class InspectionViewModel
         }
     }
 
-    private void SetProjectFolders(ImmutableArray<DotnetCleanupFolderEvidence> findings)
-    {
-        if (projectFolders.IsEmpty && findings.IsEmpty)
-            return;
-        projectFolderGeneration = generation;
-        projectFolders = findings;
-        selectedProjectFolder = null;
-        OnPropertyChanged(nameof(ProjectFolders));
-        OnPropertyChanged(nameof(SelectedProjectFolder));
-        OnPropertyChanged(nameof(HasProjectFolderPanel));
-        ReviewProjectFolderPermanentCommand.NotifyCanExecuteChanged();
-    }
-
-    private bool CanReviewProjectFolderPermanent() => !disposed && projectFolderViewAttached &&
+    private bool CanReviewProjectFolderPermanent() => OwnsProjectFolderChecklist() &&
         projectFolderServices is not null && presentProjectFolder is not null &&
-        preferences?.Snapshot is not null && completePlan is not null && !cancelRequested &&
-        projectFolderGeneration == generation && !publishingProjectFolders.IsCancellationRequested &&
-        Mode == CleanMode.AiDev && IsFolderScope && savedScope is null && selectedProjectFolder is not null &&
+        preferences?.Snapshot is not null && projectFolderPreview?.PermanentFinding is not null &&
         !IsScanning && !preparing && !manualPickActive && !checkingDiagnosticFolder &&
         cleanupRun is null && folderRun is null && simulationRun is null;
 
     private async Task ReviewProjectFolderPermanentAsync()
     {
-        if (!CanReviewProjectFolderPermanent() || selectedProjectFolder is not { } finding)
+        if (!CanReviewProjectFolderPermanent() || projectFolderPreview is not { PermanentFinding: { } finding } preview)
             return;
 
         using var run = new ProjectFolderRun();
@@ -192,11 +157,10 @@ internal sealed partial class InspectionViewModel
             }
         }
 
-        bool OwnsReview() => !disposed && !token.IsCancellationRequested && !publishingProjectFolders.IsCancellationRequested &&
-            projectFolderViewAttached &&
+        bool OwnsReview() => !token.IsCancellationRequested && OwnsProjectFolderChecklist() &&
             ReferenceEquals(ActiveProjectFolder, run) && generation == current &&
             ReferenceEquals(completePlan, selection.Plan) && ReferenceEquals(preferences?.Snapshot, catalog) &&
-            ReferenceEquals(selectedProjectFolder, finding);
+            ReferenceEquals(projectFolderPreview, preview);
 
         async Task<bool> CheckCurrentAsync() => OwnsReview() && await CheckPreferencesAsync(token) && OwnsReview();
 
