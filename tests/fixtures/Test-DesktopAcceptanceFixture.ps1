@@ -197,6 +197,7 @@ try {
         Assert ($run.TempRoot -ceq "$temp\dac-temp-$($run.RunId)") 'Wrong temp root.'
         Assert ($run.DeveloperRoot -ceq "$development\dac-dev-$($run.RunId)") 'Wrong developer root.'
         Assert (!$run.PSObject.Properties['Dotnet']) 'Default call added .NET outputs to the manifest.'
+        Assert (!$run.PSObject.Properties['Npm']) 'Default call added npm outputs to the manifest.'
         Assert ($run.Files.Count -eq 9) 'Wrong file count.'
         $relative = [ordered]@{
             Recycle = 'recycle-restore.tmp'
@@ -300,6 +301,52 @@ try {
     Assert ($failure -and $failure.Exception.Message -match 'existing fixture') 'An opt-in project was accepted as a parent.'
     Write-Host "PASS: SDK $($dotnet.SdkVersion), isolated restore and Debug/Release builds with inherited overrides ignored."
     $dotnet | Format-List | Out-Host
+    Assert (!$withProjects.PSObject.Properties['Npm']) '.NET opt-in added an npm project.'
+
+    $npmRuns = @(
+        & $generator -DeveloperParent $development -TestOnlyTempParent $temp -IncludeNpmProject
+        & $generator -DeveloperParent $development -TestOnlyTempParent $temp -IncludeNpmProject
+    )
+    $firstPaths = $null
+    foreach ($run in $npmRuns) {
+        $npm = $run.Npm
+        Assert (!$run.PSObject.Properties['Dotnet'] -and $run.Files.Count -eq 9) 'npm opt-in changed unrelated fixtures.'
+        Assert ($npm.Project -ceq "$development\dac-npm-$($run.RunId)" -and
+            $npm.NodeModules -ceq "$($npm.Project)\node_modules") 'Wrong npm fixture paths.'
+        Assert ($npm.Payload -ceq "$($npm.NodeModules)\dg5-owned\payload.txt") 'Wrong npm payload path.'
+        $names = @([IO.Directory]::EnumerateFileSystemEntries($npm.Project) | ForEach-Object { [IO.Path]::GetFileName($_) })
+        $wanted = @('dg5-owned-1.0.0.tgz', 'node_modules', 'package-lock.json', 'package.json')
+        Assert (!(Compare-Object $wanted $names -CaseSensitive)) "Wrong npm project members: $($names -join ',')."
+        $names = @([IO.Directory]::EnumerateFileSystemEntries($npm.NodeModules) | ForEach-Object { [IO.Path]::GetFileName($_) })
+        Assert (!(Compare-Object @('.package-lock.json', 'dg5-owned') $names -CaseSensitive)) 'Wrong installed root members.'
+        $names = @([IO.Directory]::EnumerateFileSystemEntries("$($npm.NodeModules)\dg5-owned") | ForEach-Object { [IO.Path]::GetFileName($_) })
+        Assert (!(Compare-Object @('package.json', 'payload.txt') $names -CaseSensitive)) 'Wrong installed package members.'
+        $rootManifest = [IO.File]::ReadAllText("$($npm.Project)\package.json") | ConvertFrom-Json
+        Assert ($rootManifest.private -eq $true -and $rootManifest.dependencies.'dg5-owned' -ceq 'file:dg5-owned-1.0.0.tgz') `
+            'Wrong npm package manifest.'
+        $rootLockText = [IO.File]::ReadAllText("$($npm.Project)\package-lock.json")
+        # Windows PowerShell cannot materialize the valid empty-string lockfile key as a PSObject.
+        Assert ($rootLockText.Contains('"":{') -and $rootLockText.Contains('"node_modules/dg5-owned":{')) 'Wrong root lock members.'
+        $hidden = [IO.File]::ReadAllText("$($npm.NodeModules)\.package-lock.json") | ConvertFrom-Json
+        $entry = $hidden.packages.'node_modules/dg5-owned'
+        $tarball = [IO.File]::ReadAllBytes("$($npm.Project)\dg5-owned-1.0.0.tgz")
+        $sha = [Security.Cryptography.SHA512]::Create()
+        try { $integrity = 'sha512-' + [Convert]::ToBase64String($sha.ComputeHash($tarball)) }
+        finally { $sha.Dispose() }
+        $pinned = 'sha512-y6G8sWp9mIdkEDyR+z7rpo3ldna6DVWHWXXeXLmwYBXmbrEMj5Dr5FkUxiTpJFQK1+qYRw5pvSJnvQA6D/vTzw=='
+        Assert ($integrity -ceq $pinned -and $hidden.lockfileVersion -eq 3 -and $entry.resolved -ceq 'file:dg5-owned-1.0.0.tgz' -and
+            $entry.integrity -ceq $integrity -and $rootLockText.Contains($integrity)) 'The two locks do not bind the same tarball.'
+        Assert ([IO.File]::ReadAllText("$($npm.NodeModules)\dg5-owned\package.json") -ceq
+            ('{"name":"dg5-owned","version":"1.0.0"}' + "`r`n")) 'Wrong installed package manifest bytes.'
+        Assert ([IO.File]::ReadAllText($npm.Payload) -ceq "Synthetic npm payload`r`n") 'Wrong installed payload bytes.'
+        Assert-Refused $npm.Project $temp 'existing fixture'
+        if ($firstPaths) {
+            Assert ($firstPaths.Project -cne $npm.Project -and $firstPaths.NodeModules -cne $npm.NodeModules) 'npm run reused paths.'
+            Assert ([IO.File]::ReadAllText($firstPaths.Payload) -ceq "Synthetic npm payload`r`n") 'The second run changed the first.'
+        }
+        $firstPaths = $npm
+    }
+    Write-Host 'PASS: fresh npm projects with exact locks, archive, installed payload and reuse refusal.'
 
     # Keep this capability check mandatory, but report independent results first if the
     # current Windows token cannot materialize the case-sensitive negative control.
