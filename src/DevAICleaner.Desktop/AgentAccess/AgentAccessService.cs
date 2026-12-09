@@ -294,6 +294,7 @@ internal sealed partial class AgentAccessService(Dispatcher dispatcher, IAgentSc
         a.Review = null;
         a.Job = null;
         a.Result = null;
+        ForgetDetachedGrants(a);
         var endpoint = a.Endpoint;
         var scope = a.Scope;
         a.Endpoint = null;
@@ -342,6 +343,7 @@ internal sealed partial class AgentAccessService(Dispatcher dispatcher, IAgentSc
         internal readonly Dictionary<OpaqueId, int> RootIndex;
         internal TechJob? Job;
         internal Retained? Result;
+        internal DetachedCleanup? DetachedCleanup;
         internal LocalProposal? Proposal;
         internal AgentReview? Review;
         internal int ReviewGeneration;
