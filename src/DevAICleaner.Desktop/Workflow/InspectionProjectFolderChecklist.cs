@@ -33,7 +33,7 @@ internal sealed record InspectionProjectFolderGroup(string ParentPath, Immutable
 internal sealed record InspectionProjectFolderPreview(ImmutableArray<string> Paths, string Guidance)
 {
     public string PathsText => string.Join('\n', Paths);
-    internal DotnetCleanupFolderEvidence? PermanentFinding { get; init; }
+    internal ImmutableArray<DotnetCleanupFolderEvidence> PermanentFindings { get; init; } = [];
 }
 
 internal sealed partial class InspectionViewModel
@@ -93,18 +93,33 @@ internal sealed partial class InspectionViewModel
         if (!CanReviewMarkedProjectFolders())
             return;
         var marked = projectFolderRows.Where(row => row.IsChecked).ToImmutableArray();
-        var finding = marked.Length == 1 && projectFolderServices is not null && presentProjectFolder is not null
-            ? marked[0].Finding : null;
-        var guidance = marked.Length > 1
-            ? "No se pueden ejecutar acciones sobre varias carpetas. Esta selección solo se puede revisar."
-            : finding is null
-                ? "No hay una acción de eliminación permanente disponible para esta carpeta."
-                : "Puede solicitar la revisión para eliminar esta carpeta completa de forma permanente.";
+        var unavailable = marked.Where(row => row.Finding is null || projectFolderRows.Any(other =>
+            !ReferenceEquals(row, other) && PathsOverlap(row.FullPath, other.FullPath))).ToArray();
+        var findings = unavailable.Length == 0 && projectFolderServices is not null && presentProjectFolder is not null
+            // Bin's existing checks read restore evidence in obj. Keep it until bin has settled.
+            ? marked.Select(row => row.Finding!).OrderBy(finding => finding.Kind != DotnetCleanupFolderKind.Bin).ToImmutableArray()
+            : [];
+        var guidance = Roots.Length > 1 && marked.Length > 1
+            ? "No se pueden ejecutar acciones sobre varias carpetas con varias raíces de análisis. Analice un solo proyecto."
+            : unavailable.Length != 0
+                ? "No se eliminará ninguna carpeta de esta selección. Desmarque las rutas no disponibles o superpuestas y vuelva a revisar:\n" +
+                    string.Join('\n', unavailable.Select(row => row.FullPath)) + "\n"
+                : findings.IsEmpty
+                    ? "La eliminación permanente no está disponible para esta selección."
+                    : findings.Length == 1
+                        ? "Puede solicitar la revisión para eliminar esta carpeta completa de forma permanente."
+                        : "Se verificarán todas las rutas antes de actuar. Cada carpeta requiere su propia confirmación. " +
+                            "Si una no se confirma o no se completa, se detendrá la solicitud.";
         projectFolderPreview = new([.. marked.Select(row => row.FullPath)],
-            guidance + " Mover carpetas a la papelera no está disponible.") { PermanentFinding = finding };
+            guidance + " Mover carpetas a la papelera no está disponible.") { PermanentFindings = findings };
         OnPropertyChanged(nameof(ProjectFolderPreview));
         NotifyProjectFolderCommands();
     }
+
+    private static bool PathsOverlap(string left, string right) =>
+        left.Equals(right, StringComparison.OrdinalIgnoreCase) ||
+        left.StartsWith(right + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) ||
+        right.StartsWith(left + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
 
     private void InvalidateProjectFolderPreview()
     {

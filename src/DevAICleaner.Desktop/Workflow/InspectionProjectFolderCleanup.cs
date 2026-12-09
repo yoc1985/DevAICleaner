@@ -6,7 +6,7 @@ namespace DevAICleaner.Desktop.Workflow;
 
 // The local owner retires this lifetime on any change of selection, scope, scan or preferences.
 internal sealed record ProjectFolderReviewSelection(ManualScanPlan Plan, DotnetCleanupFolderEvidence Finding,
-    CancellationToken Lifetime, CatalogSnapshot? Preferences = null);
+    CancellationToken Lifetime, CatalogSnapshot? Preferences = null, ProjectFolderSnapshot? Comparison = null);
 
 internal sealed record ProjectFolderConfirmation(string FullPath, string ActionText, string WholeFolderText, string GitNotice);
 
@@ -34,7 +34,16 @@ internal sealed class InspectionProjectFolderCleanup
         TimeProvider clock) => (this.observe, this.clock) = (observe, clock);
 
     internal async Task<ProjectFolderConfirmation?> PrepareAsync(ProjectFolderReviewSelection selection, CleanupAction action,
-        CancellationToken token = default)
+        CancellationToken token = default) =>
+        (await ReadOfferAsync(selection, action, keepOffer: true, token))?.Presentation;
+
+    // Eligibility of the entire marked set is checked before any root can be confirmed.
+    // This state is comparison evidence only; it cannot be confirmed or used for handoff.
+    internal async Task<ProjectFolderSnapshot?> CompareAsync(ProjectFolderReviewSelection selection, CleanupAction action) =>
+        (await ReadOfferAsync(selection, action, keepOffer: false, default))?.Snapshot;
+
+    private async Task<Offer?> ReadOfferAsync(ProjectFolderReviewSelection selection, CleanupAction action, bool keepOffer,
+        CancellationToken token)
     {
         long captured;
         lock (gate)
@@ -59,6 +68,7 @@ internal sealed class InspectionProjectFolderCleanup
             {
                 if (snapshot is null || !selection.Finding.Matches(snapshot.Tree) ||
                     selection.Preferences is { } expected && !expected.IsSameRevision(snapshot.Catalog) ||
+                    selection.Comparison is { } comparison && !comparison.Matches(snapshot) ||
                     !IsCurrent(captured, started, linked.Token))
                     return null;
                 var presentation = new ProjectFolderConfirmation(snapshot.Tree.FullPath,
@@ -67,8 +77,10 @@ internal sealed class InspectionProjectFolderCleanup
                         : "Se eliminará la carpeta completa, incluidos todos sus archivos y subcarpetas. No se puede deshacer.",
                     "Se comprueban el índice y HEAD del repositorio local identificado. No se puede descartar que un " +
                     "repositorio externo sin indicios locales incluya archivos de esta carpeta.");
-                pending = new(selection, action, presentation, snapshot, token, started);
-                return presentation;
+                var offer = new Offer(selection, action, presentation, snapshot, token, started);
+                if (keepOffer)
+                    pending = offer;
+                return offer;
             }
         }
         finally { Release(); }

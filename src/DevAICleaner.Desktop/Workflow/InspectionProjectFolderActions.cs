@@ -76,13 +76,13 @@ internal sealed partial class InspectionViewModel
 
     private bool CanReviewProjectFolderPermanent() => OwnsProjectFolderChecklist() &&
         projectFolderServices is not null && presentProjectFolder is not null &&
-        preferences?.Snapshot is not null && projectFolderPreview?.PermanentFinding is not null &&
+        preferences?.Snapshot is not null && projectFolderPreview is { PermanentFindings.IsEmpty: false } &&
         !IsScanning && !preparing && !manualPickActive && !checkingDiagnosticFolder &&
         cleanupRun is null && folderRun is null && simulationRun is null;
 
     private async Task ReviewProjectFolderPermanentAsync()
     {
-        if (!CanReviewProjectFolderPermanent() || projectFolderPreview is not { PermanentFinding: { } finding } preview)
+        if (!CanReviewProjectFolderPermanent() || projectFolderPreview is not { } preview)
             return;
 
         using var run = new ProjectFolderRun();
@@ -90,64 +90,117 @@ internal sealed partial class InspectionViewModel
         var current = generation;
         var token = run.Token;
         var catalog = preferences!.Snapshot!;
-        var selection = new ProjectFolderReviewSelection(completePlan!, finding, token, catalog);
+        var plan = completePlan!;
         var services = projectFolderServices!;
+        var findings = preview.PermanentFindings;
         const CleanupAction action = CleanupAction.PermanentDelete;
-        var explicitConsent = false;
+        const string pending = "Pendiente. No se inició la eliminación.";
+        const string revoked = "Solicitud revocada o no validada. No se inició la eliminación.";
+        const string unavailable = "No se pudo verificar la carpeta. No se inició la eliminación.";
+        const string checking = "Verificando la carpeta para su revisión…";
+        var statuses = findings.Select(_ => pending).ToArray();
+        var comparisons = new ProjectFolderSnapshot?[findings.Length];
+        string? note = "La solicitud se detuvo. No se reintentará automáticamente.";
+        var index = 0;
         var handoff = false;
-        ProjectFolderPermanentResult? outcome = null;
+        var contentMayHaveChanged = false;
         try
         {
-            Publish("Verificando la carpeta para su revisión…");
+            Publish("Verificando las carpetas seleccionadas…");
             NotifyProjectFolderRun();
-            if (!await CheckCurrentAsync())
-                return;
-            var review = await services.Review.PrepareAsync(selection, action);
-            if (review is null || !await CheckCurrentAsync())
-                return;
-
-            var approved = await services.Review.ConfirmAsync(review, selection, action,
-                presentation => explicitConsent = presentProjectFolder!(presentation));
-            if (approved is not { Action: action } || !await CheckCurrentAsync())
-                return;
-
-            Publish("Eliminación permanente en curso. Se espera el resultado de la operación.");
-            if (!OwnsReview())
-                return;
-
-            // T10 does checked disk/manifest work inside this synchronous turn. Never
-            // dispatch it to WPF. Revocation cancels the exact token read by the native
-            // gate and its final checkpoint before disposition, including later turns.
-            handoff = true;
-            var turns = 0;
-            outcome = await services.Delete(approved.Plan, approved.Snapshot, admit =>
+            if (findings.Length > 1)
             {
-                if (token.IsCancellationRequested || !services.Review.IsUnexpired(approved))
+                for (index = 0; index < findings.Length; index++)
+                {
+                    if (!await CheckCurrentAsync())
+                        return;
+                    statuses[index] = checking;
+                    comparisons[index] = await services.Review.CompareAsync(new(plan, findings[index], token, catalog), action);
+                    if (!OwnsReview())
+                    {
+                        statuses[index] = revoked;
+                        return;
+                    }
+                    if (comparisons[index] is null)
+                    {
+                        statuses[index] = unavailable;
+                        note = "No se inició ninguna eliminación. Desmarque la carpeta no verificada y vuelva a revisar.";
+                        return;
+                    }
+                    statuses[index] = pending;
+                }
+            }
+
+            for (index = 0; index < findings.Length; index++)
+            {
+                if (!await CheckCurrentAsync())
                     return;
-                Interlocked.Increment(ref turns);
-                admit();
-            }, () => services.Review.IsUnexpired(approved), token);
-            if (Volatile.Read(ref turns) == 0 && outcome.Value.Status == ProjectFolderPermanentStatus.Deleted)
-                outcome = new(ProjectFolderPermanentStatus.Indeterminate, ManualPermanentReason.CompletionUnverified, 0);
+                var selection = new ProjectFolderReviewSelection(plan, findings[index], token, catalog, comparisons[index]);
+                statuses[index] = checking;
+                Publish();
+                if (!OwnsReview())
+                {
+                    statuses[index] = revoked;
+                    return;
+                }
+                var review = await services.Review.PrepareAsync(selection, action);
+                if (review is null || !await CheckCurrentAsync())
+                {
+                    statuses[index] = OwnsReview() ? unavailable : revoked;
+                    return;
+                }
+
+                var explicitConsent = false;
+                var approved = await services.Review.ConfirmAsync(review, selection, action,
+                    presentation => OwnsReview() && (explicitConsent = presentProjectFolder!(presentation)));
+                if (approved is not { Action: action } || !await CheckCurrentAsync())
+                {
+                    statuses[index] = !OwnsReview() || explicitConsent ? revoked
+                        : "No se confirmó la eliminación: se canceló la revisión o la carpeta no se pudo verificar. No se inició la eliminación.";
+                    return;
+                }
+
+                statuses[index] = "Eliminación permanente en curso. Se espera el resultado de la operación.";
+                Publish();
+                if (!OwnsReview())
+                {
+                    statuses[index] = revoked;
+                    return;
+                }
+
+                // Each folder gets a fresh one-use native observation. The batch slot
+                // remains held, but the preceding root can never grant another turn.
+                handoff = true;
+                var result = await DeleteReviewedRootAsync(approved);
+                contentMayHaveChanged |= result.Status != ProjectFolderPermanentStatus.Refused;
+                statuses[index] = DescribeOutcome(result);
+                Publish();
+                if (result.Status != ProjectFolderPermanentStatus.Deleted || !OwnsReview())
+                    return;
+            }
+            note = null;
         }
         catch (Exception)
         {
-            if (handoff)
-                outcome = new(ProjectFolderPermanentStatus.Indeterminate, ManualPermanentReason.CompletionUnverified, 0);
+            if (index < statuses.Length && statuses[index] == checking)
+                statuses[index] = revoked;
         }
         finally
         {
             try
             {
-                if (outcome is { } result)
+                if (findings.Length == 1 && statuses[0] == pending)
+                    statuses[0] = revoked;
+                Publish(note);
+                if (!disposed && generation == current)
                 {
-                    PublishOutcome(result);
-                    RetireAfterHandoff(result.Status);
+                    if (contentMayHaveChanged)
+                        ResetScope("El estado del contenido puede haber cambiado. Revise el alcance y vuelva a analizar.");
+                    else if (handoff)
+                        SetProjectFolders([]);
+                    else if (findings.Length > 1)
+                        InvalidateProjectFolderPreview(); // Keep the marks so the user can correct the set.
                 }
-                else
-                    Publish(token.IsCancellationRequested || explicitConsent
-                        ? "Solicitud revocada o no validada. No se inició la eliminación."
-                        : "No se confirmó la eliminación: se canceló la revisión o la carpeta no se pudo verificar. No se inició la eliminación.");
             }
             finally
             {
@@ -159,19 +212,55 @@ internal sealed partial class InspectionViewModel
 
         bool OwnsReview() => !token.IsCancellationRequested && OwnsProjectFolderChecklist() &&
             ReferenceEquals(ActiveProjectFolder, run) && generation == current &&
-            ReferenceEquals(completePlan, selection.Plan) && ReferenceEquals(preferences?.Snapshot, catalog) &&
+            ReferenceEquals(completePlan, plan) && ReferenceEquals(preferences?.Snapshot, catalog) &&
             ReferenceEquals(projectFolderPreview, preview);
 
         async Task<bool> CheckCurrentAsync() => OwnsReview() && await CheckPreferencesAsync(token) && OwnsReview();
 
-        void Publish(string status)
+        void Publish(string? summary = null)
         {
-            projectFolderActionReport = $"{finding.FullPath}\n{status}";
+            projectFolderActionReport = string.Join("\n\n", findings.Select((finding, i) => $"{finding.FullPath}\n{statuses[i]}"))
+                + (summary is null ? "" : $"\n\n{summary}");
             OnPropertyChanged(nameof(ProjectFolderActionReport));
             OnPropertyChanged(nameof(HasProjectFolderPanel));
         }
 
-        void PublishOutcome(ProjectFolderPermanentResult result)
+        async Task<ProjectFolderPermanentResult> DeleteReviewedRootAsync(ValidatedProjectFolderRequest approved)
+        {
+            var accepting = 1;
+            try
+            {
+                var turns = 0;
+                var result = await services.Delete(approved.Plan, approved.Snapshot, admit =>
+                {
+                    // This turn runs off the dispatcher and reads no mutable WPF state.
+                    if (!HasLiveConsent())
+                        return;
+                    Interlocked.Increment(ref turns);
+                    admit();
+                }, HasLiveConsent, token).ConfigureAwait(false);
+                return result.Status switch
+                {
+                    ProjectFolderPermanentStatus.Deleted when Volatile.Read(ref turns) > 0 &&
+                        result.ConfirmedRemoved == approved.Snapshot.Tree.Entries.Length &&
+                        result.Reason == ManualPermanentReason.None => result,
+                    ProjectFolderPermanentStatus.Refused when result.ConfirmedRemoved == 0 => result,
+                    ProjectFolderPermanentStatus.Partial or ProjectFolderPermanentStatus.Indeterminate => result,
+                    _ => new(ProjectFolderPermanentStatus.Indeterminate, ManualPermanentReason.CompletionUnverified,
+                        result.ConfirmedRemoved)
+                };
+            }
+            catch (Exception)
+            {
+                return new(ProjectFolderPermanentStatus.Indeterminate, ManualPermanentReason.CompletionUnverified, 0);
+            }
+            finally { Volatile.Write(ref accepting, 0); }
+
+            bool HasLiveConsent() => Volatile.Read(ref accepting) != 0 && !token.IsCancellationRequested &&
+                services.Review.IsUnexpired(approved);
+        }
+
+        static string DescribeOutcome(ProjectFolderPermanentResult result)
         {
             var status = result.Status switch
             {
@@ -189,18 +278,8 @@ internal sealed partial class InspectionViewModel
                 ManualPermanentReason.CompletionUnverified => null,
                 _ => "No se pudo completar la comprobación o la operación"
             };
-            Publish($"{status} Entradas eliminadas y confirmadas: {result.ConfirmedRemoved:N0}." +
-                (reason is null ? "" : $" {reason}.") + " Vuelva a analizar para ver el estado actual.");
-        }
-
-        void RetireAfterHandoff(ProjectFolderPermanentStatus status)
-        {
-            if (disposed || generation != current)
-                return;
-            if (status == ProjectFolderPermanentStatus.Refused)
-                SetProjectFolders([]);
-            else
-                ResetScope("El estado del contenido puede haber cambiado. Revise el alcance y vuelva a analizar.");
+            return $"{status} Entradas eliminadas y confirmadas: {result.ConfirmedRemoved:N0}." +
+                (reason is null ? "" : $" {reason}.") + " Vuelva a analizar para ver el estado actual.";
         }
     }
 

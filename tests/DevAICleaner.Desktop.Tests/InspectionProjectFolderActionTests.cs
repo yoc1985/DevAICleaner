@@ -33,6 +33,168 @@ public sealed class InspectionProjectFolderActionTests
     });
 
     [Theory]
+    [InlineData("complete")]
+    [InlineData("mixed")]
+    [InlineData("decline-second")]
+    [InlineData("stop")]
+    [InlineData("marks-changed")]
+    [InlineData("second-tree-changed")]
+    [InlineData("git-changed")]
+    [InlineData("second-git-unavailable")]
+    [InlineData("partial")]
+    [InlineData("ambiguous")]
+    public Task MarkedProjectFolderActionsRequireExactCurrentReviewsAndReportEveryRoot(string scenario) => OnSta(async () =>
+    {
+        var (root, project, temp, unavailable) = await InspectionProjectFolderCleanupTests.CreateMarkedProject();
+        var bin = Path.Combine(project, "bin");
+        var obj = Path.Combine(project, "obj");
+        var notes = Path.Combine(obj, "late.txt");
+        var unavailableMarker = Path.Combine(unavailable, "project.assets.json");
+        var markerBytes = File.ReadAllBytes(unavailableMarker);
+        var settings = Path.Combine(root, "settings.json");
+        File.WriteAllText(settings, """{"schemaVersion":1,"disabledRuleIds":[],"protectedPaths":[]}""");
+        var store = new DetectionCatalogStore(root);
+        var preferences = new InspectionPreferences(() => store);
+        preferences.Update(new(RuleEditorChange.Refreshed, CatalogStatus.Ready, null,
+            Assert.IsType<CatalogSnapshot>(store.Open().Snapshot)));
+        var scanner = new WindowsScanner(new ScanProtectionContext(temp, [], settings));
+        List<string> confirmations = [];
+        List<string> handoffs = [];
+        List<ManualPermanentCommitGate> gates = [];
+        var turns = 0;
+        InspectionViewModel model = null!;
+        InspectionProjectFolderRow objRow = null!;
+        Button stop = null!;
+        using var view = new InspectionView(scanner, null, null, null,
+            projectFolders: new(scanner.InspectDotnetCleanupFoldersAsync,
+                new InspectionProjectFolderCleanup(Observe, TimeProvider.System), Execute),
+            testProjectFolderPresenter: confirmation =>
+            {
+                confirmations.Add(confirmation.FullPath);
+                return scenario != "decline-second" || confirmation.FullPath != obj;
+            });
+        model = Assert.IsType<InspectionViewModel>(view.DataContext);
+        model.BindPreferences(preferences);
+        preferences.Changed += model.OnPreferencesChanged;
+        model.SetProjectFolderViewAttached(true);
+        Assert.True(model.AddRoots([project]));
+        await model.PrepareScopeCommand.ExecuteAsync(null);
+        await model.AnalyzeCommand.ExecuteAsync(null);
+
+        var rows = model.ProjectFolderGroups.SelectMany(group => group.Folders).ToArray();
+        Assert.Equal(new[] { bin, unavailable, obj }.Order(StringComparer.OrdinalIgnoreCase),
+            rows.Select(row => row.FullPath).Order(StringComparer.OrdinalIgnoreCase));
+        Assert.All(rows, row => Assert.True(row.IsChecked));
+        objRow = Assert.Single(rows, row => row.FullPath == obj);
+        if (scenario != "mixed")
+            Assert.Single(rows, row => row.FullPath == unavailable).IsChecked = false;
+        var preview = Find<Button>(view, "InspectionReviewMarkedProjectFolders");
+        var review = Find<Button>(view, "InspectionReviewProjectFolderPermanent");
+        stop = Find<Button>(view, "InspectionStopProjectFolder");
+        var report = Find<TextBox>(view, "InspectionProjectFolderOutcome");
+        var command = Assert.IsType<AsyncRelayCommand>(review.Command);
+        Assert.False(review.IsDefault);
+        await command.ExecuteAsync(null); // Scanning/marking alone does not grant a review.
+        Assert.Empty(confirmations);
+        Assert.Empty(handoffs);
+        preview.Command.Execute(null);
+        Assert.Equal(scenario == "mixed" ? new[] { bin, unavailable, obj } : [bin, obj],
+            Assert.IsType<InspectionProjectFolderPreview>(model.ProjectFolderPreview).Paths);
+        Assert.Empty(confirmations);
+
+        if (scenario == "mixed")
+        {
+            Assert.False(review.IsEnabled);
+            Assert.Contains("Desmarque", Find<TextBlock>(view, "InspectionMarkedProjectFolderAvailability").Text);
+            await command.ExecuteAsync(null);
+            Assert.Empty(confirmations);
+            Assert.Empty(handoffs);
+            Assert.Single(rows, row => row.FullPath == unavailable).IsChecked = false;
+            Assert.False(review.IsEnabled);
+            preview.Command.Execute(null);
+        }
+
+        Assert.True(review.IsEnabled);
+        await command.ExecuteAsync(null);
+        Assert.False(model.IsProjectFolderActionRunning);
+        Assert.False(review.IsEnabled);
+        if (scenario == "second-git-unavailable")
+        {
+            Assert.Empty(confirmations);
+            Assert.Empty(handoffs);
+            Assert.Contains(bin + "\nPendiente", report.Text);
+            Assert.Contains(obj + "\nNo se pudo verificar", report.Text);
+            Assert.Contains("Desmarque", report.Text);
+        }
+        else
+        {
+            var completed = scenario is "complete" or "mixed";
+            Assert.Equal(completed || scenario == "decline-second" ? new[] { bin, obj } : [bin], confirmations);
+            Assert.Equal(completed ? new[] { bin, obj } : [bin], handoffs);
+            Assert.Contains(bin + "\n" + (scenario switch
+            {
+                "partial" => "Eliminación parcial",
+                "ambiguous" => "Resultado indeterminado",
+                _ => "Carpeta eliminada permanentemente"
+            }), report.Text);
+            Assert.Contains(obj + "\n" + (scenario switch
+            {
+                "complete" or "mixed" => "Carpeta eliminada permanentemente",
+                "decline-second" => "No se confirmó",
+                "second-tree-changed" or "git-changed" => "No se pudo verificar",
+                _ => "Pendiente"
+            }), report.Text);
+        }
+        var settled = handoffs.ToArray();
+        await command.ExecuteAsync(null);
+        Assert.Equal(settled, handoffs);
+        foreach (var gate in gates)
+            gate(() => throw new InvalidOperationException("Settled root granted another turn."));
+        Assert.Equal(handoffs.Count, turns);
+        Assert.DoesNotContain(unavailable, report.Text);
+        Assert.Equal(markerBytes, File.ReadAllBytes(unavailableMarker));
+
+        Task<ProjectFolderSnapshot?> Observe(ManualScanPlan plan, DotnetCleanupFolderEvidence finding, CancellationToken token) =>
+            scenario == "second-git-unavailable" && finding.FullPath == obj ? Task.FromResult<ProjectFolderSnapshot?>(null)
+                : scanner.ObserveProjectFolderAsync(plan, finding, token);
+
+        Task<ProjectFolderPermanentResult> Execute(ManualScanPlan plan, ProjectFolderSnapshot snapshot,
+            ManualPermanentCommitGate gate, Func<bool> consent, CancellationToken token)
+        {
+            var path = snapshot.Tree.FullPath;
+            if (gates.Count != 0)
+                gates[^1](() => throw new InvalidOperationException("Previous root still grants turns."));
+            handoffs.Add(path);
+            gates.Add(gate);
+            Assert.Equal(handoffs, confirmations);
+            gate(() =>
+            {
+                Assert.True(consent());
+                turns++;
+            });
+            if (path == bin)
+            {
+                if (scenario == "stop")
+                    stop.Command.Execute(null);
+                if (scenario == "marks-changed")
+                    objRow.IsChecked = false;
+                if (scenario == "second-tree-changed")
+                    File.WriteAllText(notes, "changed after the first handoff");
+                if (scenario == "git-changed")
+                    File.AppendAllText(Path.Combine(project, ".git", "config"), "\n# fixture metadata changed\n");
+                if (scenario == "partial")
+                    return Task.FromResult(new ProjectFolderPermanentResult(ProjectFolderPermanentStatus.Partial,
+                        ManualPermanentReason.NativeFailure, 1));
+                if (scenario == "ambiguous")
+                    return Task.FromResult(new ProjectFolderPermanentResult(ProjectFolderPermanentStatus.Deleted,
+                        ManualPermanentReason.None, 1)); // A contradictory report must not advance the batch.
+            }
+            return Task.FromResult(new ProjectFolderPermanentResult(ProjectFolderPermanentStatus.Deleted,
+                ManualPermanentReason.None, snapshot.Tree.Entries.Length));
+        }
+    });
+
+    [Theory]
     [InlineData("obj", "deleted", "Carpeta eliminada permanentemente", 6)]
     [InlineData("bin", "deleted", "Carpeta eliminada permanentemente", 6)]
     [InlineData("obj", "decline", "No se confirmó", 0)]
@@ -269,6 +431,7 @@ public sealed class InspectionProjectFolderActionTests
     [Theory]
     [InlineData("obj", "confirm")]
     [InlineData("bin", "confirm")]
+    [InlineData("both", "confirm")]
     [InlineData("obj", "close")]
     [InlineData("bin", "changed")]
     [InlineData("obj", "ignore")]
@@ -283,8 +446,12 @@ public sealed class InspectionProjectFolderActionTests
         for (var directory = new DirectoryInfo(fixtureParent); directory is not null; directory = directory.Parent)
             Assert.False(directory.Attributes.HasFlag(FileAttributes.ReparsePoint));
 
-        var (root, project, temp) = await InspectionProjectFolderCleanupTests.CreateOwnedProject(build: kind == "bin");
-        var owned = Path.Combine(project, kind);
+        var (root, project, temp) = kind == "both"
+            ? await CreateBothAsync()
+            : await InspectionProjectFolderCleanupTests.CreateOwnedProject(build: kind == "bin");
+        string[] targets = kind == "both" ? [Path.Combine(project, "bin"), Path.Combine(project, "obj")]
+            : [Path.Combine(project, kind)];
+        var owned = targets[0];
         var late = Path.Combine(owned, "created-after-review.txt");
         var settings = Path.Combine(root, "settings.json");
         File.WriteAllText(settings, """{"schemaVersion":1,"disabledRuleIds":[],"protectedPaths":[]}""");
@@ -296,7 +463,7 @@ public sealed class InspectionProjectFolderActionTests
             new ScanProtectionContext(temp, [], settings), TimeProvider.System);
         var before = SnapshotProject();
         var calls = 0;
-        ProjectFolderPermanentResult? nativeResult = null;
+        List<ProjectFolderPermanentResult> nativeResults = [];
         using var view = new InspectionView(scanner, null, null, null, projectFolders: new(
             scanner.InspectDotnetCleanupFoldersAsync, new InspectionProjectFolderCleanup(scanner),
             ExecuteOwnedOnly));
@@ -320,16 +487,18 @@ public sealed class InspectionProjectFolderActionTests
             Assert.Null(model.ProjectFolderPreview);
             Assert.False(review.IsEnabled);
             var rows = model.ProjectFolderGroups.SelectMany(group => group.Folders).ToArray();
-            Assert.True(Assert.Single(rows, row => row.FullPath == owned).IsChecked);
-            foreach (var row in rows.Where(row => row.FullPath != owned))
+            foreach (var target in targets)
+                Assert.True(Assert.Single(rows, row => row.FullPath == target).IsChecked);
+            foreach (var row in rows.Where(row => !targets.Contains(row.FullPath)))
                 row.IsChecked = false;
             Find<Button>(view, "InspectionReviewMarkedProjectFolders").Command.Execute(null);
-            Assert.Equal(owned, Assert.IsType<InspectionProjectFolderPreview>(model.ProjectFolderPreview).PathsText);
+            Assert.Equal(targets, Assert.IsType<InspectionProjectFolderPreview>(model.ProjectFolderPreview).Paths);
             Assert.True(review.IsEnabled);
 
             var hooks = owner.Dispatcher.Hooks;
             Exception? dialogFailure = null;
-            var inspectedDialog = false;
+            var inspectedDialogs = 0;
+            ProjectFolderConfirmationDialog? lastDialog = null;
             var watchdogExpired = false;
             var abort = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
             abort.Tick += (_, _) =>
@@ -349,17 +518,16 @@ public sealed class InspectionProjectFolderActionTests
                 hooks.OperationCompleted -= RespondToOwnedDialog;
             }
             Assert.Null(dialogFailure);
-            Assert.True(inspectedDialog, "No visible project-folder confirmation was observed.");
+            Assert.Equal(targets.Length, inspectedDialogs);
             Assert.Equal(scenario == "ignore", watchdogExpired);
             var result = Find<TextBox>(view, "InspectionProjectFolderOutcome").Text;
             Assert.StartsWith(owned + "\n", result);
             Assert.False(model.IsProjectFolderActionRunning);
-            Assert.Equal(scenario == "confirm" ? 1 : 0, calls);
-            Assert.True((scenario != "confirm") == Directory.Exists(owned), $"{nativeResult}\n{result}");
-            if (scenario == "confirm")
-                Assert.Equal(ProjectFolderPermanentStatus.Deleted, nativeResult?.Status);
-            else
-                Assert.Null(nativeResult);
+            Assert.Equal(scenario == "confirm" ? targets.Length : 0, calls);
+            Assert.Equal(calls, nativeResults.Count);
+            foreach (var target in targets)
+                Assert.True((scenario != "confirm") == Directory.Exists(target), $"{target}\n{result}");
+            Assert.All(nativeResults, native => Assert.Equal(ProjectFolderPermanentStatus.Deleted, native.Status));
             Assert.Contains(scenario switch
             {
                 "confirm" => "Carpeta eliminada permanentemente.",
@@ -367,8 +535,9 @@ public sealed class InspectionProjectFolderActionTests
                 _ => "No se inició la eliminación."
             }, result);
 
-            var expected = before.Where(entry => scenario != "confirm" ||
-                !entry.Path.StartsWith(owned + Path.DirectorySeparatorChar, StringComparison.Ordinal));
+            if (kind == "both")
+                Assert.Contains(targets[1] + "\nCarpeta eliminada permanentemente.", result);
+            var expected = before.Where(entry => scenario != "confirm" || !IsInside(entry.Path, targets));
             if (scenario == "changed")
                 expected = expected.Append((late, Convert.ToBase64String("late fixture file"u8)));
             Assert.Equal(expected.OrderBy(entry => entry.Path, StringComparer.Ordinal), SnapshotProject());
@@ -376,22 +545,23 @@ public sealed class InspectionProjectFolderActionTests
             void RespondToOwnedDialog(object? sender, DispatcherHookEventArgs args)
             {
                 if (owner.OwnedWindows.Cast<Window>().OfType<ProjectFolderConfirmationDialog>()
-                    .SingleOrDefault(window => window.IsLoaded && window.IsVisible) is not { } dialog)
+                    .SingleOrDefault(window => window.IsLoaded && window.IsVisible) is not { } dialog ||
+                    ReferenceEquals(lastDialog, dialog))
                     return;
-                hooks.OperationCompleted -= RespondToOwnedDialog;
-                inspectedDialog = true;
+                lastDialog = dialog;
                 try
                 {
+                    var target = targets[inspectedDialogs++];
                     Assert.Same(owner, dialog.Owner);
                     var path = Find<TextBox>(dialog, "ProjectFolderConfirmationPath");
                     var cancel = Find<Button>(dialog, "ProjectFolderCancel");
                     var confirm = Find<Button>(dialog, "ProjectFolderConfirmPermanent");
-                    Assert.Equal(owned, path.Text);
+                    Assert.Equal(target, path.Text);
                     Assert.True(path.IsReadOnly);
                     Assert.Same(cancel, FocusManager.GetFocusedElement(dialog));
                     Assert.False(confirm.IsDefault);
-                    Assert.True(Directory.Exists(owned));
-                    Assert.Equal(before, SnapshotProject());
+                    Assert.True(Directory.Exists(target));
+                    Assert.Equal(before.Where(entry => !IsInside(entry.Path, targets.Take(calls))), SnapshotProject());
                     if (scenario == "ignore")
                         return;
                     if (scenario == "close")
@@ -419,14 +589,23 @@ public sealed class InspectionProjectFolderActionTests
         async Task<ProjectFolderPermanentResult> ExecuteOwnedOnly(ManualScanPlan plan, ProjectFolderSnapshot snapshot,
             ManualPermanentCommitGate gate, Func<bool> consent, CancellationToken token)
         {
-            calls++;
             Assert.Equal("confirm", scenario);
-            Assert.Equal(owned, snapshot.Tree.FullPath);
+            var target = targets[calls++];
+            Assert.Equal(target, snapshot.Tree.FullPath);
             Assert.Equal(project, snapshot.Tree.ProjectPath);
-            Assert.Equal(kind, snapshot.Git.RepositoryRelativePath);
+            Assert.Equal(Path.GetFileName(target), snapshot.Git.RepositoryRelativePath);
             var result = await scanner.DeleteProjectFolderPermanentAsync(plan, snapshot, gate, consent, token);
-            nativeResult = result;
+            nativeResults.Add(result);
             return result;
+        }
+
+        static bool IsInside(string path, IEnumerable<string> targetFolders) => targetFolders.Any(target =>
+            path.StartsWith(target + Path.DirectorySeparatorChar, StringComparison.Ordinal));
+
+        static async Task<(string Root, string Project, string Temp)> CreateBothAsync()
+        {
+            var (root, project, temp, _) = await InspectionProjectFolderCleanupTests.CreateMarkedProject();
+            return (root, project, temp);
         }
 
         (string Path, string Base64)[] SnapshotProject() => Directory.EnumerateFiles(project, "*", SearchOption.AllDirectories)
