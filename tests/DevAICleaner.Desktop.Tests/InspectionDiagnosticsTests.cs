@@ -566,18 +566,39 @@ public sealed class InspectionDiagnosticsTests
     [Fact]
     public Task ReattachingDuringNpmRetirementPreservesTheExistingSavedRootPicker() => OnSta(async () =>
     {
-        using var fixture = new Fixture();
-        using var other = new Fixture();
-        using var store = new RuleEditorTests.Fixture();
-        using var npm = new NpmFixture(fixture.Temp, edited: false);
-        using var view = new InspectionView(fixture.Scanner);
+        var (root, project, temp) = await InspectionProjectFolderCleanupTests.CreateOwnedProject(build: false);
+        using var npm = new NpmFixture(project, edited: false);
+        var settingsDirectory = Directory.CreateDirectory(Path.Combine(root, "prefs")).FullName;
+        var settings = Path.Combine(settingsDirectory, "settings.json");
+        File.WriteAllText(settings, """{"schemaVersion":1,"disabledRuleIds":[],"protectedPaths":[]}""");
+        var context = new ScanProtectionContext(temp, [], settings);
+        var scanner = new WindowsScanner(context);
+        var savedFolder = Directory.CreateDirectory(Path.Combine(root, "saved")).FullName;
+        var chosen = Path.Combine(savedFolder, "draft.txt");
+        File.WriteAllText(chosen, "Synthetic draft to inspect");
+        var before = File.ReadAllBytes(chosen);
+        (Window Owner, string Root)? picked = null;
+        using var view = new InspectionView(scanner, null, null, null, (owner, initial) =>
+        {
+            Assert.Null(picked);
+            picked = (owner, initial);
+            return chosen;
+        }, projectFolders: new(scanner.InspectDotnetCleanupFoldersAsync, new InspectionProjectFolderCleanup(scanner),
+            (_, _, _, _, _) => throw new InvalidOperationException("No deletion handoff is allowed.")),
+            testProjectFolderPresenter: _ => throw new InvalidOperationException("No review should open."));
         var host = new Window { Content = view, Width = 880, Height = 690, ShowInTaskbar = false, ShowActivated = false };
         try
         {
             host.Show();
             await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
             var model = Assert.IsType<InspectionViewModel>(view.DataContext);
-            await PrepareProjectFolder(model, fixture);
+            var store = new DetectionCatalogStore(settingsDirectory);
+            var preferences = new InspectionPreferences(() => store);
+            preferences.Update(new(RuleEditorChange.Refreshed, CatalogStatus.Ready, null, store.Open().Snapshot!));
+            model.BindPreferences(preferences);
+            preferences.Changed += model.OnPreferencesChanged;
+            Assert.True(model.AddRoots([project]));
+            await model.PrepareScopeCommand.ExecuteAsync(null);
             await model.AnalyzeCommand.ExecuteAsync(null);
             Assert.Equal(npm.Modules, model.NpmProjectPath);
             var reattached = false;
@@ -593,15 +614,13 @@ public sealed class InspectionDiagnosticsTests
             view.DataContext = null;
             Assert.True(reattached);
             Assert.Same(model, view.DataContext);
-            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
-            var preferences = new InspectionPreferences(() => store.Store);
-            preferences.Update(new(RuleEditorChange.Refreshed, CatalogStatus.Ready, null, store.Read()));
-            model.BindPreferences(preferences);
-            preferences.Changed += model.OnPreferencesChanged;
-            var context = new ScanProtectionContext(other.Temp, [], fixture.Settings);
-            var registry = new ApprovedRootRegistry(store.Settings, context);
-            var current = registry.Open(ScanSettings.Default).Snapshot!;
-            Assert.Equal(ApprovedRootStatus.Ready, registry.Approve(current, fixture.Temp, ScanSettings.Default).Status);
+            Assert.Null(model.NpmProjectPath);
+            model.SelectedProjectFolder = Assert.Single(model.ProjectFolders);
+            Assert.Equal(Path.Combine(project, "obj"), model.SelectedProjectFolder!.FullPath);
+            Assert.True(model.ReviewProjectFolderPermanentCommand.CanExecute(null));
+            var registry = new ApprovedRootRegistry(settingsDirectory, context);
+            var current = Assert.IsType<ApprovedRootSnapshot>(registry.Open(ScanSettings.Default).Snapshot);
+            Assert.Equal(ApprovedRootStatus.Ready, registry.Approve(current, savedFolder, ScanSettings.Default).Status);
             using var saved = new ApprovedRootsViewModel(() => registry, model, () => null, () => true, () => { });
             await saved.RefreshCommand.ExecuteAsync(null);
             saved.SelectedRow = Assert.Single(saved.Rows);
@@ -609,9 +628,18 @@ public sealed class InspectionDiagnosticsTests
             await saved.UseCommand.ExecuteAsync(null);
             await model.PrepareScopeCommand.ExecuteAsync(null);
             await model.AnalyzeCommand.ExecuteAsync(null);
-            Assert.True(model.ManualFiles.Available);
+            var button = Find<Button>(view, "InspectionPickManualFile");
+            Assert.True(button.IsVisible && button.IsEnabled);
+            await model.PickManualFileCommand.ExecuteAsync(null);
+            Assert.Equal((host, savedFolder), picked!.Value);
+            var row = Assert.Single(model.ManualFiles.Rows);
+            Assert.Equal(chosen, row.FullPath);
+            Assert.Equal("Solo lectura", row.State);
+            Assert.Equal("Archivo comprobado en solo lectura. No se autorizó ninguna acción.", model.ManualFiles.Status);
             Assert.Null(model.NpmProjectPath);
+            Assert.Empty(model.ProjectFolders);
             Assert.Empty(model.ActionRows);
+            Assert.Equal(before, File.ReadAllBytes(chosen));
         }
         finally { host.Close(); }
     });
