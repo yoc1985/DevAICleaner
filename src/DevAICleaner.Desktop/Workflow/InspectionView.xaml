@@ -222,6 +222,36 @@
                     </Expander>
                 </StackPanel>
 
+                <GroupBox Header="Carpetas completas de proyectos .NET" Margin="0,6,0,4"
+                          Visibility="{Binding HasProjectFolderPanel, Converter={StaticResource BooleanToVisibility}, FallbackValue=Collapsed}"
+                          AutomationProperties.AutomationId="InspectionProjectFolders">
+                    <StackPanel Margin="6">
+                        <TextBlock TextWrapping="Wrap" Text="Estos resultados son independientes de los archivos marcados. Elija una carpeta para comprobar si se puede eliminar de forma permanente." />
+                        <Label Content="Carpeta _completa:" Target="{Binding ElementName=ProjectFolderPicker}" />
+                        <ComboBox x:Name="ProjectFolderPicker" IsSynchronizedWithCurrentItem="False" MaxDropDownHeight="174"
+                                  ItemsSource="{Binding ProjectFolders}" SelectedItem="{Binding SelectedProjectFolder, Mode=TwoWay}"
+                                  AutomationProperties.AutomationId="InspectionProjectFolderPicker"
+                                  AutomationProperties.Name="Carpeta completa de proyecto .NET">
+                            <ComboBox.ItemTemplate>
+                                <DataTemplate>
+                                    <TextBlock Text="{Binding FullPath}" TextTrimming="CharacterEllipsis" ToolTip="{Binding FullPath}" />
+                                </DataTemplate>
+                            </ComboBox.ItemTemplate>
+                        </ComboBox>
+                        <WrapPanel Margin="0,6,0,0">
+                            <Button Content="Revisar eliminación permanente…" Command="{Binding ReviewProjectFolderPermanentCommand}"
+                                    IsDefault="False" AutomationProperties.AutomationId="InspectionReviewProjectFolderPermanent" />
+                            <Button Content="Detener solicitud" Command="{Binding StopProjectFolderCommand}"
+                                    Visibility="{Binding IsProjectFolderActionRunning, Converter={StaticResource BooleanToVisibility}, FallbackValue=Collapsed}"
+                                    IsDefault="False" AutomationProperties.AutomationId="InspectionStopProjectFolder" />
+                        </WrapPanel>
+                        <TextBox Text="{Binding ProjectFolderActionReport, Mode=OneWay, TargetNullValue=''}" TextWrapping="Wrap"
+                                 IsReadOnly="True" MaxHeight="110" VerticalScrollBarVisibility="Auto"
+                                 AutomationProperties.Name="Ruta exacta y resultado de la carpeta"
+                                 AutomationProperties.AutomationId="InspectionProjectFolderOutcome" />
+                    </StackPanel>
+                </GroupBox>
+
                 <WrapPanel Margin="0,2,0,4">
                     <Label Content="_Buscar:" Target="{Binding ElementName=SearchBox}" />
                     <TextBox x:Name="SearchBox" Width="140" Margin="0,0,8,0" VerticalAlignment="Center"

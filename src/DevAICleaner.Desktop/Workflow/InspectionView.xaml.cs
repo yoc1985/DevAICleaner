@@ -26,17 +26,19 @@ public partial class InspectionView : UserControl, IDisposable
     // uses owned WPF dialogs.
     internal InspectionView(IReadOnlyScanner scanner, IManualCleanupOperation? recycle,
         IManualCleanupOperation? permanentDelete, Func<CleanupReviewBinding, bool>? testPresenter,
-        Func<Window, string, string?>? testFilePicker = null)
+        Func<Window, string, string?>? testFilePicker = null, InspectionProjectFolderServices? projectFolders = null,
+        Func<ProjectFolderConfirmation, bool>? testProjectFolderPresenter = null)
     {
         ArgumentNullException.ThrowIfNull(scanner);
         model = new(new InspectionScanner(scanner), new WindowsPathActions(), manualScanner: scanner as WindowsScanner,
             recycle: recycle, permanentDelete: permanentDelete,
             presentCleanup: binding => PresentCleanup(binding, testPresenter),
-            pickManualFile: root => PresentManualFilePicker(root, testFilePicker));
+            pickManualFile: root => PresentManualFilePicker(root, testFilePicker), projectFolderServices: projectFolders,
+            presentProjectFolder: testProjectFolderPresenter ?? PresentProjectFolder);
         InitializeComponent();
         DataContext = model;
         Loaded += (_, _) => UpdateManualFileView();
-        Unloaded += (_, _) => model.SetManualFileViewAttached(false);
+        Unloaded += (_, _) => SetInspectionViewAttached(false);
         IsVisibleChanged += (_, _) => UpdateManualFileView();
         DataContextChanged += (_, _) => UpdateManualFileView();
         if (model.CanReviewRecycle || model.CanReviewPermanentDelete)
@@ -55,8 +57,25 @@ public partial class InspectionView : UserControl, IDisposable
             DeleteAvailabilityColumn.Visibility = MarkedDeleteColumn.Visibility = SimulatedDeleteColumn.Visibility = Visibility.Collapsed;
     }
 
-    private void UpdateManualFileView() => model.SetManualFileViewAttached(
+    private void UpdateManualFileView() => SetInspectionViewAttached(
         IsLoaded && IsVisible && ReferenceEquals(DataContext, model) && Window.GetWindow(this) is not null);
+
+    private void SetInspectionViewAttached(bool attached)
+    {
+        model.SetProjectFolderViewAttached(attached);
+        model.SetManualFileViewAttached(attached);
+    }
+
+    private bool PresentProjectFolder(ProjectFolderConfirmation confirmation)
+    {
+        if (!IsLoaded || !IsVisible || !ReferenceEquals(DataContext, model) ||
+            Window.GetWindow(this) is not { IsVisible: true } owner)
+            return false;
+        AttachCleanupOwner(owner);
+        var dialog = new ProjectFolderConfirmationDialog(confirmation) { Owner = owner };
+        return dialog.ShowDialog() == true && IsLoaded && IsVisible && owner.IsVisible &&
+            ReferenceEquals(DataContext, model) && ReferenceEquals(Window.GetWindow(this), owner);
+    }
 
     private string? PresentManualFilePicker(string root, Func<Window, string, string?>? testPicker)
     {
@@ -93,23 +112,32 @@ public partial class InspectionView : UserControl, IDisposable
         if (!ReferenceEquals(DataContext, model))
             return false;
         var owner = Window.GetWindow(this);
-        if (!ReferenceEquals(owner, cleanupOwner))
-        {
-            DetachCleanupOwner();
-            cleanupOwner = owner;
-            if (owner is not null)
-            {
-                owner.Closing += CleanupOwner_Closing;
-                owner.Closed += CleanupOwner_Closed;
-            }
-        }
+        AttachCleanupOwner(owner);
         return testPresenter is not null ? testPresenter(binding)
             : IsVisible && owner is not null && CleanupConfirmation.ShowOwned(owner, binding);
     }
 
+    private void AttachCleanupOwner(Window? owner)
+    {
+        if (ReferenceEquals(owner, cleanupOwner))
+            return;
+        DetachCleanupOwner();
+        cleanupOwner = owner;
+        if (owner is not null)
+        {
+            owner.Closing += CleanupOwner_Closing;
+            owner.Closed += CleanupOwner_Closed;
+        }
+    }
+
     private void CleanupOwner_Closing(object? sender, CancelEventArgs args)
     {
-        if (model.IsExecutingCleanup)
+        if (model.IsProjectFolderActionRunning)
+        {
+            args.Cancel = true;
+            model.RevokeProjectFolderAction();
+        }
+        else if (model.IsExecutingCleanup)
         {
             // Do not tear down the UI while the result of a handoff is outstanding.
             // After the batch settles, the user can read the report and close again.
@@ -187,7 +215,7 @@ public partial class InspectionView : UserControl, IDisposable
     public void Dispose()
     {
         Dispatcher.VerifyAccess();
-        model.SetManualFileViewAttached(false);
+        SetInspectionViewAttached(false);
         DetachCleanupOwner();
         model.PropertyChanged -= Model_PropertyChanged;
         model.Dispose();
