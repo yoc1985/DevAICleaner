@@ -42,6 +42,11 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
     private sealed record FolderDiagnosisOwner(long Generation, CatalogSnapshot? Preferences, SavedScope? Source,
         CancellationToken ScanToken);
     private FolderDiagnosisOwner? folderDiagnosisOwner;
+    private sealed record NpmProjectFinding(FolderDiagnosisOwner Owner, ManualScanPlan Plan, ScanSettings Restrictions,
+        long ViewRevision, string FullPath);
+    private NpmProjectFinding? npmProjectFinding;
+    private bool npmProjectViewAttached;
+    private long npmProjectViewRevision;
     private ImmutableArray<InspectionRow> visibleRows = [];
     private InspectionRow? focusedRow;
     private long focusRevision;
@@ -282,12 +287,68 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
     public InspectionDiagnosis? Diagnostics =>
         folderDiagnosisOwner is not { } owner || CanOwnFolderDiagnosis(owner) ? diagnostics : null;
     public bool HasDiagnostics => Diagnostics is not null;
+    public string? NpmProjectPath => npmProjectFinding is { } finding && CanOwnNpmProject(finding)
+        ? finding.FullPath : null;
 
     private bool CanOwnFolderDiagnosis(FolderDiagnosisOwner owner) =>
         !disposed && Mode == CleanMode.AiDev && IsFolderScope && owner.Generation == generation &&
         PreferencesReady && ReferenceEquals(preferences?.Snapshot, owner.Preferences) &&
         ReferenceEquals(savedScope, owner.Source) &&
         (!owner.ScanToken.CanBeCanceled || !cancelRequested && !owner.ScanToken.IsCancellationRequested);
+
+    internal void SetNpmProjectViewAttached(bool attached)
+    {
+        if (disposed || npmProjectViewAttached == attached)
+            return;
+        npmProjectViewAttached = attached;
+        ++npmProjectViewRevision;
+        ClearNpmProject();
+    }
+
+    private bool CanOwnNpmProject(NpmProjectFinding finding) =>
+        npmProjectViewAttached && finding.ViewRevision == npmProjectViewRevision && finding.Owner.Source is null &&
+        Roots.Length == 1 && ReferenceEquals(completePlan, finding.Plan) &&
+        ReferenceEquals(sessionSettings, finding.Restrictions) && CanOwnFolderDiagnosis(finding.Owner);
+
+    private async Task<NpmProjectFinding?> FindNpmProjectAsync(ManualScanPlan plan, string project,
+        FolderDiagnosisOwner owner, ScanSettings restrictions, long viewRevision)
+    {
+        // The native helper checks the selected project and current policy. This is
+        // only a point-in-time display, not a selection or cleanup-admission seam.
+        var result = new NpmProjectFinding(owner, plan, restrictions, viewRevision, Path.Combine(project, "node_modules"));
+        if (manualScanner is null || !CanOwnNpmProject(result))
+            return null;
+        try
+        {
+            var evidence = await manualScanner.InspectNpmProjectFolderAsync(plan, owner.ScanToken);
+            return evidence is { Entries: [{ RelativePath: "", Directory: true }, ..] } &&
+                evidence.ProjectPath == project && evidence.FullPath == result.FullPath && CanOwnNpmProject(result)
+                ? result : null;
+        }
+        catch (Exception) { return null; } // Do not replace the completed primary report.
+    }
+
+    private void PublishNpmProject(NpmProjectFinding finding)
+    {
+        if (!CanOwnNpmProject(finding))
+            return;
+        npmProjectFinding = finding;
+        OnPropertyChanged(nameof(NpmProjectPath));
+        if (!ReferenceEquals(npmProjectFinding, finding))
+            return;
+        if (CanOwnNpmProject(finding))
+            npmProjectFinding = finding with { Owner = finding.Owner with { ScanToken = default } };
+        else
+            ClearNpmProject();
+    }
+
+    private void ClearNpmProject()
+    {
+        if (npmProjectFinding is null)
+            return;
+        npmProjectFinding = null;
+        OnPropertyChanged(nameof(NpmProjectPath));
+    }
 
     public SimulationPreview? Preview
     {
@@ -436,6 +497,7 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
         var request = plan is null && folderScope ? new ScanRequest(scanMode, Roots, restrictions) : null;
         var current = ++generation;
         var viewRevision = manualFileViewRevision;
+        var npmViewRevision = npmProjectViewRevision;
         IsScanning = true;
         if (current != generation)
             return;
@@ -455,6 +517,7 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
         var pump = PumpProgressAsync(current, mailbox, stopProgress.Token);
         ManualFileObservation? offer = null;
         FolderDiagnosisOwner? projectFolder = null;
+        NpmProjectFinding? npmProject = null;
         ImmutableArray<DotnetCleanupFolderEvidence> exactFindings = [];
         CancellationTokenSource? savedGeneration = null;
         try
@@ -574,6 +637,9 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
                 if (!exactFindings.IsEmpty && CanFindProjectFolders() && !await CheckPreferencesAsync(token))
                     exactFindings = [];
             }
+            if (complete && plan is not null && projectFolder is { } npmOwner &&
+                preparation is { Status: ScanStatus.Complete, Roots: [{ Omission: null, SearchPath: { } npmRoot }] })
+                npmProject = await FindNpmProjectAsync(plan, npmRoot, npmOwner, restrictions, npmViewRevision);
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
@@ -638,6 +704,8 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
                     savedGeneration = null; // The view now owns this exact observation and token.
                     SetManualFiles(new(true, [], "Elija un archivo directo de la carpeta aprobada."));
                 }
+                if (npmProject is not null)
+                    PublishNpmProject(npmProject);
             }
             finally
             {
@@ -1062,6 +1130,9 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
     private void ClearSnapshot()
     {
         var current = generation;
+        ClearNpmProject();
+        if (current != generation)
+            return;
         RevokeProjectFolderAction();
         publishingProjectFolders = default;
         SetProjectFolders([]);

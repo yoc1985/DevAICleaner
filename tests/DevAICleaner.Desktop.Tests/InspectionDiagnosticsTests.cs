@@ -446,6 +446,106 @@ public sealed class InspectionDiagnosticsTests
         Assert.Empty(model.ActionRows);
     });
 
+    [Theory]
+    [InlineData("matched")]
+    [InlineData("edited")]
+    [InlineData("partial")]
+    [InlineData("cancel")]
+    [InlineData("detach")]
+    public Task NpmProjectPathIsReadOnlyAndBoundToTheCurrentInspection(string scenario) => OnSta(async () =>
+    {
+        using var fixture = new Fixture();
+        using var npm = new NpmFixture(fixture.Temp, scenario == "edited");
+        using var view = new InspectionView(fixture.Scanner);
+        var window = new Window
+        {
+            Content = view, Width = 880, Height = 690, ShowInTaskbar = false, ShowActivated = false
+        };
+        try
+        {
+            window.Show();
+            var model = Assert.IsType<InspectionViewModel>(view.DataContext);
+            var panel = Find<GroupBox>(view, "InspectionNpmProject");
+            var path = Find<TextBox>(panel, "InspectionNpmProjectPath");
+            Assert.Equal(Visibility.Collapsed, panel.Visibility);
+            bool retiredDuringPublication = false;
+            model.PropertyChanged += (_, change) =>
+            {
+                if (change.PropertyName != "NpmProjectPath" || retiredDuringPublication ||
+                    scenario is not ("cancel" or "detach"))
+                    return;
+                retiredDuringPublication = true;
+                if (scenario == "cancel")
+                    model.AnalyzeCommand.Cancel();
+                else
+                    window.Content = null;
+            };
+
+            var before = npm.ReadFiles();
+            await PrepareProjectFolder(model, fixture, scenario == "partial");
+            await model.AnalyzeCommand.ExecuteAsync(null);
+            await Dispatcher.CurrentDispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
+
+            Assert.Equal(scenario == "matched" ? Visibility.Visible : Visibility.Collapsed, panel.Visibility);
+            Assert.Equal(scenario == "matched" ? npm.Modules : "", path.Text);
+            Assert.True(path.IsReadOnly);
+            Assert.Empty(Descendants(panel).OfType<Button>());
+            Assert.Empty(model.ActionRows);
+            Assert.Empty(model.ProjectFolders);
+            Assert.Equal(scenario is "cancel" or "detach", retiredDuringPublication);
+            Assert.Equal(before, npm.ReadFiles());
+
+            if (scenario == "matched")
+            {
+                model.OnPreferencesChanged();
+                Assert.Equal(Visibility.Collapsed, panel.Visibility);
+                Assert.Empty(path.Text);
+            }
+        }
+        finally { window.Close(); }
+    });
+
+    private sealed class NpmFixture : IDisposable
+    {
+        // Same immutable npm tarball and lock shape exercised by the Scan fixture.
+        private const string Packed = "H4sIAAAAAAAC/+3TSwrCMBCA4VkL3iHMWuNEkwi9hicIbahVm4Q2Pop4d0GlG12WgiXfZmB2A/MHkx9NaVfhPfmh9Q4GRkRaSvZr/6KIwUZpEkJrkgxICCUFA4IRnNtoGiAa4EgiYv38E3d0praYYVGqpb86W+ACL7ZpK+8wQ8GJEz7mM0gmKfT9dydvCh5vEcbuf7396l+q1P8odp2LexurnLlQs88XpNyTJEkm7wlLSravAAwAAA==";
+        private const string Integrity = "sha512-y6G8sWp9mIdkEDyR+z7rpo3ldna6DVWHWXXeXLmwYBXmbrEMj5Dr5FkUxiTpJFQK1+qYRw5pvSJnvQA6D/vTzw==";
+        private const string RootManifest = """{"name":"dg5-root","version":"1.0.0","private":true,"dependencies":{"dg5-owned":"file:dg5-owned-1.0.0.tgz"}}""";
+        private const string RootEntry = """{"name":"dg5-root","version":"1.0.0","dependencies":{"dg5-owned":"file:dg5-owned-1.0.0.tgz"}}""";
+        private readonly string package;
+        private readonly string[] files;
+
+        internal NpmFixture(string project, bool edited)
+        {
+            Modules = Path.Combine(project, "node_modules");
+            package = Directory.CreateDirectory(Path.Combine(Modules, "dg5-owned")).FullName;
+            var entry = $$"""{"version":"1.0.0","resolved":"file:dg5-owned-1.0.0.tgz","integrity":"{{Integrity}}"}""";
+            File.WriteAllText(Path.Combine(project, "package.json"), RootManifest);
+            File.WriteAllBytes(Path.Combine(project, "dg5-owned-1.0.0.tgz"), Convert.FromBase64String(Packed));
+            const string header = """{"name":"dg5-root","version":"1.0.0","lockfileVersion":3,"requires":true,"packages":{""";
+            File.WriteAllText(Path.Combine(project, "package-lock.json"), header + "\"\":" + RootEntry
+                + ",\"node_modules/dg5-owned\":" + entry + "}}");
+            File.WriteAllText(Path.Combine(Modules, ".package-lock.json"), header
+                + "\"node_modules/dg5-owned\":" + entry + "}}");
+            File.WriteAllText(Path.Combine(package, "package.json"), """{"name":"dg5-owned","version":"1.0.0"}""" + "\r\n");
+            File.WriteAllText(Path.Combine(package, "payload.txt"), edited ? "Synthetic npm Payload\r\n" : "Synthetic npm payload\r\n");
+            files = [Path.Combine(project, "package.json"), Path.Combine(project, "dg5-owned-1.0.0.tgz"),
+                Path.Combine(project, "package-lock.json"), Path.Combine(Modules, ".package-lock.json"),
+                Path.Combine(package, "package.json"), Path.Combine(package, "payload.txt")];
+        }
+
+        internal string Modules { get; }
+        internal string[] ReadFiles() => files.Select(file => Convert.ToBase64String(File.ReadAllBytes(file))).ToArray();
+
+        public void Dispose()
+        {
+            foreach (var file in files)
+                File.Delete(file);
+            Directory.Delete(package);
+            Directory.Delete(Modules);
+        }
+    }
+
     private static async Task PrepareProjectFolder(InspectionViewModel model, Fixture fixture, bool partial = false)
     {
         model.Mode = CleanMode.AiDev;

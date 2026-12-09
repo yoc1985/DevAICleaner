@@ -62,6 +62,7 @@ public partial class InspectionView : UserControl, IDisposable
 
     private void SetInspectionViewAttached(bool attached)
     {
+        model.SetNpmProjectViewAttached(attached);
         model.SetProjectFolderViewAttached(attached);
         model.SetManualFileViewAttached(attached);
     }
