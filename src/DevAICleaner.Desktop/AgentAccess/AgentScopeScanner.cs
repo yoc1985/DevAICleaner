@@ -20,6 +20,7 @@ internal sealed record AgentScan(ScanScopeStatus Status, ScanState State, int Vi
 internal interface IAgentScopeScanner
 {
     Task<AgentBinding> BindAsync(IReadOnlyList<ScanScopeSelection> roots, ScanSettings settings, CancellationToken token);
+    object? ReadBoundRootKey(IDisposable? binding, int rootIndex) => null;
     Task<ScanScopeStatus> ValidateAsync(IDisposable binding, ScanSettings settings, CancellationToken token);
     Task<AgentScan> ScanAsync(IDisposable binding, CleanMode mode, IReadOnlyList<int> indices, ScanSettings settings,
         ScanLimits limits, IProgress<ScanProgress> progress, CancellationToken token);
@@ -33,6 +34,9 @@ internal sealed class AgentScopeScanner(WindowsScanner scanner) : IAgentScopeSca
         var result = await scanner.BindScopeAsync(roots, settings, cancellationToken: token).ConfigureAwait(false);
         return new(result.Status, result.Scope);
     }
+
+    object? IAgentScopeScanner.ReadBoundRootKey(IDisposable? binding, int rootIndex) =>
+        binding is WindowsScanScope scope ? scanner.ReadBoundRootKey(scope, rootIndex) : null;
 
     // Leave room inside the gateway's five-second exchange deadline for dispatcher and transport work.
     public Task<ScanScopeStatus> ValidateAsync(IDisposable binding, ScanSettings settings, CancellationToken token) =>
