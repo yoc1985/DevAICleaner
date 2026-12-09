@@ -15,6 +15,7 @@ public partial class InspectionView : UserControl, IDisposable
     private readonly InspectionViewModel model;
     private bool? bytesAscending;
     private Window? cleanupOwner;
+    private long attachmentRevision;
 
     public InspectionView(IReadOnlyScanner scanner) : this(scanner, null, null) { }
 
@@ -62,8 +63,13 @@ public partial class InspectionView : UserControl, IDisposable
 
     private void SetInspectionViewAttached(bool attached)
     {
+        var revision = ++attachmentRevision;
         model.SetProjectFolderViewAttached(attached);
+        if (revision != attachmentRevision)
+            return;
         model.SetManualFileViewAttached(attached);
+        if (revision == attachmentRevision)
+            model.SetNpmProjectViewAttached(attached);
     }
 
     private bool PresentProjectFolder(ProjectFolderConfirmation confirmation)

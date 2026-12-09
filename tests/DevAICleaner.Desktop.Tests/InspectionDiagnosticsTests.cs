@@ -10,9 +10,11 @@ using System.Windows.Media;
 using System.Windows.Threading;
 using DevAICleaner.Core;
 using DevAICleaner.Core.RuleEditing;
+using DevAICleaner.Desktop.ApprovedRoots;
 using DevAICleaner.Desktop.RuleEditor;
 using DevAICleaner.Desktop.Tests.RuleEditor;
 using DevAICleaner.Desktop.Workflow;
+using DevAICleaner.Windows.ApprovedRoots;
 using DevAICleaner.Windows.RuleEditing;
 using DevAICleaner.Windows.Scanning;
 
@@ -445,6 +447,243 @@ public sealed class InspectionDiagnosticsTests
         Assert.Empty(Find<ListBox>(view, "InspectionDiagnosticsDetails").Items);
         Assert.Empty(model.ActionRows);
     });
+
+    [Theory]
+    [InlineData("matched")]
+    [InlineData("edited")]
+    [InlineData("partial")]
+    [InlineData("cancel")]
+    [InlineData("detach")]
+    public Task NpmProjectPathIsReadOnlyAndBoundToTheCurrentInspection(string scenario) => OnSta(async () =>
+    {
+        using var fixture = new Fixture();
+        using var npm = new NpmFixture(fixture.Temp, scenario == "edited");
+        using var view = new InspectionView(fixture.Scanner);
+        var window = new Window
+        {
+            Content = view, Width = 880, Height = 690, ShowInTaskbar = false, ShowActivated = false
+        };
+        try
+        {
+            window.Show();
+            var model = Assert.IsType<InspectionViewModel>(view.DataContext);
+            var panel = Find<GroupBox>(view, "InspectionNpmProject");
+            var path = Find<TextBox>(panel, "InspectionNpmProjectPath");
+            Assert.Equal(Visibility.Collapsed, panel.Visibility);
+            bool retiredDuringPublication = false;
+            model.PropertyChanged += (_, change) =>
+            {
+                if (change.PropertyName != "NpmProjectPath" || retiredDuringPublication ||
+                    scenario is not ("cancel" or "detach"))
+                    return;
+                retiredDuringPublication = true;
+                if (scenario == "cancel")
+                    model.AnalyzeCommand.Cancel();
+                else
+                    window.Content = null;
+            };
+
+            var before = npm.ReadFiles();
+            await PrepareProjectFolder(model, fixture, scenario == "partial");
+            await model.AnalyzeCommand.ExecuteAsync(null);
+            await Dispatcher.CurrentDispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
+
+            Assert.Equal(scenario == "matched" ? Visibility.Visible : Visibility.Collapsed, panel.Visibility);
+            Assert.Equal(scenario == "matched" ? npm.Modules : "", path.Text);
+            Assert.True(path.IsReadOnly);
+            Assert.Empty(Descendants(panel).OfType<Button>());
+            Assert.Empty(model.ActionRows);
+            Assert.Empty(model.ProjectFolders);
+            Assert.Equal(scenario is "cancel" or "detach", retiredDuringPublication);
+            Assert.Equal(before, npm.ReadFiles());
+
+            if (scenario == "matched")
+            {
+                model.OnPreferencesChanged();
+                Assert.Equal(Visibility.Collapsed, panel.Visibility);
+                Assert.Empty(path.Text);
+            }
+        }
+        finally { window.Close(); }
+    });
+
+    [Fact]
+    public Task CancellingOptionalNpmLeavesTheCompletedDiagnosisAndStatusIntact() => OnSta(async () =>
+    {
+        using var fixture = new Fixture();
+        using var npm = new NpmFixture(fixture.Temp, edited: false);
+        using var project = new ProjectFixture(fixture.Temp);
+        using var view = new InspectionView(fixture.Scanner);
+        var host = new Window { Content = view, Width = 880, Height = 690, ShowInTaskbar = false, ShowActivated = false };
+        try
+        {
+            host.Show();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            var model = Assert.IsType<InspectionViewModel>(view.DataContext);
+            await PrepareProjectFolder(model, fixture);
+            string? complete = null;
+            InspectionDiagnosis? diagnosis = null;
+            var checkpoints = new List<Task>();
+            var cancelled = false;
+            var before = npm.ReadFiles();
+            model.PropertyChanged += (_, change) =>
+            {
+                if (change.PropertyName == nameof(model.StatusText) && complete is null &&
+                    model.StatusText.StartsWith("Análisis completo.", StringComparison.Ordinal))
+                {
+                    complete = model.StatusText;
+                    QueueCancel();
+                }
+                else if (change.PropertyName == nameof(model.IsScanning) && complete is not null && model.IsScanning)
+                    QueueCancel();
+            };
+            await model.AnalyzeCommand.ExecuteAsync(null);
+            await Task.WhenAll(checkpoints);
+            Assert.True(cancelled);
+            Assert.False(model.IsScanning);
+            Assert.False(model.CancelScanCommand.CanExecute(null));
+            Assert.Equal(complete, model.StatusText);
+            Assert.Same(diagnosis, model.Diagnostics);
+            Assert.Null(model.NpmProjectPath);
+            Assert.Equal(before, npm.ReadFiles());
+
+            void QueueCancel()
+            {
+                checkpoints.Add(Dispatcher.CurrentDispatcher.InvokeAsync(() =>
+                {
+                    if (cancelled || !model.CancelScanCommand.CanExecute(null))
+                        return;
+                    diagnosis = Assert.IsType<InspectionDiagnosis>(model.Diagnostics);
+                    Assert.Null(model.NpmProjectPath);
+                    cancelled = true;
+                    model.CancelScanCommand.Execute(null);
+                }, DispatcherPriority.Send).Task);
+            }
+        }
+        finally { host.Close(); }
+    });
+
+    [Fact]
+    public Task ReattachingDuringNpmRetirementPreservesTheExistingSavedRootPicker() => OnSta(async () =>
+    {
+        var (root, project, temp) = await InspectionProjectFolderCleanupTests.CreateOwnedProject(build: false);
+        using var npm = new NpmFixture(project, edited: false);
+        var settingsDirectory = Directory.CreateDirectory(Path.Combine(root, "prefs")).FullName;
+        var settings = Path.Combine(settingsDirectory, "settings.json");
+        File.WriteAllText(settings, """{"schemaVersion":1,"disabledRuleIds":[],"protectedPaths":[]}""");
+        var context = new ScanProtectionContext(temp, [], settings);
+        var scanner = new WindowsScanner(context);
+        var savedFolder = Directory.CreateDirectory(Path.Combine(root, "saved")).FullName;
+        var chosen = Path.Combine(savedFolder, "draft.txt");
+        File.WriteAllText(chosen, "Synthetic draft to inspect");
+        var before = File.ReadAllBytes(chosen);
+        (Window Owner, string Root)? picked = null;
+        using var view = new InspectionView(scanner, null, null, null, (owner, initial) =>
+        {
+            Assert.Null(picked);
+            picked = (owner, initial);
+            return chosen;
+        }, projectFolders: new(scanner.InspectDotnetCleanupFoldersAsync, new InspectionProjectFolderCleanup(scanner),
+            (_, _, _, _, _) => throw new InvalidOperationException("No deletion handoff is allowed.")),
+            testProjectFolderPresenter: _ => throw new InvalidOperationException("No review should open."));
+        var host = new Window { Content = view, Width = 880, Height = 690, ShowInTaskbar = false, ShowActivated = false };
+        try
+        {
+            host.Show();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            var model = Assert.IsType<InspectionViewModel>(view.DataContext);
+            var store = new DetectionCatalogStore(settingsDirectory);
+            var preferences = new InspectionPreferences(() => store);
+            preferences.Update(new(RuleEditorChange.Refreshed, CatalogStatus.Ready, null, store.Open().Snapshot!));
+            model.BindPreferences(preferences);
+            preferences.Changed += model.OnPreferencesChanged;
+            Assert.True(model.AddRoots([project]));
+            await model.PrepareScopeCommand.ExecuteAsync(null);
+            await model.AnalyzeCommand.ExecuteAsync(null);
+            Assert.Equal(npm.Modules, model.NpmProjectPath);
+            var reattached = false;
+            model.PropertyChanged += (_, change) =>
+            {
+                if (change.PropertyName == nameof(model.NpmProjectPath) && model.NpmProjectPath is null &&
+                    view.DataContext is null && !reattached)
+                {
+                    reattached = true;
+                    view.DataContext = model;
+                }
+            };
+            view.DataContext = null;
+            Assert.True(reattached);
+            Assert.Same(model, view.DataContext);
+            Assert.Null(model.NpmProjectPath);
+            model.SelectedProjectFolder = Assert.Single(model.ProjectFolders);
+            Assert.Equal(Path.Combine(project, "obj"), model.SelectedProjectFolder!.FullPath);
+            Assert.True(model.ReviewProjectFolderPermanentCommand.CanExecute(null));
+            var registry = new ApprovedRootRegistry(settingsDirectory, context);
+            var current = Assert.IsType<ApprovedRootSnapshot>(registry.Open(ScanSettings.Default).Snapshot);
+            Assert.Equal(ApprovedRootStatus.Ready, registry.Approve(current, savedFolder, ScanSettings.Default).Status);
+            using var saved = new ApprovedRootsViewModel(() => registry, model, () => null, () => true, () => { });
+            await saved.RefreshCommand.ExecuteAsync(null);
+            saved.SelectedRow = Assert.Single(saved.Rows);
+            Assert.True(saved.UseCommand.CanExecute(null));
+            await saved.UseCommand.ExecuteAsync(null);
+            await model.PrepareScopeCommand.ExecuteAsync(null);
+            await model.AnalyzeCommand.ExecuteAsync(null);
+            var button = Find<Button>(view, "InspectionPickManualFile");
+            Assert.True(button.IsVisible && button.IsEnabled);
+            await model.PickManualFileCommand.ExecuteAsync(null);
+            Assert.Equal((host, savedFolder), picked!.Value);
+            var row = Assert.Single(model.ManualFiles.Rows);
+            Assert.Equal(chosen, row.FullPath);
+            Assert.Equal("Solo lectura", row.State);
+            Assert.Equal("Archivo comprobado en solo lectura. No se autorizó ninguna acción.", model.ManualFiles.Status);
+            Assert.Null(model.NpmProjectPath);
+            Assert.Empty(model.ProjectFolders);
+            Assert.Empty(model.ActionRows);
+            Assert.Equal(before, File.ReadAllBytes(chosen));
+        }
+        finally { host.Close(); }
+    });
+
+    private sealed class NpmFixture : IDisposable
+    {
+        // Same immutable npm tarball and lock shape exercised by the Scan fixture.
+        private const string Packed = "H4sIAAAAAAAC/+3TSwrCMBCA4VkL3iHMWuNEkwi9hicIbahVm4Q2Pop4d0GlG12WgiXfZmB2A/MHkx9NaVfhPfmh9Q4GRkRaSvZr/6KIwUZpEkJrkgxICCUFA4IRnNtoGiAa4EgiYv38E3d0praYYVGqpb86W+ACL7ZpK+8wQ8GJEz7mM0gmKfT9dydvCh5vEcbuf7396l+q1P8odp2LexurnLlQs88XpNyTJEkm7wlLSravAAwAAA==";
+        private const string Integrity = "sha512-y6G8sWp9mIdkEDyR+z7rpo3ldna6DVWHWXXeXLmwYBXmbrEMj5Dr5FkUxiTpJFQK1+qYRw5pvSJnvQA6D/vTzw==";
+        private const string RootManifest = """{"name":"dg5-root","version":"1.0.0","private":true,"dependencies":{"dg5-owned":"file:dg5-owned-1.0.0.tgz"}}""";
+        private const string RootEntry = """{"name":"dg5-root","version":"1.0.0","dependencies":{"dg5-owned":"file:dg5-owned-1.0.0.tgz"}}""";
+        private readonly string package;
+        private readonly string[] files;
+
+        internal NpmFixture(string project, bool edited)
+        {
+            Modules = Path.Combine(project, "node_modules");
+            package = Directory.CreateDirectory(Path.Combine(Modules, "dg5-owned")).FullName;
+            var entry = $$"""{"version":"1.0.0","resolved":"file:dg5-owned-1.0.0.tgz","integrity":"{{Integrity}}"}""";
+            File.WriteAllText(Path.Combine(project, "package.json"), RootManifest);
+            File.WriteAllBytes(Path.Combine(project, "dg5-owned-1.0.0.tgz"), Convert.FromBase64String(Packed));
+            const string header = """{"name":"dg5-root","version":"1.0.0","lockfileVersion":3,"requires":true,"packages":{""";
+            File.WriteAllText(Path.Combine(project, "package-lock.json"), header + "\"\":" + RootEntry
+                + ",\"node_modules/dg5-owned\":" + entry + "}}");
+            File.WriteAllText(Path.Combine(Modules, ".package-lock.json"), header
+                + "\"node_modules/dg5-owned\":" + entry + "}}");
+            File.WriteAllText(Path.Combine(package, "package.json"), """{"name":"dg5-owned","version":"1.0.0"}""" + "\r\n");
+            File.WriteAllText(Path.Combine(package, "payload.txt"), edited ? "Synthetic npm Payload\r\n" : "Synthetic npm payload\r\n");
+            files = [Path.Combine(project, "package.json"), Path.Combine(project, "dg5-owned-1.0.0.tgz"),
+                Path.Combine(project, "package-lock.json"), Path.Combine(Modules, ".package-lock.json"),
+                Path.Combine(package, "package.json"), Path.Combine(package, "payload.txt")];
+        }
+
+        internal string Modules { get; }
+        internal string[] ReadFiles() => files.Select(file => Convert.ToBase64String(File.ReadAllBytes(file))).ToArray();
+
+        public void Dispose()
+        {
+            foreach (var file in files)
+                File.Delete(file);
+            Directory.Delete(package);
+            Directory.Delete(Modules);
+        }
+    }
 
     private static async Task PrepareProjectFolder(InspectionViewModel model, Fixture fixture, bool partial = false)
     {
