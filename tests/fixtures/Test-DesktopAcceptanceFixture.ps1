@@ -67,12 +67,14 @@ function Assert-Collision([scriptblock] $Create) {
 }
 
 function Assert-Refused([string] $Developer, [string] $TestTemp, [string] $Reason) {
+    $tempCount = @([IO.Directory]::EnumerateFileSystemEntries($temp)).Count
+    $devCount = @([IO.Directory]::EnumerateFileSystemEntries($development)).Count
     $failure = $null
     try { $null = & $generator -DeveloperParent $Developer -TestOnlyTempParent $TestTemp }
     catch { $failure = $_ }
     Assert ($failure -and $failure.Exception.Message -match $Reason) "Expected refusal '$Reason' for '$Developer'; got: $failure"
-    Assert (@([IO.Directory]::EnumerateFileSystemEntries($temp)).Count -eq 1) 'A rejected call polluted the temp parent.'
-    Assert (@([IO.Directory]::EnumerateFileSystemEntries($development)).Count -eq 1) 'A rejected call polluted the developer parent.'
+    Assert (@([IO.Directory]::EnumerateFileSystemEntries($temp)).Count -eq $tempCount) 'A rejected call polluted the temp parent.'
+    Assert (@([IO.Directory]::EnumerateFileSystemEntries($development)).Count -eq $devCount) 'A rejected call polluted the developer parent.'
 }
 
 $pointer = [IntPtr]
@@ -172,14 +174,11 @@ try {
     $admin = New-FixtureDirectory $testHandle 'admin-like'
     Write-NewFixtureBytes $admin 'packed-refs' ([Text.Encoding]::UTF8.GetBytes('synthetic marker'))
     $null = New-FixtureDirectory $admin 'nested'
-    $caseParent = New-CaseSensitiveTestAncestor $testHandle 'case-parent'
-    $null = New-FixtureDirectory $caseParent 'nested'
     $negativeFailures = @(
         foreach ($negative in @(
             @{ Child = 'obj'; Reason = 'obj.*ancestor' }
             @{ Child = 'bare-like'; Reason = 'visible Git layout' }
             @{ Child = 'admin-like'; Reason = 'visible Git layout' }
-            @{ Child = 'case-parent'; Reason = 'case-sensitive directory: .*\\case-parent' }
         )) {
             $candidate = "$test\$($negative.Child)\nested"
             try { Assert-Refused $candidate $temp $negative.Reason } catch { $_.Exception.Message }
@@ -197,6 +196,7 @@ try {
         Assert ($run.TempMode -eq 'TEST ONLY (not stock Desktop)') 'Test mode was not labeled.'
         Assert ($run.TempRoot -ceq "$temp\dac-temp-$($run.RunId)") 'Wrong temp root.'
         Assert ($run.DeveloperRoot -ceq "$development\dac-dev-$($run.RunId)") 'Wrong developer root.'
+        Assert (!$run.PSObject.Properties['Dotnet']) 'Default call added .NET outputs to the manifest.'
         Assert ($run.Files.Count -eq 9) 'Wrong file count.'
         $relative = [ordered]@{
             Recycle = 'recycle-restore.tmp'
@@ -251,6 +251,64 @@ try {
         Assert ([IO.File]::ReadAllText("$parent\existing.tmp") -ceq "caller bytes in $parent") "Caller file changed: $parent"
     }
     Write-Host 'PASS: fresh pairs, exact bytes and ages, long path, preserved neighbors, and unsafe parent refusals.'
+
+    # Owned malformed overrides catch any evaluation of inherited build files. Do not put these
+    # in the separate scanner fixture: production intentionally rejects override ancestry.
+    $buildOverrides = @('Directory.Build.props', 'Directory.Build.targets', 'Directory.Build.rsp', 'Directory.Packages.props')
+    foreach ($name in $buildOverrides) {
+        Write-NewFixtureBytes $testHandle $name ([Text.Encoding]::ASCII.GetBytes('not a build directive'))
+    }
+    $sdkEnv = @{
+        MSBuildSDKsPath = "$redirected\no-ambient-sdk"
+        DOTNET_HOST_PATH = "$redirected\no-ambient-host.exe"
+        BaseIntermediateOutputPath = "$redirected\no-ambient-intermediates"
+    }
+    $savedSdkEnv = @{}
+    try {
+        foreach ($key in $sdkEnv.Keys) {
+            $savedSdkEnv[$key] = [Environment]::GetEnvironmentVariable($key)
+            [Environment]::SetEnvironmentVariable($key, $sdkEnv[$key], 'Process')
+        }
+        $withProjects = & $generator -DeveloperParent $development -TestOnlyTempParent $temp -IncludeDotnetProjects
+        foreach ($key in $sdkEnv.Keys) {
+            Assert ([Environment]::GetEnvironmentVariable($key) -ceq $sdkEnv[$key]) "The generator changed caller variable '$key'."
+        }
+    } finally {
+        foreach ($key in $savedSdkEnv.Keys) { [Environment]::SetEnvironmentVariable($key, $savedSdkEnv[$key], 'Process') }
+    }
+    $dotnet = $withProjects.Dotnet
+    Assert ($dotnet.Root -ceq "$development\dac-dotnet-$($withProjects.RunId)" -and $dotnet.SdkVersion -ceq '11.0.100') 'Wrong .NET run root or SDK.'
+    Assert ($dotnet.RestoreObj -ceq "$($dotnet.RestoreProject)\obj" -and
+        $dotnet.BuildBin -ceq "$($dotnet.BuildProject)\bin" -and $dotnet.BuiltObj -ceq "$($dotnet.BuildProject)\obj") 'Wrong .NET output paths.'
+    Assert (@([IO.Directory]::EnumerateFiles($dotnet.RestoreObj)).Count -eq 5) 'Wrong restore-only obj file count.'
+    Assert (![IO.Directory]::Exists("$($dotnet.RestoreProject)\bin")) 'A restore-only project was built.'
+    foreach ($configuration in @('Debug', 'Release')) {
+        $path = "$($dotnet.BuildBin)\$configuration\net10.0"
+        Assert (([IO.Directory]::GetFiles($path) | ForEach-Object { [IO.Path]::GetFileName($_) } | Sort-Object) -join ',' `
+            -ceq 'Sample.deps.json,Sample.dll,Sample.pdb') "Wrong $configuration build payload."
+    }
+    Assert ([IO.Directory]::Exists($dotnet.BuiltObj)) 'No built obj negative control.'
+    Assert ($withProjects.Files.Count -eq 9 -and @([IO.Directory]::GetFileSystemEntries($withProjects.DeveloperRoot)).Count -eq 1) `
+        'The opt-in changed the existing developer fixture.'
+    Assert (@([IO.Directory]::GetFileSystemEntries($redirected)).Count -eq 1) 'The SDK wrote to the caller temp or intermediates.'
+    foreach ($name in $buildOverrides) {
+        Assert ([IO.File]::ReadAllText("$test\$name") -ceq 'not a build directive') "Caller file changed: $name"
+    }
+    $failure = $null
+    try { $null = & $generator -DeveloperParent $dotnet.BuildProject -TestOnlyTempParent $temp -IncludeDotnetProjects }
+    catch { $failure = $_ }
+    Assert ($failure -and $failure.Exception.Message -match 'existing fixture') 'An opt-in project was accepted as a parent.'
+    Write-Host "PASS: SDK $($dotnet.SdkVersion), isolated restore and Debug/Release builds with inherited overrides ignored."
+    $dotnet | Format-List | Out-Host
+
+    # Keep this capability check mandatory, but report independent results first if the
+    # current Windows token cannot materialize the case-sensitive negative control.
+    $caseParent = New-CaseSensitiveTestAncestor $testHandle 'case-parent'
+    $null = New-FixtureDirectory $caseParent 'nested'
+    $caseCandidate = "$test\case-parent\nested"
+    Assert-Refused $caseCandidate $temp 'case-sensitive directory: .*\\case-parent'
+    Assert (@([IO.Directory]::EnumerateFileSystemEntries($caseCandidate)).Count -eq 0) 'A case-sensitive path was populated.'
+    Write-Host 'PASS: case-sensitive ancestor refused.'
 } finally {
     $env:TEMP, $env:TMP, $env:TMPDIR = $envTemp, $envTmp, $envTmpdir
     for ($i = $pins.Count - 1; $i -ge 0; --$i) { $pins[$i].Dispose() }
