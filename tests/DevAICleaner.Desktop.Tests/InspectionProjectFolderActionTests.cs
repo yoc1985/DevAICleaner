@@ -232,6 +232,167 @@ public sealed class InspectionProjectFolderActionTests
         }
     });
 
+    [Theory]
+    [InlineData("obj", "confirm")]
+    [InlineData("bin", "confirm")]
+    [InlineData("obj", "close")]
+    [InlineData("bin", "changed")]
+    public Task OwnedFolderWorkflowUsesTheVisibleDialogAndRealPermanentDisposition(string kind, string scenario) => OnSta(async () =>
+    {
+        var fixtureParent = Path.GetFullPath(Assert.IsType<string>(
+            Environment.GetEnvironmentVariable("DEV_AICLEANER_DESKTOP_FIXTURE_PARENT")));
+        var drive = new DriveInfo(Path.GetPathRoot(fixtureParent)!);
+        Assert.NotEqual(Path.GetPathRoot(Environment.SystemDirectory), drive.Name, StringComparer.OrdinalIgnoreCase);
+        Assert.Equal(DriveType.Fixed, drive.DriveType);
+        Assert.Equal("NTFS", drive.DriveFormat);
+        for (var directory = new DirectoryInfo(fixtureParent); directory is not null; directory = directory.Parent)
+            Assert.False(directory.Attributes.HasFlag(FileAttributes.ReparsePoint));
+
+        var (root, project, temp) = await InspectionProjectFolderCleanupTests.CreateOwnedProject(build: kind == "bin");
+        var owned = Path.Combine(project, kind);
+        var late = Path.Combine(owned, "created-after-review.txt");
+        var settings = Path.Combine(root, "settings.json");
+        File.WriteAllText(settings, """{"schemaVersion":1,"disabledRuleIds":[],"protectedPaths":[]}""");
+        var store = new DetectionCatalogStore(root);
+        var preferences = new InspectionPreferences(() => store);
+        var catalog = Assert.IsType<CatalogSnapshot>(store.Open().Snapshot);
+        preferences.Update(new(RuleEditorChange.Refreshed, CatalogStatus.Ready, null, catalog));
+        var scanner = WindowsScanner.CreateIsolatedPermanentScanner(
+            new ScanProtectionContext(temp, [], settings), TimeProvider.System);
+        var before = SnapshotProject();
+        var calls = 0;
+        ProjectFolderPermanentResult? nativeResult = null;
+        using var view = new InspectionView(scanner, null, null, null, projectFolders: new(
+            scanner.InspectDotnetCleanupFoldersAsync, new InspectionProjectFolderCleanup(scanner),
+            ExecuteOwnedOnly));
+        var owner = new Window
+        {
+            Content = view, Width = 880, Height = 690, ShowInTaskbar = false, ShowActivated = false
+        };
+        try
+        {
+            owner.Show();
+            await Dispatcher.Yield(DispatcherPriority.Loaded);
+            var model = Assert.IsType<InspectionViewModel>(view.DataContext);
+            model.BindPreferences(preferences);
+            preferences.Changed += model.OnPreferencesChanged;
+            model.Mode = CleanMode.AiDev;
+            Assert.True(model.AddRoots([project]));
+            await model.PrepareScopeCommand.ExecuteAsync(null);
+            await model.AnalyzeCommand.ExecuteAsync(null);
+
+            var picker = Find<ComboBox>(view, "InspectionProjectFolderPicker");
+            var review = Find<Button>(view, "InspectionReviewProjectFolderPermanent");
+            Assert.Null(picker.SelectedItem);
+            Assert.False(review.IsEnabled);
+            var finding = Assert.Single(picker.Items.Cast<DotnetCleanupFolderEvidence>());
+            Assert.Equal(owned, finding.FullPath);
+            picker.SelectedItem = finding;
+            Assert.True(review.IsEnabled);
+
+            var hooks = owner.Dispatcher.Hooks;
+            Exception? dialogFailure = null;
+            var inspectedDialog = false;
+            var abort = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
+            abort.Tick += (_, _) =>
+            {
+                abort.Stop();
+                dialogFailure = new TimeoutException("The owned confirmation did not complete before the test watchdog.");
+                model.StopProjectFolderCommand.Execute(null);
+                foreach (var dialog in owner.OwnedWindows.Cast<Window>().OfType<ProjectFolderConfirmationDialog>().ToArray())
+                    dialog.Close();
+            };
+            hooks.OperationCompleted += RespondToOwnedDialog;
+            abort.Start();
+            try { await Assert.IsType<AsyncRelayCommand>(review.Command).ExecuteAsync(null); }
+            finally
+            {
+                abort.Stop();
+                hooks.OperationCompleted -= RespondToOwnedDialog;
+            }
+            Assert.Null(dialogFailure);
+            Assert.True(inspectedDialog, "No visible project-folder confirmation was observed.");
+            var result = Find<TextBox>(view, "InspectionProjectFolderOutcome").Text;
+            Assert.StartsWith(owned + "\n", result);
+            Assert.False(model.IsProjectFolderActionRunning);
+            Assert.Equal(scenario == "confirm" ? 1 : 0, calls);
+            Assert.True((scenario != "confirm") == Directory.Exists(owned), $"{nativeResult}\n{result}");
+            if (scenario == "confirm")
+                Assert.Equal(ProjectFolderPermanentStatus.Deleted, nativeResult?.Status);
+            else
+                Assert.Null(nativeResult);
+            Assert.Contains(scenario switch
+            {
+                "confirm" => "Carpeta eliminada permanentemente.",
+                "close" => "No se confirmó",
+                _ => "No se inició la eliminación."
+            }, result);
+
+            var expected = before.Where(entry => scenario != "confirm" ||
+                !entry.Path.StartsWith(owned + Path.DirectorySeparatorChar, StringComparison.Ordinal));
+            if (scenario == "changed")
+                expected = expected.Append((late, Convert.ToBase64String("late fixture file"u8)));
+            Assert.Equal(expected.OrderBy(entry => entry.Path, StringComparer.Ordinal), SnapshotProject());
+
+            void RespondToOwnedDialog(object? sender, DispatcherHookEventArgs args)
+            {
+                if (owner.OwnedWindows.Cast<Window>().OfType<ProjectFolderConfirmationDialog>()
+                    .SingleOrDefault(window => window.IsLoaded && window.IsVisible) is not { } dialog)
+                    return;
+                hooks.OperationCompleted -= RespondToOwnedDialog;
+                abort.Stop();
+                inspectedDialog = true;
+                try
+                {
+                    Assert.Same(owner, dialog.Owner);
+                    var path = Find<TextBox>(dialog, "ProjectFolderConfirmationPath");
+                    var cancel = Find<Button>(dialog, "ProjectFolderCancel");
+                    var confirm = Find<Button>(dialog, "ProjectFolderConfirmPermanent");
+                    Assert.Equal(owned, path.Text);
+                    Assert.True(path.IsReadOnly);
+                    Assert.Same(cancel, FocusManager.GetFocusedElement(dialog));
+                    Assert.False(confirm.IsDefault);
+                    Assert.True(Directory.Exists(owned));
+                    Assert.Equal(before, SnapshotProject());
+                    if (scenario == "close")
+                        dialog.Close();
+                    else
+                    {
+                        if (scenario == "changed")
+                        {
+                            using var changed = new FileStream(late, FileMode.CreateNew);
+                            changed.Write("late fixture file"u8);
+                        }
+                        confirm.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    }
+                }
+                catch (Exception error)
+                {
+                    dialogFailure = error;
+                    if (dialog.IsVisible)
+                        dialog.Close();
+                }
+            }
+        }
+        finally { owner.Close(); }
+
+        async Task<ProjectFolderPermanentResult> ExecuteOwnedOnly(ManualScanPlan plan, ProjectFolderSnapshot snapshot,
+            ManualPermanentCommitGate gate, Func<bool> consent, CancellationToken token)
+        {
+            calls++;
+            Assert.Equal("confirm", scenario);
+            Assert.Equal(owned, snapshot.Tree.FullPath);
+            Assert.Equal(project, snapshot.Tree.ProjectPath);
+            Assert.Equal(kind, snapshot.Git.RepositoryRelativePath);
+            var result = await scanner.DeleteProjectFolderPermanentAsync(plan, snapshot, gate, consent, token);
+            nativeResult = result;
+            return result;
+        }
+
+        (string Path, string Base64)[] SnapshotProject() => Directory.EnumerateFiles(project, "*", SearchOption.AllDirectories)
+            .Order(StringComparer.Ordinal).Select(path => (path, Convert.ToBase64String(File.ReadAllBytes(path)))).ToArray();
+    });
+
     [Fact]
     public Task DialogUsesCancelFocusAndExactCopyablePathWithoutAnAffirmativeDefault() => OnSta(async () =>
     {
