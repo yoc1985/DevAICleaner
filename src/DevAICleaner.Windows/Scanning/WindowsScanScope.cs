@@ -199,6 +199,12 @@ public sealed partial class WindowsScanner
         Owns(scope, out var bound) && bound.IsCurrent
         && bound.Roots.Any(root => ReferenceEquals(root.EvidenceKey, key));
 
+    // The slot is from the original bind order. This does not revalidate policy or ancestry.
+    internal ScopedRootKey? ReadBoundRootKey(WindowsScanScope scope, int rootIndex) =>
+        Owns(scope, out var bound) && bound.IsCurrent && (uint)rootIndex < (uint)bound.Roots.Length
+            ? bound.Roots[rootIndex].EvidenceKey
+            : null;
+
     private sealed class ScopeEvidenceCapture
     {
         internal ImmutableArray<ScopedCandidateEvidence> Items = [];
