@@ -276,15 +276,14 @@ internal sealed partial class AgentAccessService
     {
         dispatcher.VerifyAccess();
         return active is { } a ? CommitLive<AgentCandidateProvenance?>(a, null, () =>
-        {
-            if (a.Phase != AccessPhase.Connected || a.Job is not null || a.Scope is null || a.Result is not { } result
-                || result.Summary.ScanId != scanId || result.Summary.State != ScanState.Complete
-                || !ReferenceEquals(a.Scope, result.EvidenceBinding)
-                || clock.GetElapsedTime(result.Completed) >= Limits.ResultLifetime)
-                return null;
-            return result.ById.GetValueOrDefault(candidateId)?.Provenance;
-        }) : null;
+            CurrentHistoricalResult(a) is { } result && result.Summary.ScanId == scanId
+                ? result.ById.GetValueOrDefault(candidateId)?.Provenance : null) : null;
     }
+
+    private Retained? CurrentHistoricalResult(Attempt a) =>
+        a.Phase == AccessPhase.Connected && a.Job is null && a.Scope is not null
+        && a.Result is { Summary.State: ScanState.Complete } result && ReferenceEquals(a.Scope, result.EvidenceBinding)
+        && clock.GetElapsedTime(result.Completed) < Limits.ResultLifetime ? result : null;
 
     private static Reply Page(Retained result, OpaqueId? cursor)
     {
@@ -430,6 +429,7 @@ internal sealed partial class AgentAccessService
 
     private void ForgetResult(Attempt a, AccessEvent reason)
     {
+        a.DetachedCleanup?.ForgetResult();
         a.Result = null;
         if (a.Proposal is not null)
             EndProposal(a, reason);
