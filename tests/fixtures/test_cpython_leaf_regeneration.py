@@ -119,7 +119,31 @@ def main():
     rebuilt = read_leaf("Rebuilt", seed[16:])
     require(rebuilt == seed, "Rebuilt cache leaf differs from seed bytes.")
     check_peers()
+
+    # A later read-only check must be able to derive the expected bytes without
+    # asking the producer to write to the inspected tree or load the observed leaf.
+    replay = Path(tempfile.mkdtemp(prefix="cpython-detached-", dir=parent))
+    copy = replay / source.name
+    copy.write_bytes(source_bytes)
+
+    def replay_leaf(name, display_path):
+        output = replay / f"{name}.pyc"
+        result = py_compile.compile(str(copy), cfile=str(output), dfile=str(display_path), doraise=True, optimize=0,
+                                    invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH)
+        require(Path(result) == output, "Unexpected detached replay path.")
+        return output.read_bytes()
+
+    require(replay_leaf("expected", source) == rebuilt, "Detached replay does not match the retained cache bytes.")
+    wrong_path = replay_leaf("wrong-path", copy)
+    require(wrong_path[:16] == rebuilt[:16] and wrong_path[16:] != rebuilt[16:],
+            "The changed display path did not isolate a payload-only difference.")
+    copy.write_bytes(source_bytes + b"\nMARKER = 'different retained source'\n")
+    require(replay_leaf("changed-source", source)[:16] != rebuilt[:16],
+            "Changed retained source matched the previous cache header.")
+    require(read_leaf("After detached replay", seed[16:]) == rebuilt, "Detached replay changed the original leaf.")
+    check_peers()
     print("Refused: valid checked-hash header with substituted payload; peer hashes intact.", flush=True)
+    print(f"Matched: detached replay under {replay}; wrong path and changed source refused; original tree intact.", flush=True)
     print(f"PASS: restored {leaf.name} ({len(rebuilt)} bytes; SHA256 {sha256(rebuilt)}); unchanged peers.")
 
 
