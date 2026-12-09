@@ -77,6 +77,7 @@ public sealed partial class AccessTests
     [InlineData("revoke")]
     [InlineData("settings")]
     [InlineData("cancel")]
+    [InlineData("cancel-during-rejoin")]
     [InlineData("request-expiry")]
     [InlineData("native-expiry")]
     public Task CleanupRequestOwnerTestsRechecksOwnerFactsAfterValidation(string change) => OnSta(async dispatcher =>
@@ -89,7 +90,13 @@ public sealed partial class AccessTests
         Assert.True(rig.Access.SetDetachedSubmitGrants(f.Scanner.Binding!, [new(0, call.Action, TimeSpan.FromMinutes(20))]));
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var delayed = new TaskCompletionSource<ScanScopeStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
-        f.Scanner.NextValidation = () => { started.SetResult(); return delayed.Task; };
+        f.Scanner.NextValidation = async () =>
+        {
+            Assert.Equal(ScanScopeStatus.Success,
+                await f.Scanner.ValidateAsync(f.Scanner.Binding!, ScanSettings.Default, rig.Token));
+            started.SetResult();
+            return await delayed.Task;
+        };
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(rig.Token);
         var old = rig.Access.SubmitDetachedCleanupAsync(call, stop.Token);
         await started.Task.WaitAsync(rig.Token);
@@ -115,6 +122,10 @@ public sealed partial class AccessTests
                 Assert.Null(await old.WaitAsync(rig.Token));
                 successor = call;
                 break;
+            case "cancel-during-rejoin":
+                f.Scanner.AfterNextKeyRead = stop.Cancel;
+                successor = call;
+                break;
             case "request-expiry":
                 rig.Clock.Advance(TimeSpan.FromMinutes(10));
                 successor = call;
@@ -124,7 +135,14 @@ public sealed partial class AccessTests
                 break;
         }
         delayed.SetResult(ScanScopeStatus.Success);
-        Assert.Null(await old.WaitAsync(rig.Token));
+        var oldReceipt = await old.WaitAsync(rig.Token);
+        if (change == "cancel-during-rejoin")
+        {
+            Assert.True(stop.IsCancellationRequested);
+            if (oldReceipt is not null)
+                Assert.Null(rig.Access.ReadDetachedCleanupReceipt(oldReceipt.RequestId));
+        }
+        Assert.Null(oldReceipt);
         if (successor is not null)
             Assert.NotNull(await rig.Access.SubmitDetachedCleanupAsync(successor, rig.Token));
         else
@@ -229,6 +247,7 @@ public sealed partial class AccessTests
     {
         public IDisposable? Binding;
         public Func<Task<ScanScopeStatus>>? NextValidation;
+        public Action? AfterNextKeyRead;
         public Func<AgentScan, AgentScan>? ProjectNextScan;
 
         public async Task<AgentBinding> BindAsync(IReadOnlyList<ScanScopeSelection> roots, ScanSettings settings,
@@ -239,7 +258,12 @@ public sealed partial class AccessTests
             return result;
         }
 
-        public object? ReadBoundRootKey(IDisposable? binding, int rootIndex) => native.ReadBoundRootKey(binding, rootIndex);
+        public object? ReadBoundRootKey(IDisposable? binding, int rootIndex)
+        {
+            var key = native.ReadBoundRootKey(binding, rootIndex);
+            Interlocked.Exchange(ref AfterNextKeyRead, null)?.Invoke();
+            return key;
+        }
 
         public Task<ScanScopeStatus> ValidateAsync(IDisposable binding, ScanSettings settings, CancellationToken token) =>
             Interlocked.Exchange(ref NextValidation, null)?.Invoke() ?? native.ValidateAsync(binding, settings, token);

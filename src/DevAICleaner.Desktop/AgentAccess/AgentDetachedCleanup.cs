@@ -119,7 +119,7 @@ internal sealed partial class AgentAccessService
             {
                 var facts = !stop.IsCancellationRequested && status == ScanScopeStatus.Success
                     ? ReadDetachedFacts(a, local) : null;
-                return local.Requests.Publish(ticket, facts, status, facts is not null ? NewId() : default);
+                return local.Requests.Publish(ticket, facts, status, facts is not null ? NewId() : default, token);
             }, CancellationToken.None).ConfigureAwait(false);
         }
         catch (OperationCanceledException) { return null; }

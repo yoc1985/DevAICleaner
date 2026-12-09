@@ -71,7 +71,8 @@ internal sealed class AgentCleanupRequests(TimeProvider clock)
     }
 
     // The local host supplies a fresh receipt ID; it never comes from the request.
-    internal CleanupReceipt? Publish(Preparation ticket, CleanupRequestFacts? facts, ScanScopeStatus validation, OpaqueId receiptId)
+    internal CleanupReceipt? Publish(Preparation ticket, CleanupRequestFacts? facts, ScanScopeStatus validation,
+        OpaqueId receiptId, CancellationToken callerCancellation = default)
     {
         if (preparing is not { } captured || !ReferenceEquals(captured.Ticket, ticket))
             return null;
@@ -80,9 +81,13 @@ internal sealed class AgentCleanupRequests(TimeProvider clock)
             || !IsCurrent(captured, facts, clock.GetTimestamp()))
             return null;
 
-        var receipt = new CleanupReceipt(receiptId);
-        pending = new(captured, receipt);
-        return receipt;
+        var accepted = new Recorded(captured, new CleanupReceipt(receiptId));
+        // The owner serializes publication. Check the caller token at the decision point,
+        // after reconstructing and checking the proof, with no callbacks before the write.
+        if (callerCancellation.IsCancellationRequested)
+            return null;
+        pending = accepted;
+        return accepted.Receipt;
     }
 
     internal CleanupReceipt? ReadPending(CleanupRequestFacts? facts)
