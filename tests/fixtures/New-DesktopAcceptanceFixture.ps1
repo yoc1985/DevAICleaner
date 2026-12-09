@@ -10,17 +10,22 @@ trailing separator. Only a new uniquely named child is created.
 For standalone generator tests only: an existing ordinary off-system NTFS parent outside
 protected paths and Git checkouts and separate from DeveloperParent. Does NOT redirect Desktop.
 Omit this parameter for manual Desktop review. The stock path is LocalApplicationData\Temp.
+.PARAMETER IncludeDotnetProjects
+Also create two independent synthetic SDK projects beside DeveloperRoot. Requires the exact
+SDK 11.0.100 in the standard x64 .NET installation. Does not launch Desktop or run cleanup.
 .EXAMPLE
 $fixture = & .\New-DesktopAcceptanceFixture.ps1 -DeveloperParent 'D:\FixtureStaging'
 $fixture.TempRoot; $fixture.DeveloperRoot; $fixture.Files
 .OUTPUTS
 One object with the run ID, temp mode, both full folder paths and a map of full file paths.
+When IncludeDotnetProjects is supplied, Dotnet lists the exact project and output paths.
 On failure, any partial synthetic output is left in place; do not use it as a complete fixture.
 #>
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string] $DeveloperParent,
-    [ValidateNotNullOrEmpty()][string] $TestOnlyTempParent
+    [ValidateNotNullOrEmpty()][string] $TestOnlyTempParent,
+    [switch] $IncludeDotnetProjects
 )
 
 Set-StrictMode -Version Latest
@@ -96,7 +101,7 @@ function Assert-OutsideProtected([string] $Path, [bool] $StockTemp, [string] $Vo
         }
     }
     foreach ($part in $Path.Substring(3).ToLowerInvariant().Split('\')) {
-        if ($part -cmatch '^dac-(temp|dev)-[0-9a-f]{32}$') { throw "An existing fixture cannot be a parent: '$Path'." }
+        if ($part -cmatch '^dac-(temp|dev|dotnet)-[0-9a-f]{32}$') { throw "An existing fixture cannot be a parent: '$Path'." }
         # Match the stock scanner's immutable protected component rules.
         if ($part -cmatch '^(windows|program files|program files \(x86\)|programdata|windowsapps|system volume information|\$recycle\.bin|recovery|storage|workspacestorage|globalstorage|sessions?|config|configuration|secrets|credentials|\.ssh|\.aws|\.azure|\.gnupg|\.vscode|\.idea|\.vs|models|runtimes)$' -or
             $part -cmatch '^(\.env|\.git|appsettings\.|id_rsa|id_ed25519)' -or
@@ -324,6 +329,101 @@ function Get-FixtureProtection {
     }
 }
 
+function New-FixtureProject($Parent, [string] $Name) {
+    $project = New-FixtureDirectory $Parent $Name
+    Write-NewFixtureBytes $project 'Sample.csproj' ([Text.Encoding]::UTF8.GetBytes(
+        '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>'))
+    Write-NewFixtureBytes $project 'Library.cs' ([Text.Encoding]::UTF8.GetBytes(
+        "public static class Library { public static int Value => 42; }`n"))
+
+    # Same conventional empty tree, commit and v2 index as CreateOwnedProject. Fixed bytes
+    # avoid invoking Git, copying a repository, or inheriting templates, hooks or config.
+    $git = New-FixtureDirectory $project '.git'
+    $objects = New-FixtureDirectory $git 'objects'
+    $refs = New-FixtureDirectory $git 'refs'
+    $heads = New-FixtureDirectory $refs 'heads'
+    $null = New-FixtureDirectory $git 'info'
+    $null = New-FixtureDirectory $objects 'info'
+    $null = New-FixtureDirectory $objects 'pack'
+    $treeBucket = New-FixtureDirectory $objects '4b'
+    $commitBucket = New-FixtureDirectory $objects 'ab'
+    Write-NewFixtureBytes $treeBucket '825dc642cb6eb9a060e54bf8d69288fbee4904' ([Convert]::FromBase64String('eJwrKUpNVTBgAAAKLAIB'))
+    Write-NewFixtureBytes $commitBucket '91a557fc651fe7c5cb039b438bd0c8bff4c460' ([Convert]::FromBase64String(
+        'eJyVjU0KwjAUBl3nFG8vyGt4DQmIdOXWM+TnCwaaVkKqPb6gXsDdLGaYuNZaOg1GH3oDSILVY4pGdAwGwXk2jFFCtsk4bW0OgDgW5bd+Xxtdy963BjrnL0zYfX3MOJXl6eeSLjTQkZlZxc+p459G3V4LEv089QbaJziK'))
+    Write-NewFixtureBytes $git 'index' ([Convert]::FromBase64String('RElSQwAAAAIAAAAAOdiQE57lNWx+9XIhbOvNJ6pB+d8='))
+    Write-NewFixtureBytes $git 'HEAD' ([Text.Encoding]::ASCII.GetBytes("ref: refs/heads/main`n"))
+    Write-NewFixtureBytes $git 'config' ([Text.Encoding]::ASCII.GetBytes("[core]`nrepositoryformatversion = 0`nbare = false`n"))
+    Write-NewFixtureBytes $heads 'main' ([Text.Encoding]::ASCII.GetBytes("ab91a557fc651fe7c5cb039b438bd0c8bff4c460`n"))
+}
+
+function Invoke-FixtureSdk([string] $WorkingDirectory, [string[]] $SdkArguments) {
+    # Use only the known SDK host and a minimal child environment. None of the arguments is
+    # caller-supplied; all files passed to the SDK have constant names relative to the project.
+    $start = [Diagnostics.ProcessStartInfo]::new($sdkHost, ($SdkArguments -join ' '))
+    $start.WorkingDirectory = $WorkingDirectory
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    $envMap = $start.EnvironmentVariables
+    $envMap.Clear()
+    $envMap['SystemRoot'] = $envMap['windir'] = $protection.Windows
+    $envMap['PATH'] = "$(Split-Path -Parent $sdkHost);$([Environment]::SystemDirectory)"
+    foreach ($key in @('HOME', 'USERPROFILE', 'DOTNET_CLI_HOME', 'LOCALAPPDATA', 'APPDATA', 'ProgramData',
+        'ALLUSERSPROFILE', 'NUGET_COMMON_APPLICATION_DATA', 'MSBuildUserExtensionsPath')) {
+        $envMap[$key] = "$($dotnet.Root)\home"
+    }
+    # NuGet also discovers machine-wide configuration through the Windows x86 program files path.
+    $envMap['ProgramFiles'] = Get-FixtureKnownFolder ProgramFiles
+    $envMap['ProgramFiles(x86)'] = "$($dotnet.Root)\home"
+    foreach ($key in @('TEMP', 'TMP', 'TMPDIR', 'NUGET_SCRATCH', 'NUGET_HTTP_CACHE_PATH', 'NUGET_PLUGINS_CACHE_PATH')) {
+        $envMap[$key] = "$($dotnet.Root)\scratch"
+    }
+    $envMap['NUGET_PACKAGES'] = "$($dotnet.Root)\packages"
+    $envMap['DOTNET_ADD_GLOBAL_TOOLS_TO_PATH'] = 'false'
+    $envMap['DOTNET_GENERATE_ASPNET_CERTIFICATE'] = 'false'
+    $envMap['DOTNET_CLI_TELEMETRY_OPTOUT'] = '1'
+    $envMap['DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE'] = 'true'
+    $envMap['DOTNET_NOLOGO'] = 'true'
+    $envMap['MSBuildEnableWorkloadResolver'] = 'false'
+    $child = [Diagnostics.Process]::Start($start)
+    try {
+        $output = $child.StandardOutput.ReadToEndAsync()
+        $errors = $child.StandardError.ReadToEndAsync()
+        if (!$child.WaitForExit(30000)) {
+            $child.Kill()
+            throw "Owned SDK command timed out in '$WorkingDirectory': $($start.Arguments)"
+        }
+        if ($child.ExitCode -ne 0) {
+            throw "Owned SDK command failed in '$WorkingDirectory': $($start.Arguments)`n$($output.Result)`n$($errors.Result)"
+        }
+        $output.Result.Trim()
+    } finally { $child.Dispose() }
+}
+
+function New-DotnetFixture($Parent, [string] $Name) {
+    $handle = New-FixtureDirectory $Parent $Name
+    foreach ($dir in @('home', 'scratch', 'feed', 'packages')) { $null = New-FixtureDirectory $handle $dir }
+    Write-NewFixtureBytes $handle 'global.json' ([Text.Encoding]::UTF8.GetBytes(
+        ('{{"sdk":{{"version":"{0}","rollForward":"disable","allowPrerelease":false}}}}' -f $dotnet.SdkVersion)))
+    Write-NewFixtureBytes $handle 'NuGet.Config' ([Text.Encoding]::UTF8.GetBytes(
+        '<configuration><packageSources><clear /><add key="Fixture" value="feed" /></packageSources><fallbackPackageFolders><clear /></fallbackPackageFolders></configuration>'))
+    New-FixtureProject $handle 'restore-only'
+    New-FixtureProject $handle 'debug-release'
+
+    if ((Invoke-FixtureSdk $dotnet.Root @('--version')) -cne $dotnet.SdkVersion) {
+        throw "The standard .NET host did not select SDK $($dotnet.SdkVersion)."
+    }
+    $isolated = @('--disable-build-servers', '-noAutoResponse', '-p:UseSharedCompilation=false',
+        '-p:ImportDirectoryBuildProps=false', '-p:ImportDirectoryBuildTargets=false', '-p:ImportDirectoryPackagesProps=false')
+    foreach ($project in @($dotnet.RestoreProject, $dotnet.BuildProject)) {
+        $null = Invoke-FixtureSdk $project (@('restore', 'Sample.csproj', '--configfile', '..\NuGet.Config', '-p:NuGetAudit=false') + $isolated)
+    }
+    foreach ($configuration in @('Debug', 'Release')) {
+        $null = Invoke-FixtureSdk $dotnet.BuildProject (@('build', 'Sample.csproj', '--configuration', $configuration, '--no-restore') + $isolated)
+    }
+}
+
 $native = New-FixtureInterop
 $protection = Get-FixtureProtection
 $usingStockTemp = !$PSBoundParameters.ContainsKey('TestOnlyTempParent')
@@ -343,6 +443,9 @@ $tempVolume = Get-FixtureVolume $tempParent.Substring(0, 3)
 $devVolume = Get-FixtureVolume $DeveloperParent.Substring(0, 3)
 if (!$usingStockTemp -and $tempVolume -ieq (Get-FixtureVolume $protection.Windows.Substring(0, 3))) {
     throw 'The test-only temp parent must be off the system volume.'
+}
+if ($IncludeDotnetProjects -and !$usingStockTemp -and $devVolume -ieq (Get-FixtureVolume $protection.Windows.Substring(0, 3))) {
+    throw 'The test-only .NET developer parent must be off the system volume.'
 }
 Assert-OutsideProtected $DeveloperParent $false $devVolume
 Assert-OutsideProtected $tempParent $usingStockTemp $tempVolume
@@ -379,6 +482,26 @@ try {
         }
     }
 
+    if ($IncludeDotnetProjects) {
+        $dotnetName = "dac-dotnet-$runId"
+        $dotnetRoot = "$($dev.Path)\$dotnetName"
+        $dotnet = [pscustomobject] @{
+            SdkVersion = '11.0.100'
+            Root = $dotnetRoot
+            RestoreProject = "$dotnetRoot\restore-only"
+            RestoreObj = "$dotnetRoot\restore-only\obj"
+            BuildProject = "$dotnetRoot\debug-release"
+            BuildBin = "$dotnetRoot\debug-release\bin"
+            BuiltObj = "$dotnetRoot\debug-release\obj"
+        }
+        $longSdkPath = "$($dotnet.BuiltObj)\Release\net10.0\Sample.GeneratedMSBuildEditorConfig.editorconfig"
+        Assert-FixturePath $longSdkPath
+        if ($longSdkPath.Length -gt 259) { throw "The parent path is too long for the .NET fixture: '$longSdkPath'." }
+        $sdkHost = "$(Get-FixtureKnownFolder ProgramFiles)\dotnet\dotnet.exe"
+        if (![IO.File]::Exists($sdkHost)) { throw "Install the pinned x64 .NET SDK in its standard location: '$sdkHost'." }
+        New-DotnetFixture $dev.Handle $dotnetName
+    }
+
     $tempHandle = New-FixtureDirectory $temp.Handle $tempName
     $devHandle = New-FixtureDirectory $dev.Handle $devName
     $longHandle = New-FixtureDirectory $tempHandle $longName
@@ -397,13 +520,15 @@ try {
         $content = [Text.Encoding]::UTF8.GetBytes("DevAICleaner synthetic Desktop acceptance $runId $key`n")
         Write-NewFixtureBytes $parent $leaf $content $lastWrite
     }
-    [pscustomobject] @{
+    $manifest = [ordered] @{
         RunId = $runId
         TempMode = if ($usingStockTemp) { 'Stock LocalApplicationData\Temp' } else { 'TEST ONLY (not stock Desktop)' }
         TempRoot = $tempRoot
         DeveloperRoot = $devRoot
         Files = $files
     }
+    if ($IncludeDotnetProjects) { $manifest['Dotnet'] = $dotnet }
+    [pscustomobject] $manifest
 } finally {
     for ($i = $pins.Count - 1; $i -ge 0; --$i) { $pins[$i].Dispose() }
 }
