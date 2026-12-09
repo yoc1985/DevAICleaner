@@ -71,7 +71,7 @@ def main():
                                  invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH)
         require(Path(out) == leaf, f"Unexpected compiler output path: {out}")
 
-    def read_leaf(stage):
+    def read_leaf(stage, expected_payload=None):
         require(leaf.is_file(), f"{stage} cache leaf is missing: {leaf}")
         require(not leaf.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT,
                 f"{stage} cache leaf is linked.")
@@ -79,11 +79,14 @@ def main():
         require(data[:4] == importlib.util.MAGIC_NUMBER and int.from_bytes(data[4:8], "little") == 3
                 and data[8:16] == importlib.util.source_hash(source_bytes),
                 f"{stage} cache leaf is not checked-hash bytecode for the retained source.")
-        # Inspect only this producer's trusted output from our fresh fixture; never run it.
-        payload = io.BytesIO(data[16:])
-        code = marshal.load(payload)
-        require(isinstance(code, CodeType) and code == expected_code and code.co_filename == str(source)
-                and not payload.read(), f"{stage} cache payload does not match the compiled fixture.")
+        if expected_payload is None:
+            # Only the seed is read immediately after our trusted producer; never run it.
+            payload = io.BytesIO(data[16:])
+            code = marshal.load(payload)
+            require(isinstance(code, CodeType) and code == expected_code and code.co_filename == str(source)
+                    and not payload.read(), f"{stage} cache payload does not match the compiled fixture.")
+        else:
+            require(data[16:] == expected_payload, f"{stage} cache payload differs from the trusted producer.")
         require(set(fixture.iterdir()) == {source, stub, cache} and set(cache.iterdir()) == {leaf, sibling},
                 f"{stage} has unexpected fixture output.")
         return data
@@ -94,15 +97,29 @@ def main():
 
     compile_leaf()
     seed = read_leaf("Seed")
+    # Keep the authentic checked-hash header but replace the payload with a different
+    # well-formed synthetic object. Header validation must not reach a decoder.
+    decoy = seed[:16] + marshal.dumps("different synthetic payload")
+    leaf.write_bytes(decoy)
+    try:
+        read_leaf("Substituted", seed[16:])
+    except RuntimeError as error:
+        require(str(error) == "Substituted cache payload differs from the trusted producer.",
+                f"Unexpected substituted payload refusal: {error}")
+    else:
+        raise RuntimeError("Substituted payload was accepted.")
+    require(leaf.read_bytes() == decoy, "The rejected payload was changed.")
+    check_peers()
     leaf.unlink()
     require(not os.path.lexists(leaf), f"Seed cache leaf is not absent: {leaf}")
     check_peers()
     print(f"Absent: {leaf}; peer hashes intact.", flush=True)
     if not args.skip_rebuild:
         compile_leaf()
-    rebuilt = read_leaf("Rebuilt")
+    rebuilt = read_leaf("Rebuilt", seed[16:])
     require(rebuilt == seed, "Rebuilt cache leaf differs from seed bytes.")
     check_peers()
+    print("Refused: valid checked-hash header with substituted payload; peer hashes intact.", flush=True)
     print(f"PASS: restored {leaf.name} ({len(rebuilt)} bytes; SHA256 {sha256(rebuilt)}); unchanged peers.")
 
 
