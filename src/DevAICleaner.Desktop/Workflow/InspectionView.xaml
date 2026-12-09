@@ -222,29 +222,63 @@
                     </Expander>
                 </StackPanel>
 
-                <GroupBox Header="Carpetas completas de proyectos .NET" Margin="0,6,0,4"
+                <GroupBox Header="Carpetas detectadas de proyectos .NET" Margin="0,6,0,4"
                           Visibility="{Binding HasProjectFolderPanel, Converter={StaticResource BooleanToVisibility}, FallbackValue=Collapsed}"
                           AutomationProperties.AutomationId="InspectionProjectFolders">
                     <StackPanel Margin="6">
-                        <TextBlock TextWrapping="Wrap" Text="Estos resultados son independientes de los archivos marcados. Elija una carpeta para comprobar si se puede eliminar de forma permanente." />
-                        <Label Content="Carpeta _completa:" Target="{Binding ElementName=ProjectFolderPicker}" />
-                        <ComboBox x:Name="ProjectFolderPicker" IsSynchronizedWithCurrentItem="False" MaxDropDownHeight="174"
-                                  ItemsSource="{Binding ProjectFolders}" SelectedItem="{Binding SelectedProjectFolder, Mode=TwoWay}"
-                                  AutomationProperties.AutomationId="InspectionProjectFolderPicker"
-                                  AutomationProperties.Name="Carpeta completa de proyecto .NET">
-                            <ComboBox.ItemTemplate>
+                        <TextBlock TextWrapping="Wrap"
+                                   Text="Desmarque las carpetas que no quiera revisar. Marcar no autoriza ninguna acción. Las carpetas completas incluyen sus subcarpetas." />
+                        <ItemsControl ItemsSource="{Binding ProjectFolderGroups}" Margin="0,4,0,0"
+                                      AutomationProperties.AutomationId="InspectionProjectFolderChecklist"
+                                      AutomationProperties.Name="Carpetas .NET agrupadas por ruta contenedora">
+                            <ItemsControl.ItemTemplate>
                                 <DataTemplate>
-                                    <TextBlock Text="{Binding FullPath}" TextTrimming="CharacterEllipsis" ToolTip="{Binding FullPath}" />
+                                    <StackPanel Margin="0,0,0,4">
+                                        <TextBlock Text="{Binding ParentPath}" FontWeight="SemiBold" TextWrapping="Wrap"
+                                                   AutomationProperties.AutomationId="InspectionProjectFolderParent" />
+                                        <ItemsControl ItemsSource="{Binding Folders}" Margin="10,0,0,0">
+                                            <ItemsControl.ItemTemplate>
+                                                <DataTemplate>
+                                                    <CheckBox IsChecked="{Binding IsChecked, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                                              FocusVisualStyle="{StaticResource KeyboardFocus}"
+                                                              AutomationProperties.Name="{Binding FullPath}">
+                                                        <TextBlock Text="{Binding FullPath}" TextWrapping="Wrap" />
+                                                    </CheckBox>
+                                                </DataTemplate>
+                                            </ItemsControl.ItemTemplate>
+                                        </ItemsControl>
+                                    </StackPanel>
                                 </DataTemplate>
-                            </ComboBox.ItemTemplate>
-                        </ComboBox>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
                         <WrapPanel Margin="0,6,0,0">
+                            <Button Content="Revisar carpetas _marcadas" Command="{Binding ReviewMarkedProjectFoldersCommand}"
+                                    IsDefault="False" AutomationProperties.AutomationId="InspectionReviewMarkedProjectFolders" />
                             <Button Content="Revisar eliminación permanente…" Command="{Binding ReviewProjectFolderPermanentCommand}"
                                     IsDefault="False" AutomationProperties.AutomationId="InspectionReviewProjectFolderPermanent" />
                             <Button Content="Detener solicitud" Command="{Binding StopProjectFolderCommand}"
                                     Visibility="{Binding IsProjectFolderActionRunning, Converter={StaticResource BooleanToVisibility}, FallbackValue=Collapsed}"
                                     IsDefault="False" AutomationProperties.AutomationId="InspectionStopProjectFolder" />
                         </WrapPanel>
+                        <StackPanel>
+                            <StackPanel.Style>
+                                <Style TargetType="StackPanel">
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding ProjectFolderPreview, FallbackValue={x:Null}}" Value="{x:Null}">
+                                            <Setter Property="Visibility" Value="Collapsed" />
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </StackPanel.Style>
+                            <Label Content="Rutas _marcadas para revisión:" Target="{Binding ElementName=MarkedProjectFolderPaths}" />
+                            <TextBox x:Name="MarkedProjectFolderPaths" IsReadOnly="True" TextWrapping="Wrap"
+                                     MaxHeight="110" VerticalScrollBarVisibility="Auto"
+                                     Text="{Binding ProjectFolderPreview.PathsText, Mode=OneWay, FallbackValue=''}"
+                                     AutomationProperties.AutomationId="InspectionMarkedProjectFolderPaths"
+                                     AutomationProperties.Name="Rutas completas de las carpetas marcadas" />
+                            <TextBlock Text="{Binding ProjectFolderPreview.Guidance}" TextWrapping="Wrap" Margin="0,2,0,4"
+                                       AutomationProperties.AutomationId="InspectionMarkedProjectFolderAvailability" />
+                        </StackPanel>
                         <TextBox Text="{Binding ProjectFolderActionReport, Mode=OneWay, TargetNullValue=''}" TextWrapping="Wrap"
                                  IsReadOnly="True" MaxHeight="110" VerticalScrollBarVisibility="Auto"
                                  AutomationProperties.Name="Ruta exacta y resultado de la carpeta"

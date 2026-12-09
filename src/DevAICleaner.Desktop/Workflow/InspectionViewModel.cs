@@ -99,9 +99,10 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
                 PermanentDeleteCommand = new(() => RunCleanupAsync(CleanupAction.PermanentDelete, permanentDelete), CanReviewCleanup);
         }
         StopCleanupCommand = new(StopCleanup, () => CanStopCleanup);
+        ReviewMarkedProjectFoldersCommand = new(ReviewMarkedProjectFolders, CanReviewMarkedProjectFolders);
         ReviewProjectFolderPermanentCommand = new(ReviewProjectFolderPermanentAsync, CanReviewProjectFolderPermanent);
         StopProjectFolderCommand = new(RevokeProjectFolderAction, () => IsProjectFolderActionRunning);
-        AnalyzeCommand.CanExecuteChanged += (_, _) => ReviewProjectFolderPermanentCommand.NotifyCanExecuteChanged();
+        AnalyzeCommand.CanExecuteChanged += (_, _) => NotifyProjectFolderCommands();
         OpenFolderCommand.CanExecuteChanged += (_, _) => ReviewProjectFolderPermanentCommand.NotifyCanExecuteChanged();
     }
 
@@ -549,6 +550,7 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
         FolderDiagnosisOwner? projectFolder = null;
         string? npmProject = null;
         ImmutableArray<DotnetCleanupFolderEvidence> exactFindings = [];
+        ImmutableArray<ProjectFolderObservation> observedFolders = [];
         CancellationTokenSource? savedGeneration = null;
         try
         {
@@ -599,6 +601,8 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
             var complete = !stopped && result.Status == ScanStatus.Complete;
             completeRequest = complete ? request : null;
             completePlan = complete && folderScope ? plan : null;
+            if (complete && source is null && projectReport is not null)
+                observedFolders = projectReport.ProjectFolders;
             rows = result.Items.Select(item => new InspectionRow(item, complete, inspectionOnlyScope: !folderScope)).ToImmutableArray();
             OnPropertyChanged(nameof(CategoryChoices));
             if (current != generation)
@@ -704,13 +708,13 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
                     NotifySelection();
                 }
                 await pump;
-                if (!exactFindings.IsEmpty && CanFindProjectFolders() && ReferenceEquals(completePlan, plan) &&
+                if ((!exactFindings.IsEmpty || !observedFolders.IsEmpty) && ReferenceEquals(completePlan, plan) &&
                     projectFolder is { } owner && CanOwnFolderDiagnosis(owner))
                 {
                     publishingProjectFolders = token;
                     try
                     {
-                        SetProjectFolders(exactFindings);
+                        SetProjectFolders(exactFindings, observedFolders);
                         if (current == generation && !CanOwnFolderDiagnosis(owner))
                         {
                             RevokeProjectFolderAction();
