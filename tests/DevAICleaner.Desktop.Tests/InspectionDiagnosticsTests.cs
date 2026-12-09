@@ -10,9 +10,11 @@ using System.Windows.Media;
 using System.Windows.Threading;
 using DevAICleaner.Core;
 using DevAICleaner.Core.RuleEditing;
+using DevAICleaner.Desktop.ApprovedRoots;
 using DevAICleaner.Desktop.RuleEditor;
 using DevAICleaner.Desktop.Tests.RuleEditor;
 using DevAICleaner.Desktop.Workflow;
+using DevAICleaner.Windows.ApprovedRoots;
 using DevAICleaner.Windows.RuleEditing;
 using DevAICleaner.Windows.Scanning;
 
@@ -503,6 +505,115 @@ public sealed class InspectionDiagnosticsTests
             }
         }
         finally { window.Close(); }
+    });
+
+    [Fact]
+    public Task CancellingOptionalNpmLeavesTheCompletedDiagnosisAndStatusIntact() => OnSta(async () =>
+    {
+        using var fixture = new Fixture();
+        using var npm = new NpmFixture(fixture.Temp, edited: false);
+        using var project = new ProjectFixture(fixture.Temp);
+        using var view = new InspectionView(fixture.Scanner);
+        var host = new Window { Content = view, Width = 880, Height = 690, ShowInTaskbar = false, ShowActivated = false };
+        try
+        {
+            host.Show();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            var model = Assert.IsType<InspectionViewModel>(view.DataContext);
+            await PrepareProjectFolder(model, fixture);
+            string? complete = null;
+            InspectionDiagnosis? diagnosis = null;
+            var checkpoints = new List<Task>();
+            var cancelled = false;
+            var before = npm.ReadFiles();
+            model.PropertyChanged += (_, change) =>
+            {
+                if (change.PropertyName == nameof(model.StatusText) && complete is null &&
+                    model.StatusText.StartsWith("Análisis completo.", StringComparison.Ordinal))
+                {
+                    complete = model.StatusText;
+                    QueueCancel();
+                }
+                else if (change.PropertyName == nameof(model.IsScanning) && complete is not null && model.IsScanning)
+                    QueueCancel();
+            };
+            await model.AnalyzeCommand.ExecuteAsync(null);
+            await Task.WhenAll(checkpoints);
+            Assert.True(cancelled);
+            Assert.False(model.IsScanning);
+            Assert.False(model.CancelScanCommand.CanExecute(null));
+            Assert.Equal(complete, model.StatusText);
+            Assert.Same(diagnosis, model.Diagnostics);
+            Assert.Null(model.NpmProjectPath);
+            Assert.Equal(before, npm.ReadFiles());
+
+            void QueueCancel()
+            {
+                checkpoints.Add(Dispatcher.CurrentDispatcher.InvokeAsync(() =>
+                {
+                    if (cancelled || !model.CancelScanCommand.CanExecute(null))
+                        return;
+                    diagnosis = Assert.IsType<InspectionDiagnosis>(model.Diagnostics);
+                    Assert.Null(model.NpmProjectPath);
+                    cancelled = true;
+                    model.CancelScanCommand.Execute(null);
+                }, DispatcherPriority.Send).Task);
+            }
+        }
+        finally { host.Close(); }
+    });
+
+    [Fact]
+    public Task ReattachingDuringNpmRetirementPreservesTheExistingSavedRootPicker() => OnSta(async () =>
+    {
+        using var fixture = new Fixture();
+        using var other = new Fixture();
+        using var store = new RuleEditorTests.Fixture();
+        using var npm = new NpmFixture(fixture.Temp, edited: false);
+        using var view = new InspectionView(fixture.Scanner);
+        var host = new Window { Content = view, Width = 880, Height = 690, ShowInTaskbar = false, ShowActivated = false };
+        try
+        {
+            host.Show();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            var model = Assert.IsType<InspectionViewModel>(view.DataContext);
+            await PrepareProjectFolder(model, fixture);
+            await model.AnalyzeCommand.ExecuteAsync(null);
+            Assert.Equal(npm.Modules, model.NpmProjectPath);
+            var reattached = false;
+            model.PropertyChanged += (_, change) =>
+            {
+                if (change.PropertyName == nameof(model.NpmProjectPath) && model.NpmProjectPath is null &&
+                    view.DataContext is null && !reattached)
+                {
+                    reattached = true;
+                    view.DataContext = model;
+                }
+            };
+            view.DataContext = null;
+            Assert.True(reattached);
+            Assert.Same(model, view.DataContext);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            var preferences = new InspectionPreferences(() => store.Store);
+            preferences.Update(new(RuleEditorChange.Refreshed, CatalogStatus.Ready, null, store.Read()));
+            model.BindPreferences(preferences);
+            preferences.Changed += model.OnPreferencesChanged;
+            var context = new ScanProtectionContext(other.Temp, [], fixture.Settings);
+            var registry = new ApprovedRootRegistry(store.Settings, context);
+            var current = registry.Open(ScanSettings.Default).Snapshot!;
+            Assert.Equal(ApprovedRootStatus.Ready, registry.Approve(current, fixture.Temp, ScanSettings.Default).Status);
+            using var saved = new ApprovedRootsViewModel(() => registry, model, () => null, () => true, () => { });
+            await saved.RefreshCommand.ExecuteAsync(null);
+            saved.SelectedRow = Assert.Single(saved.Rows);
+            Assert.True(saved.UseCommand.CanExecute(null));
+            await saved.UseCommand.ExecuteAsync(null);
+            await model.PrepareScopeCommand.ExecuteAsync(null);
+            await model.AnalyzeCommand.ExecuteAsync(null);
+            Assert.True(model.ManualFiles.Available);
+            Assert.Null(model.NpmProjectPath);
+            Assert.Empty(model.ActionRows);
+        }
+        finally { host.Close(); }
     });
 
     private sealed class NpmFixture : IDisposable
