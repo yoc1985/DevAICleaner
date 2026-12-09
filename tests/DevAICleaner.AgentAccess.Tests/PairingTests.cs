@@ -220,12 +220,14 @@ public sealed partial class AccessTests
         public CancellationToken Token => deadline.Token;
         public NamedPipeClientStream Client => client ?? throw new InvalidOperationException();
 
-        public Rig(Dispatcher dispatcher) =>
-            Access = new(dispatcher, Scanner, () => Restrictions(), () => { Opens++; return Endpoint; }, Clock);
+        public Rig(Dispatcher dispatcher, IAgentScopeScanner? scanner = null,
+            Func<CancellationToken, Task<bool>>? checkPreferences = null) =>
+            Access = new(dispatcher, scanner ?? Scanner, () => Restrictions(), () => { Opens++; return Endpoint; },
+                Clock, checkPreferences);
 
-        public async Task OpenAsync()
+        public async Task OpenAsync(IReadOnlyList<AgentRootSelection>? roots = null)
         {
-            Assert.True(await Access.EnableAsync(Roots));
+            Assert.True(await Access.EnableAsync(roots ?? Roots));
             client = await Endpoint.ConnectClientAsync(Token);
         }
 
