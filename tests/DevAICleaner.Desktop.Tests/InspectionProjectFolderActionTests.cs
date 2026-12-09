@@ -237,6 +237,7 @@ public sealed class InspectionProjectFolderActionTests
     [InlineData("bin", "confirm")]
     [InlineData("obj", "close")]
     [InlineData("bin", "changed")]
+    [InlineData("obj", "ignore")]
     public Task OwnedFolderWorkflowUsesTheVisibleDialogAndRealPermanentDisposition(string kind, string scenario) => OnSta(async () =>
     {
         var fixtureParent = Path.GetFullPath(Assert.IsType<string>(
@@ -293,11 +294,12 @@ public sealed class InspectionProjectFolderActionTests
             var hooks = owner.Dispatcher.Hooks;
             Exception? dialogFailure = null;
             var inspectedDialog = false;
+            var watchdogExpired = false;
             var abort = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
             abort.Tick += (_, _) =>
             {
                 abort.Stop();
-                dialogFailure = new TimeoutException("The owned confirmation did not complete before the test watchdog.");
+                watchdogExpired = true;
                 model.StopProjectFolderCommand.Execute(null);
                 foreach (var dialog in owner.OwnedWindows.Cast<Window>().OfType<ProjectFolderConfirmationDialog>().ToArray())
                     dialog.Close();
@@ -312,6 +314,7 @@ public sealed class InspectionProjectFolderActionTests
             }
             Assert.Null(dialogFailure);
             Assert.True(inspectedDialog, "No visible project-folder confirmation was observed.");
+            Assert.Equal(scenario == "ignore", watchdogExpired);
             var result = Find<TextBox>(view, "InspectionProjectFolderOutcome").Text;
             Assert.StartsWith(owned + "\n", result);
             Assert.False(model.IsProjectFolderActionRunning);
@@ -340,7 +343,6 @@ public sealed class InspectionProjectFolderActionTests
                     .SingleOrDefault(window => window.IsLoaded && window.IsVisible) is not { } dialog)
                     return;
                 hooks.OperationCompleted -= RespondToOwnedDialog;
-                abort.Stop();
                 inspectedDialog = true;
                 try
                 {
@@ -354,6 +356,8 @@ public sealed class InspectionProjectFolderActionTests
                     Assert.False(confirm.IsDefault);
                     Assert.True(Directory.Exists(owned));
                     Assert.Equal(before, SnapshotProject());
+                    if (scenario == "ignore")
+                        return;
                     if (scenario == "close")
                         dialog.Close();
                     else
