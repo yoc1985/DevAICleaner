@@ -13,19 +13,24 @@ Omit this parameter for manual Desktop review. The stock path is LocalApplicatio
 .PARAMETER IncludeDotnetProjects
 Also create two independent synthetic SDK projects beside DeveloperRoot. Requires the exact
 SDK 11.0.100 in the standard x64 .NET installation. Does not launch Desktop or run cleanup.
+.PARAMETER IncludeNpmProject
+Also create one synthetic locked npm project beside DeveloperRoot for read-only inspection.
+Writes known fixture bytes; does not run npm, install packages, or authorize cleanup.
 .EXAMPLE
 $fixture = & .\New-DesktopAcceptanceFixture.ps1 -DeveloperParent 'D:\FixtureStaging'
 $fixture.TempRoot; $fixture.DeveloperRoot; $fixture.Files
 .OUTPUTS
 One object with the run ID, temp mode, both full folder paths and a map of full file paths.
 When IncludeDotnetProjects is supplied, Dotnet lists the exact project and output paths.
+When IncludeNpmProject is supplied, Npm lists the exact project, installed root and payload paths.
 On failure, any partial synthetic output is left in place; do not use it as a complete fixture.
 #>
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string] $DeveloperParent,
     [ValidateNotNullOrEmpty()][string] $TestOnlyTempParent,
-    [switch] $IncludeDotnetProjects
+    [switch] $IncludeDotnetProjects,
+    [switch] $IncludeNpmProject
 )
 
 Set-StrictMode -Version Latest
@@ -101,7 +106,7 @@ function Assert-OutsideProtected([string] $Path, [bool] $StockTemp, [string] $Vo
         }
     }
     foreach ($part in $Path.Substring(3).ToLowerInvariant().Split('\')) {
-        if ($part -cmatch '^dac-(temp|dev|dotnet)-[0-9a-f]{32}$') { throw "An existing fixture cannot be a parent: '$Path'." }
+        if ($part -cmatch '^dac-(temp|dev|dotnet|npm)-[0-9a-f]{32}$') { throw "An existing fixture cannot be a parent: '$Path'." }
         # Match the stock scanner's immutable protected component rules.
         if ($part -cmatch '^(windows|program files|program files \(x86\)|programdata|windowsapps|system volume information|\$recycle\.bin|recovery|storage|workspacestorage|globalstorage|sessions?|config|configuration|secrets|credentials|\.ssh|\.aws|\.azure|\.gnupg|\.vscode|\.idea|\.vs|models|runtimes)$' -or
             $part -cmatch '^(\.env|\.git|appsettings\.|id_rsa|id_ed25519)' -or
@@ -424,6 +429,27 @@ function New-DotnetFixture($Parent, [string] $Name) {
     }
 }
 
+function New-NpmFixture($Parent, [string] $Name) {
+    # Same immutable, synthetic local package used by the T16 scanner fixture. All
+    # descendants are created exclusively under pinned directories; no CLI is started.
+    $project = New-FixtureDirectory $Parent $Name
+    $modules = New-FixtureDirectory $project 'node_modules'
+    $package = New-FixtureDirectory $modules 'dg5-owned'
+    $packed = [Convert]::FromBase64String('H4sIAAAAAAAC/+3TSwrCMBCA4VkL3iHMWuNEkwi9hicIbahVm4Q2Pop4d0GlG12WgiXfZmB2A/MHkx9NaVfhPfmh9Q4GRkRaSvZr/6KIwUZpEkJrkgxICCUFA4IRnNtoGiAa4EgiYv38E3d0praYYVGqpb86W+ACL7ZpK+8wQ8GJEz7mM0gmKfT9dydvCh5vEcbuf7396l+q1P8odp2LexurnLlQs88XpNyTJEkm7wlLSravAAwAAA==')
+    $encoding = [Text.Encoding]::ASCII
+    $manifest = '{"name":"dg5-root","version":"1.0.0","private":true,"dependencies":{"dg5-owned":"file:dg5-owned-1.0.0.tgz"}}'
+    $lockHeader = '{"name":"dg5-root","version":"1.0.0","lockfileVersion":3,"requires":true,"packages":{'
+    $rootRecord = '"":{"name":"dg5-root","version":"1.0.0","dependencies":{"dg5-owned":"file:dg5-owned-1.0.0.tgz"}},'
+    $locked = '"node_modules/dg5-owned":{"version":"1.0.0","resolved":"file:dg5-owned-1.0.0.tgz","integrity":"sha512-y6G8sWp9mIdkEDyR+z7rpo3ldna6DVWHWXXeXLmwYBXmbrEMj5Dr5FkUxiTpJFQK1+qYRw5pvSJnvQA6D/vTzw=="}'
+    $installed = '{"name":"dg5-owned","version":"1.0.0"}' + "`r`n"
+    Write-NewFixtureBytes $project 'package.json' ($encoding.GetBytes($manifest))
+    Write-NewFixtureBytes $project 'package-lock.json' ($encoding.GetBytes($lockHeader + $rootRecord + $locked + '}}'))
+    Write-NewFixtureBytes $project 'dg5-owned-1.0.0.tgz' $packed
+    Write-NewFixtureBytes $modules '.package-lock.json' ($encoding.GetBytes($lockHeader + $locked + '}}'))
+    Write-NewFixtureBytes $package 'package.json' ($encoding.GetBytes($installed))
+    Write-NewFixtureBytes $package 'payload.txt' ($encoding.GetBytes("Synthetic npm payload`r`n"))
+}
+
 $native = New-FixtureInterop
 $protection = Get-FixtureProtection
 $usingStockTemp = !$PSBoundParameters.ContainsKey('TestOnlyTempParent')
@@ -441,11 +467,17 @@ if ((Test-AtOrBelow $DeveloperParent $tempParent) -or (Test-AtOrBelow $tempParen
 
 $tempVolume = Get-FixtureVolume $tempParent.Substring(0, 3)
 $devVolume = Get-FixtureVolume $DeveloperParent.Substring(0, 3)
-if (!$usingStockTemp -and $tempVolume -ieq (Get-FixtureVolume $protection.Windows.Substring(0, 3))) {
-    throw 'The test-only temp parent must be off the system volume.'
-}
-if ($IncludeDotnetProjects -and !$usingStockTemp -and $devVolume -ieq (Get-FixtureVolume $protection.Windows.Substring(0, 3))) {
-    throw 'The test-only .NET developer parent must be off the system volume.'
+if (!$usingStockTemp) {
+    $systemVolume = Get-FixtureVolume $protection.Windows.Substring(0, 3)
+    if ($tempVolume -ieq $systemVolume) {
+        throw 'The test-only temp parent must be off the system volume.'
+    }
+    if ($devVolume -ieq $systemVolume -and $IncludeDotnetProjects) {
+        throw 'The test-only .NET developer parent must be off the system volume.'
+    }
+    if ($devVolume -ieq $systemVolume -and $IncludeNpmProject) {
+        throw 'The test-only npm developer parent must be off the system volume.'
+    }
 }
 Assert-OutsideProtected $DeveloperParent $false $devVolume
 Assert-OutsideProtected $tempParent $usingStockTemp $tempVolume
@@ -482,6 +514,18 @@ try {
         }
     }
 
+    if ($IncludeNpmProject) {
+        $npmName = "dac-npm-$runId"
+        $npmProject = "$($dev.Path)\$npmName"
+        $npm = [pscustomobject] @{
+            Project = $npmProject
+            NodeModules = "$npmProject\node_modules"
+            Payload = "$npmProject\node_modules\dg5-owned\payload.txt"
+        }
+        $longNpmPath = "$($npm.NodeModules)\dg5-owned\package.json"
+        Assert-FixturePath $longNpmPath
+        if ($longNpmPath.Length -gt 259) { throw "The parent path is too long for the npm fixture: '$longNpmPath'." }
+    }
     if ($IncludeDotnetProjects) {
         $dotnetName = "dac-dotnet-$runId"
         $dotnetRoot = "$($dev.Path)\$dotnetName"
@@ -501,6 +545,7 @@ try {
         if (![IO.File]::Exists($sdkHost)) { throw "Install the pinned x64 .NET SDK in its standard location: '$sdkHost'." }
         New-DotnetFixture $dev.Handle $dotnetName
     }
+    if ($IncludeNpmProject) { New-NpmFixture $dev.Handle $npmName }
 
     $tempHandle = New-FixtureDirectory $temp.Handle $tempName
     $devHandle = New-FixtureDirectory $dev.Handle $devName
@@ -528,6 +573,7 @@ try {
         Files = $files
     }
     if ($IncludeDotnetProjects) { $manifest['Dotnet'] = $dotnet }
+    if ($IncludeNpmProject) { $manifest['Npm'] = $npm }
     [pscustomobject] $manifest
 } finally {
     for ($i = $pins.Count - 1; $i -ge 0; --$i) { $pins[$i].Dispose() }
