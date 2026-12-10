@@ -1,10 +1,12 @@
 #Requires -Version 5.1
 [CmdletBinding(PositionalBinding = $false)]
 param(
-    [Parameter(Mandatory)][ValidateSet('Preflight','New','Seal','Before','Absent','Restored','Refused')]
+    [Parameter(Mandatory)][ValidateSet('Preflight','New','Seal','Before','Absent','Restored','Refused','AdapterInput','ClaimRecycle')]
     [string] $Phase,
     [ValidateSet('Guest','Control')][string] $Mode = 'Guest',
-    [ValidatePattern('\A[0-9a-f]{32}\z')][string] $RunId
+    [ValidatePattern('\A[0-9a-f]{32}\z')][string] $RunId,
+    [ValidateSet('obj','bin')][string] $Kind = 'obj',
+    [switch] $Qualified
 )
 
 Set-StrictMode -Version Latest
@@ -13,6 +15,11 @@ if ($env:OS -ne 'Windows_NT' -or ![Environment]::Is64BitProcess) { throw 'Use 64
 if (($Phase -in 'Preflight','New') -eq $PSBoundParameters.ContainsKey('RunId')) {
     throw 'Omit RunId for Preflight/New; use the exact New output for other phases.'
 }
+if (($PSBoundParameters.ContainsKey('Kind') -and ($Phase -ne 'New' -or ($Mode -eq 'Control' -and !$Qualified))) -or
+    ($PSBoundParameters.ContainsKey('Qualified') -and ($Phase -ne 'New' -or $Mode -ne 'Control'))) {
+    throw 'Kind belongs to New; Qualified permits only staged SDK preparation in New/Control.'
+}
+if ($Phase -eq 'ClaimRecycle' -and $Mode -ne 'Guest') { throw 'A native attempt is Guest only.' }
 
 function Get-AttributesOrMissing([string] $Path) {
     try { [IO.File]::GetAttributes($Path) }
@@ -88,9 +95,6 @@ if ($Mode -eq 'Guest') {
     $base = 'C:\FolderRecycleRuns'
     Assert-LocalParent $base $true
     $sdkHost = 'C:\FolderRecycleInput\sdk\dotnet.exe'
-    foreach ($inputFile in $sdkHost, 'C:\FolderRecycleInput\sdk\sdk\11.0.100\dotnet.dll') {
-        if (!(Test-Path -LiteralPath $inputFile -PathType Leaf)) { throw "Missing staged offline SDK input: $inputFile" }
-    }
 } else {
     $base = $env:TMPDIR
     if ($base -cnotmatch '\A[A-Za-z]:\\(?:[A-Za-z0-9_-]+(?:[ .][A-Za-z0-9_-]+)*\\){0,8}ingenium-[A-Za-z0-9_]{8}\z' -or
@@ -100,6 +104,17 @@ if ($Mode -eq 'Guest') {
     Assert-LocalParent $base $false
     if ((Get-VolumeName ([IO.Path]::GetPathRoot($base))) -ieq (Get-VolumeName $systemVolume)) {
         throw 'Control requires a unique ingenium-* TMPDIR on ordinary off-system storage.'
+    }
+    if ($Qualified) { $sdkHost = Join-Path $PSScriptRoot 'sdk\dotnet.exe' }
+}
+if ($Mode -eq 'Guest' -or $Qualified) {
+    $sdkRoot = Split-Path -Parent $sdkHost
+    foreach ($inputFile in $sdkHost, "$sdkRoot\sdk\11.0.100\dotnet.dll") {
+        if (!(Test-Path -LiteralPath $inputFile -PathType Leaf)) { throw "Missing staged offline SDK input: $inputFile" }
+        if ($Qualified) {
+            Assert-LocalParent (Split-Path -Parent $inputFile) $false
+            Assert-Plain $inputFile $false
+        }
     }
 }
 
@@ -138,8 +153,8 @@ function Read-BoundedText([string] $Path, [int] $Limit) {
     } finally { $stream.Dispose() }
 }
 
-function Invoke-OfflineRestore([string] $WorkingDirectory) {
-    $arguments = "restore Sample.csproj --configfile $run\NuGet.Config --disable-build-servers -noAutoResponse " +
+function Invoke-OfflineProducer([string] $WorkingDirectory, [string] $Operation) {
+    $arguments = "$Operation --disable-build-servers -noAutoResponse " +
         '-p:NuGetAudit=false -p:ImportDirectoryBuildProps=false -p:ImportDirectoryBuildTargets=false ' +
         '-p:ImportDirectoryPackagesProps=false'
     $start = [Diagnostics.ProcessStartInfo]::new($sdkHost, $arguments)
@@ -150,7 +165,7 @@ function Invoke-OfflineRestore([string] $WorkingDirectory) {
     $childEnv = $start.EnvironmentVariables
     $childEnv.Clear()
     $childEnv['SystemRoot'] = $env:SystemRoot
-    $childEnv['PATH'] = "C:\FolderRecycleInput\sdk;$([Environment]::SystemDirectory)"
+    $childEnv['PATH'] = "$sdkRoot;$([Environment]::SystemDirectory)"
     foreach ($key in 'HOME','USERPROFILE','APPDATA','LOCALAPPDATA','DOTNET_CLI_HOME','ProgramData',
         'ALLUSERSPROFILE','NUGET_COMMON_APPLICATION_DATA','MSBuildUserExtensionsPath','ProgramFiles(x86)') {
         $childEnv[$key] = "$run\home"
@@ -163,6 +178,7 @@ function Invoke-OfflineRestore([string] $WorkingDirectory) {
     $childEnv['DOTNET_GENERATE_ASPNET_CERTIFICATE'] = 'false'
     $childEnv['DOTNET_CLI_TELEMETRY_OPTOUT'] = '1'
     $childEnv['DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE'] = 'true'
+    $childEnv['DOTNET_SDK_VULNERABILITY_CHECK_DISABLE'] = 'true'
     $childEnv['MSBuildEnableWorkloadResolver'] = 'false'
     $process = [Diagnostics.Process]::Start($start)
     try {
@@ -171,9 +187,9 @@ function Invoke-OfflineRestore([string] $WorkingDirectory) {
         if (!$process.WaitForExit(60000)) {
             $process.Kill()
             [void] $process.WaitForExit(5000)
-            throw 'Offline SDK restore timed out; discard this guest.'
+            throw 'Offline SDK producer timed out; discard this run.'
         }
-        if ($process.ExitCode -ne 0) { throw "Offline SDK restore failed:`n$($output.Result)`n$($errors.Result)" }
+        if ($process.ExitCode -ne 0) { throw "Offline SDK producer failed:`n$($output.Result)`n$($errors.Result)" }
     } finally { $process.Dispose() }
 }
 
@@ -203,12 +219,8 @@ if ($RunId -cnotmatch '\A[0-9a-f]{32}\z') { throw 'RunId must be 32 lowercase he
 $runName = "lab-$RunId"
 $run = "$base\$runName"
 $project = "$run\project"
-$target = "$project\obj"
-$neighborProject = "$project\neighbor"
-$neighbor = "$neighborProject\obj"
 $source = "$project\Library.cs"
 $owner = "$run\owner.txt"
-$ownerText = "FolderRecycleLab/v1 $Mode $RunId"
 $baseline = "$run\baseline.txt"
 
 function New-Observation([string] $Observation, [string] $Digest) {
@@ -218,7 +230,17 @@ function New-Observation([string] $Observation, [string] $Digest) {
     }
 }
 
+function Get-NeighborProject([string] $FixtureKind) {
+    # Keep the second source project outside the default SDK Compile glob in the bin case.
+    if ($FixtureKind -ceq 'bin') { "$run\neighbor" } else { "$project\neighbor" }
+}
+
 if ($Phase -eq 'New') {
+    $Kind = $Kind.ToLowerInvariant()
+    $target = "$project\$Kind"
+    $neighborProject = Get-NeighborProject $Kind
+    $neighbor = "$neighborProject\obj"
+    $sdkProduced = $Mode -eq 'Guest' -or $Qualified
     if ($baseMayBeCreated) {
         New-Directory $base
         Assert-ExactAnchor $base
@@ -229,15 +251,23 @@ if ($Phase -eq 'New') {
     New-ProjectFiles $project
     New-ProjectFiles $neighborProject
     New-DisposableGitSeed
-    if ($Mode -eq 'Guest') {
+    if ($sdkProduced) {
         foreach ($part in 'home','tmp','feed','packages') { New-Directory "$run\$part" }
         Write-NewText "$run\global.json" '{"sdk":{"version":"11.0.100","rollForward":"disable","allowPrerelease":false}}'
         Write-NewText "$run\NuGet.Config" '<configuration><packageSources><clear /><add key="Fixture" value="feed" /></packageSources><fallbackPackageFolders><clear /></fallbackPackageFolders></configuration>'
-        foreach ($dir in $project, $neighborProject) { Invoke-OfflineRestore $dir }
-        foreach ($obj in $target, $neighbor) {
+        foreach ($dir in $project, $neighborProject) {
+            Invoke-OfflineProducer $dir ('restore Sample.csproj --configfile "{0}\NuGet.Config"' -f $run)
+        }
+        foreach ($obj in "$project\obj", $neighbor) {
             Assert-Plain $obj $true
             foreach ($name in 'project.assets.json','project.nuget.cache','Sample.csproj.nuget.dgspec.json',
                 'Sample.csproj.nuget.g.props','Sample.csproj.nuget.g.targets') { Assert-Plain "$obj\$name" $false }
+        }
+        if ($Kind -ceq 'bin') {
+            # A build adds intermediates to obj. Only bin can be marked on this run.
+            foreach ($config in 'Debug','Release') {
+                Invoke-OfflineProducer $project "build Sample.csproj --configuration $config --no-restore"
+            }
         }
     } else {
         New-Directory $target
@@ -247,21 +277,45 @@ if ($Phase -eq 'New') {
         Write-NewBytes "$target\nested\marker.bin" ([byte[]] (0x46, 0, 0xff, 13, 10))
         Write-NewBytes "$neighbor\marker.bin" ([byte[]] (0x4e, 0, 0x80))
     }
-    Write-NewText $owner $ownerText
+    $origin = if ($sdkProduced) { 'sdk' } else { 'shape' }
+    Write-NewText $owner "FolderRecycleLab/v2 $Mode $RunId $Kind $origin"
     New-Observation 'FIXTURE_CREATED'
     return
 }
 
 Assert-ExactChildDirectory $base $runName
-if ((Read-BoundedText $owner 256) -cne $ownerText) { throw 'Fixture owner marker does not match this run.' }
+$ownerText = Read-BoundedText $owner 256
+if ($ownerText -cnotmatch "\AFolderRecycleLab/v2 $Mode $RunId (obj|bin) (sdk|shape)\z") {
+    throw 'Fixture owner marker does not match this run.'
+}
+$Kind = $Matches[1]
+$origin = $Matches[2]
+$target = "$project\$Kind"
+$neighborProject = Get-NeighborProject $Kind
+$neighbor = "$neighborProject\obj"
 Assert-ExactChildDirectory $run 'project'
+if ($Kind -ceq 'bin') { Assert-ExactChildDirectory $run 'neighbor' }
+if ($Phase -in 'AdapterInput','ClaimRecycle') {
+    if ($origin -cne 'sdk') { throw 'Adapter review requires an SDK-produced fixture.' }
+    Assert-ExactChildDirectory $run 'tmp'
+    if ($null -ne (Get-AttributesOrMissing "$run\settings.json")) {
+        throw 'Unexpected fixture preferences; discard this run.'
+    }
+}
 
 function Get-ProjectRecords {
     # Enumerate immediate children only. Bound depth, entry count and bytes. Never follow links.
     $state = @{ Entries = 0; Bytes = 0L }
     $lines = [Collections.Generic.List[string]]::new()
     $sha = [Security.Cryptography.SHA256]::Create()
-    try { Add-DirectoryRecords $project '' 0 }
+    try {
+        Add-DirectoryRecords $project '' 0
+        if ($Kind -ceq 'bin') {
+            # Separate inventory namespace so neither a moved source nor a lookalike is accepted.
+            $lines.Add('D|@neighbor')
+            Add-DirectoryRecords $neighborProject '@neighbor\' 0
+        }
+    }
     finally { $sha.Dispose() }
     $lines.Sort([StringComparer]::Ordinal)
     $lines.ToArray()
@@ -273,9 +327,13 @@ function Add-DirectoryRecords([string] $Path, [string] $Prefix, [int] $Depth) {
     foreach ($entry in [IO.Directory]::EnumerateFileSystemEntries($Path)) {
         if ((++$state.Entries) -gt 96) { throw 'Fixture entry cap exceeded.' }
         $name = [IO.Path]::GetFileName($entry)
-        if ($name -cnotmatch '\A[A-Za-z0-9._-]{1,80}\z' -or $name.EndsWith('.')) { throw 'Unexpected fixture entry name.' }
         $relative = "$Prefix$name"
         $attributes = [IO.File]::GetAttributes($entry)
+        $compilerAttributes = $Kind -ceq 'bin' -and !($attributes -band [IO.FileAttributes]::Directory) -and
+            $relative -cmatch '\Aobj\\(Debug|Release)\\net10\.0\\\.NETCoreApp,Version=v10\.0\.AssemblyAttributes\.cs\z'
+        if (!$compilerAttributes -and ($name -cnotmatch '\A[A-Za-z0-9._-]{1,80}\z' -or $name.EndsWith('.'))) {
+            throw 'Unexpected fixture entry name.'
+        }
         if ($attributes -band [IO.FileAttributes]::Directory) {
             $lines.Add("D|$relative")
             Add-DirectoryRecords $entry "$relative\" ($Depth + 1)
@@ -311,8 +369,9 @@ function Get-TextDigest([string] $Text) {
 $actual = @(Get-ProjectRecords)
 if ($Phase -eq 'Seal') {
     $records = [Collections.Generic.HashSet[string]]::new([string[]] $actual, [StringComparer]::Ordinal)
-    if (!$records.Contains('D|obj') -or !$records.Contains('D|neighbor\obj') -or
-        !(Test-RecordPrefix $actual 'F|obj\') -or !(Test-RecordPrefix $actual 'F|neighbor\obj\') -or
+    $neighborRecord = if ($Kind -ceq 'bin') { '@neighbor\obj' } else { 'neighbor\obj' }
+    if (!$records.Contains("D|$Kind") -or !$records.Contains("D|$neighborRecord") -or
+        !(Test-RecordPrefix $actual "F|$Kind\") -or !(Test-RecordPrefix $actual "F|$neighborRecord\") -or
         !(Test-RecordPrefix $actual 'F|Library.cs|')) { throw 'Incomplete fixture: target, neighbor or source missing.' }
     if ($null -ne (Get-AttributesOrMissing $baseline)) { throw 'Baseline already exists; use a fresh run.' }
     $reference = Join-Records $actual
@@ -324,13 +383,21 @@ if ($Phase -eq 'Seal') {
 $reference = Read-BoundedText $baseline 65536
 $expected = if ($Phase -eq 'Absent') {
     ($reference -split "`n") | Where-Object {
-        ![string]::Equals($_, 'D|obj', [StringComparison]::Ordinal) -and
-        !$_.StartsWith('D|obj\', [StringComparison]::Ordinal) -and
-        !$_.StartsWith('F|obj\', [StringComparison]::Ordinal)
+        ![string]::Equals($_, "D|$Kind", [StringComparison]::Ordinal) -and
+        !$_.StartsWith("D|$Kind\", [StringComparison]::Ordinal) -and
+        !$_.StartsWith("F|$Kind\", [StringComparison]::Ordinal)
     }
 } else { $reference -split "`n" }
 if (![string]::Equals((Join-Records $actual), (Join-Records $expected), [StringComparison]::Ordinal)) {
     throw "OBSERVATION_MISMATCH: $Phase; original tree, source or unchecked neighbor disagrees with the sealed baseline."
+}
+if ($Phase -in 'AdapterInput','ClaimRecycle') {
+    if ($Phase -eq 'ClaimRecycle') {
+        # CreateNew: at most one native presentation/attempt per owned run, even after decline.
+        Write-NewText "$run\recycle-attempted.txt" "FolderRecycleLab/v2 $RunId $Kind"
+    }
+    "$Kind $(Get-TextDigest $reference)"
+    return
 }
 $label = @{ Before = 'BEFORE_MATCH'; Absent = 'ORIGINAL_ABSENT_ONLY'
     Restored = 'RESTORED_SHAPE_ONLY'; Refused = 'REFUSAL_SHAPE_ONLY' }
