@@ -261,7 +261,8 @@ public sealed partial class RestoreProvenanceTests
         Assert.Equal(fixture.ProjectBefore, TreeOutsidePermanentTarget(fixture.Target));
     }
 
-    private async Task<PermanentFolderFixture> PreparePermanentFolder(string kind, Action? observeHeldPreflight = null)
+    private async Task<PermanentFolderFixture> PreparePermanentFolder(string kind, Action? observeHeldPreflight = null,
+        Action<string>? beforeDiscovery = null)
     {
         var home = Path.Combine(Root, "project");
         var (project, obj) = CreateProject(home);
@@ -293,6 +294,7 @@ public sealed partial class RestoreProvenanceTests
             ? WindowsScanner.CreateIsolatedPermanentScanner(context, new TestClock(Now))
             : WindowsScanner.CreateIsolatedProjectFolderPermanentScanner(context, new TestClock(Now), observeHeldPreflight);
         var plan = await Prepare(scanner, home);
+        beforeDiscovery?.Invoke(target);
         var finding = Assert.Single(await scanner.InspectDotnetCleanupFoldersAsync(plan), folder => folder.FullPath == target);
         var reviewed = Assert.IsType<ProjectFolderSnapshot>(await scanner.ObserveProjectFolderAsync(plan, finding, default));
         return new(scanner, plan, reviewed, project, settings, target, Tree(target), TreeOutsidePermanentTarget(target));

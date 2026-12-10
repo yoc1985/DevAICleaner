@@ -1,5 +1,8 @@
+using System.Runtime.InteropServices;
+using DevAICleaner.Core;
 using DevAICleaner.Windows.Recycle;
 using DevAICleaner.Windows.Scanning;
+using Microsoft.Win32.SafeHandles;
 
 namespace DevAICleaner.Scan.Tests;
 
@@ -43,8 +46,148 @@ public sealed partial class RestoreProvenanceTests
         Assert.Equal(1, calls);
         Assert.Equal(ProjectFolderRecycleStatus.Recycled, result.Status);
         Assert.Equal("Synthetic transport result.", result.ShellDetail);
+        Assert.Null(result.PreflightDetail);
         Assert.Equal(before, Tree(Root));
     }
+
+    [Theory]
+    [InlineData("obj", AssetsName)]
+    [InlineData("bin", @"Release\net10.0\Example.dll")]
+    [InlineData("obj", "")]
+    public async Task ProjectFolderRecycleTests_NativeDeleteSharingRefusesWithoutSubmitting(string kind, string relative)
+    {
+        using var lifetime = new CancellationTokenSource();
+        SafeFileHandle? readLock = null;
+        try
+        {
+            var fixture = await PreparePermanentFolder(kind, beforeDiscovery: target =>
+            {
+                readLock = relative.Length == 0
+                    ? OpenDirectoryReadLock(target)
+                    : File.OpenHandle(Path.Combine(target, relative), FileMode.Open, FileAccess.Read, FileShare.Read);
+                Assert.False(readLock.IsInvalid);
+            });
+            var before = Tree(Root);
+            var review = Assert.IsType<ProjectFolderRecycleReview>(await fixture.Scanner.PrepareProjectFolderRecycleAsync(
+                fixture.Plan, [fixture.Reviewed.Tree], lifetime.Token));
+            var presentations = 0;
+            var submissions = 0;
+            var result = await fixture.Scanner.RecycleProjectFolderAsync(review,
+                _ => { presentations++; return true; }, (_, _, _) => { submissions++; return Reply(RecycleStatus.Uncertain); });
+
+            Assert.Equal(1, presentations);
+            Assert.Equal(0, submissions);
+            Assert.Equal(ProjectFolderRecycleStatus.RefusedOriginalVerified, result.Status);
+            Assert.Null(result.ShellDetail);
+            Assert.Contains("uso compartido antes de enviar", result.PreflightDetail, StringComparison.Ordinal);
+            Assert.True(fixture.Reviewed.Matches(await fixture.Scanner.ObserveProjectFolderAsync(
+                fixture.Plan, fixture.Reviewed.Tree, lifetime.Token)));
+            Assert.Equal(before, Tree(Root));
+        }
+        finally { readLock?.Dispose(); }
+    }
+
+    [Theory]
+    [InlineData("obj", FileShare.Read | FileShare.Delete)]
+    [InlineData("bin", FileShare.Read)] // The locked obj prerequisite is outside the reviewed bin.
+    public async Task ProjectFolderRecycleTests_CompatibleOrUnselectedReaderDoesNotPreventHandoff(string kind, FileShare share)
+    {
+        using var lifetime = new CancellationTokenSource();
+        var fixture = await PreparePermanentFolder(kind);
+        using var readLock = File.OpenHandle(Path.Combine(fixture.Reviewed.Tree.ProjectPath, "obj", AssetsName),
+            FileMode.Open, FileAccess.Read, share);
+        var before = Tree(Root);
+        var review = Assert.IsType<ProjectFolderRecycleReview>(await fixture.Scanner.PrepareProjectFolderRecycleAsync(
+            fixture.Plan, [fixture.Reviewed.Tree], lifetime.Token));
+        var submissions = 0;
+        var result = await fixture.Scanner.RecycleProjectFolderAsync(review, _ => true, (_, approve, _) =>
+        {
+            submissions++;
+            Assert.True(approve());
+            return Reply(RecycleStatus.Recycled);
+        });
+
+        Assert.Equal(1, submissions);
+        Assert.Equal(ProjectFolderRecycleStatus.Recycled, result.Status);
+        Assert.Equal(before, Tree(Root));
+    }
+
+    [Fact]
+    public async Task ProjectFolderRecycleTests_PreflightAndManifestShareTheEntryBudget()
+    {
+        var fixture = await PreparePermanentFolder("obj");
+        var report = await fixture.Scanner.ScanManualProjectFoldersAsync(fixture.Plan);
+        using var lifetime = new CancellationTokenSource();
+        ProjectFolderRecycleReview? review = null;
+        // Find the tightest ceiling that permits the unmodified read-only review.
+        for (var entries = report.Scan.EntriesVisited; entries < report.Scan.EntriesVisited + 32; entries++)
+        {
+            var limits = new ScanLimits(entries, ScanLimits.Default.MaxCandidates, ScanLimits.Default.MaxElapsed);
+            var preparation = await fixture.Scanner.PrepareManualAsync(new(CleanMode.AiDev, ManualScopeKind.Folders,
+                [fixture.Reviewed.Tree.ProjectPath], limits: limits));
+            review = await fixture.Scanner.PrepareProjectFolderRecycleAsync(
+                Assert.IsAssignableFrom<ManualScanPlan>(preparation.Plan), [fixture.Reviewed.Tree], lifetime.Token);
+            if (review is not null)
+                break;
+        }
+        Assert.NotNull(review);
+        var before = Tree(Root);
+        var submissions = 0;
+        var result = await fixture.Scanner.RecycleProjectFolderAsync(review, _ => true,
+            (_, _, _) => { submissions++; return Reply(RecycleStatus.Uncertain); });
+
+        Assert.Equal(0, submissions);
+        Assert.Equal(ProjectFolderRecycleStatus.NotHandedOff, result.Status);
+        Assert.Null(result.PreflightDetail);
+        Assert.Equal(before, Tree(Root));
+    }
+
+    [Theory]
+    [InlineData("membership")]
+    [InlineData("git")]
+    [InlineData("policy")]
+    [InlineData("unreadable")]
+    [InlineData("later-payload", true)]
+    public async Task ProjectFolderRecycleTests_LockDoesNotEstablishIntactnessWithStaleOrUnreadableEvidence(
+        string change, bool sharingProbeRefused = false)
+    {
+        var fixture = await PreparePermanentFolder("obj");
+        using var lifetime = new CancellationTokenSource();
+        var review = Assert.IsType<ProjectFolderRecycleReview>(await fixture.Scanner.PrepareProjectFolderRecycleAsync(
+            fixture.Plan, [fixture.Reviewed.Tree], lifetime.Token));
+        if (change == "later-payload")
+            File.AppendAllText(Path.Combine(fixture.Target, "project.nuget.cache"), "\n");
+        else if (change != "unreadable")
+            ChangeRecycleFixture(fixture, change);
+        var before = Tree(Root);
+        var submissions = 0;
+        ProjectFolderRecycleResult result;
+        using (File.OpenHandle(Path.Combine(fixture.Target, AssetsName), FileMode.Open, FileAccess.Read,
+            FileShare.Read))
+        using (change == "unreadable" ? File.OpenHandle(Path.Combine(fixture.Target, "project.nuget.cache"),
+            FileMode.Open, FileAccess.Read, FileShare.None) : null)
+            result = await fixture.Scanner.RecycleProjectFolderAsync(review, _ => true,
+                (_, _, _) => { submissions++; return Reply(RecycleStatus.Uncertain); });
+
+        Assert.Equal(0, submissions);
+        Assert.Equal(ProjectFolderRecycleStatus.NotHandedOff, result.Status);
+        Assert.Null(result.ShellDetail);
+        if (sharingProbeRefused)
+            Assert.Contains("uso compartido antes de enviar", result.PreflightDetail, StringComparison.Ordinal);
+        else
+            Assert.Null(result.PreflightDetail);
+        Assert.Equal(before, Tree(Root));
+    }
+
+    private static SafeFileHandle OpenDirectoryReadLock(string path)
+    {
+        const uint GenericRead = 0x8000_0000, OpenExisting = 3, BackupSemantics = 0x0200_0000;
+        return CreateFile(path, GenericRead, FileShare.Read, 0, OpenExisting, BackupSemantics, 0);
+    }
+
+    [LibraryImport("kernel32.dll", EntryPoint = "CreateFileW", StringMarshalling = StringMarshalling.Utf16)]
+    private static partial SafeFileHandle CreateFile(string path, uint access,
+        FileShare share, nint security, uint disposition, uint flags, nint template);
 
     [Theory]
     [InlineData("unselected")]
@@ -221,6 +364,7 @@ public sealed partial class RestoreProvenanceTests
         Assert.Equal(1, calls);
         Assert.Equal(condition is "native-refused" or "native-cancelled" ? ProjectFolderRecycleStatus.RefusedOriginalVerified
             : ProjectFolderRecycleStatus.Indeterminate, result.Status);
+        Assert.Null(result.PreflightDetail);
         Assert.Equal(before, Tree(Root));
     }
 
