@@ -11,11 +11,15 @@ internal sealed partial class SafeRecycleBinService
     private const string VolumeSettingsPath = @"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume";
     private const int QuotaRejected = unchecked((int)0x80070070);
 
-    private static bool TryResolveLocalFile(string path, out string root, out Guid volume, out string refusal)
+    private static bool TryResolveLocalFile(string path, out string root, out Guid volume, out string refusal) =>
+        TryResolveLocalTarget(path, directory: false, out root, out volume, out refusal);
+
+    private static bool TryResolveLocalTarget(string path, bool directory, out string root, out Guid volume, out string refusal)
     {
         root = string.Empty;
         volume = default;
-        refusal = "Solo se admiten rutas canónicas de archivos individuales en NTFS local fijo.";
+        refusal = directory ? "Solo se admiten rutas canónicas de carpetas en NTFS local fijo." :
+            "Solo se admiten rutas canónicas de archivos individuales en NTFS local fijo.";
         try
         {
             // Extended/long Shell paths are not part of this qualified adapter.
@@ -46,7 +50,7 @@ internal sealed partial class SafeRecycleBinService
             for (int i = 0; i <= parts.Length; i++)
             {
                 if ((attributes & FileAttributes.ReparsePoint) != 0 ||
-                    ((attributes & FileAttributes.Directory) != 0) != (i < parts.Length))
+                    ((attributes & FileAttributes.Directory) != 0) != (directory || i < parts.Length))
                     return false;
                 if (i < parts.Length)
                 {
@@ -59,7 +63,7 @@ internal sealed partial class SafeRecycleBinService
             var mountPoint = new StringBuilder(Math.Max(260, path.Length + 2));
             if (!GetVolumePathNameW(path, mountPoint, (uint)mountPoint.Capacity))
             {
-                refusal = $"No se pudo resolver el volumen del archivo (0x{Marshal.GetHRForLastWin32Error():X8}).";
+                refusal = $"No se pudo resolver el volumen de{(directory ? " la carpeta" : "l archivo")} (0x{Marshal.GetHRForLastWin32Error():X8}).";
                 return false;
             }
             if (!string.Equals(root, mountPoint.ToString(), StringComparison.OrdinalIgnoreCase))
@@ -79,12 +83,15 @@ internal sealed partial class SafeRecycleBinService
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or SecurityException or ArgumentException or NotSupportedException)
         {
-            refusal = $"No se pudo verificar el archivo o su volumen (0x{ex.HResult:X8}).";
+            refusal = $"No se pudo verificar {(directory ? "la carpeta" : "el archivo")} o su volumen (0x{ex.HResult:X8}).";
             return false;
         }
     }
 
-    private static RecycleResult? CheckRecycleQuota(string path, string root, Guid volume)
+    private static RecycleResult? CheckRecycleQuota(string path, string root, Guid volume) =>
+        CheckRecycleQuota(root, volume, () => new FileInfo(path).Length, "el archivo");
+
+    private static RecycleResult? CheckRecycleQuota(string root, Guid volume, Func<long> payloadBytes, string target)
     {
         static RecycleResult Refused(string detail) => new(RecycleStatus.Refused, detail);
         try
@@ -103,7 +110,7 @@ internal sealed partial class SafeRecycleBinService
             if (hr != 0 || usedBytes < 0)
                 return Refused($"No se pudo consultar la Papelera del volumen (0x{hr:X8}).");
 
-            long length = new FileInfo(path).Length;
+            long length = payloadBytes();
             if (length > capacity || usedBytes > capacity - length)
                 return Refused($"El elemento excede la capacidad disponible de la Papelera (0x{QuotaRejected:X8}).");
 
@@ -111,7 +118,7 @@ internal sealed partial class SafeRecycleBinService
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or SecurityException or ArgumentException)
         {
-            return Refused($"No se pudo comprobar la capacidad de la Papelera para el archivo (0x{ex.HResult:X8}).");
+            return Refused($"No se pudo comprobar la capacidad de la Papelera para {target} (0x{ex.HResult:X8}).");
         }
     }
 

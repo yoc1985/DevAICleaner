@@ -1,0 +1,164 @@
+using System.Collections.Immutable;
+using DevAICleaner.Windows.Recycle;
+
+namespace DevAICleaner.Windows.Scanning;
+
+// Presentation only. Identity of the offer, not its fields, binds it to the scanner's pending review.
+internal sealed class ProjectFolderRecycleReview(string fullPath)
+{
+    internal string FullPath { get; } = fullPath;
+    internal string ActionText => "Mover a la Papelera (sin eliminación definitiva).";
+    internal string WholeFolderText => "La acción incluye toda la carpeta. Si otro programa agrega archivos " +
+        "después de la última comprobación, Windows también puede moverlos a la Papelera.";
+    internal string GitNotice => "Se comprueban el índice y HEAD del repositorio conocido; no se puede descartar " +
+        "un repositorio superpuesto que no sea detectable.";
+}
+
+internal enum ProjectFolderRecycleStatus { NotHandedOff, RefusedOriginalVerified, Indeterminate, Recycled }
+
+internal readonly record struct ProjectFolderRecycleResult(ProjectFolderRecycleStatus Status, string? ShellDetail = null);
+
+public sealed partial class WindowsScanner
+{
+    private static readonly TimeSpan ProjectFolderRecycleReviewLifetime = TimeSpan.FromMinutes(2);
+    private long folderRecycleRevision;
+    private PendingFolderRecycle? pendingFolderRecycle;
+
+    private sealed record PendingFolderRecycle(ProjectFolderRecycleReview Review, PreparedManualScan Plan,
+        ProjectFolderSnapshot Snapshot, ProjectFolderRecycleTarget Target, CancellationToken Lifetime, long Started, long Revision);
+
+    // Qualification seam only. Pass the entire marked set, not a filtered list of eligible roots.
+    // Its owner must cancel the lifetime on any change of marks, scope, scan, preferences or owner.
+    internal async Task<ProjectFolderRecycleReview?> PrepareProjectFolderRecycleAsync(ManualScanPlan plan,
+        ImmutableArray<DotnetCleanupFolderEvidence> marked, CancellationToken lifetime)
+    {
+        long revision;
+        lock (ownerLock)
+        {
+            revision = ++folderRecycleRevision;
+            pendingFolderRecycle = null;
+        }
+        if (context is not null && !isolatedPermanentFixture || !lifetime.CanBeCanceled || lifetime.IsCancellationRequested ||
+            marked.IsDefaultOrEmpty || marked is not [var finding] ||
+            ExactProjectFolderPlan(plan, finding) is not { } prepared || !TryRecyclePath(finding.FullPath, out _))
+            return null;
+
+        var started = clock.GetTimestamp();
+        var wait = new ScanWait(prepared.Request.Limits.MaxElapsed, lifetime, null);
+        var snapshot = await ReadAsync(wait, lifetime,
+            () => ReadProjectFolderSnapshot(prepared, finding, wait, requireRecycleRule: true), _ => null).ConfigureAwait(false);
+        if (snapshot?.Tree.Entries is not { Length: >= 2 and <= 11 } entries ||
+            entries.Any(entry => Path.Combine(finding.FullPath, entry.RelativePath).Length > RecycleMaxPath))
+            return null;
+
+        var review = new ProjectFolderRecycleReview(finding.FullPath);
+        var target = new ProjectFolderRecycleTarget(review.FullPath, snapshot.Git.Candidate.VolumeId,
+            entries.Where(entry => !entry.Directory).Sum(entry => entry.Stamp.Size));
+        lock (ownerLock)
+        {
+            if (revision != folderRecycleRevision || lifetime.IsCancellationRequested ||
+                clock.GetElapsedTime(started) >= ProjectFolderRecycleReviewLifetime)
+                return null;
+            pendingFolderRecycle = new(review, prepared, snapshot, target, lifetime, started, revision);
+            return review;
+        }
+    }
+
+    // Unrouted native entrypoint. A guest may present this exact Recycle review once;
+    // a permanent review or a marked row cannot be used to call it.
+    internal Task<ProjectFolderRecycleResult> RecycleProjectFolderAsync(ProjectFolderRecycleReview? review,
+        Func<ProjectFolderRecycleReview, bool> confirmRecycle) =>
+        RecycleProjectFolderAsync(review, confirmRecycle, static (target, approve, token) =>
+            new SafeRecycleBinService().MoveProjectFolderToRecycleBinAsync(target, approve, token));
+
+    // Only the native transport is substitutable. Call approve synchronously at the point of native admission.
+    internal async Task<ProjectFolderRecycleResult> RecycleProjectFolderAsync(ProjectFolderRecycleReview? review,
+        Func<ProjectFolderRecycleReview, bool> confirmRecycle,
+        Func<ProjectFolderRecycleTarget, Func<bool>, CancellationToken, Task<RecycleResult>> transport)
+    {
+        ProjectFolderRecycleResult stopped = new(ProjectFolderRecycleStatus.NotHandedOff);
+        PendingFolderRecycle request;
+        lock (ownerLock)
+        {
+            if (pendingFolderRecycle is not { } pending || !ReferenceEquals(pending.Review, review))
+                return stopped;
+            (request, pendingFolderRecycle) = (pending, null);
+            if (!IsLive(request))
+                return stopped;
+        }
+        if (Interlocked.CompareExchange(ref activeManualRecycle, 1, 0) != 0)
+            return stopped;
+
+        try
+        {
+            // Run the action-specific presentation on the caller's turn, with no scanner lock held.
+            bool confirmed;
+            try { confirmed = confirmRecycle(request.Review); }
+            catch (Exception) { return stopped; }
+            if (!confirmed)
+                return stopped;
+            return await Task.Run(() => RecycleConfirmedFolderAsync(request, transport)).ConfigureAwait(false);
+        }
+        finally
+        {
+            // Cancellation cannot release the slot while native work or verification is still running.
+            Volatile.Write(ref activeManualRecycle, 0);
+        }
+    }
+
+    private async Task<ProjectFolderRecycleResult> RecycleConfirmedFolderAsync(PendingFolderRecycle request,
+        Func<ProjectFolderRecycleTarget, Func<bool>, CancellationToken, Task<RecycleResult>> transport)
+    {
+        var budget = request.Plan.Request.Limits.MaxElapsed;
+        var wait = new ScanWait(budget, request.Lifetime, null);
+        if (!ValidateLiveSnapshot())
+            return new(ProjectFolderRecycleStatus.NotHandedOff);
+
+        var invoked = 0;
+        var open = true;
+        var approved = false;
+        RecycleResult native;
+        try { native = await transport(request.Target, ApproveAtPreDelete, request.Lifetime).ConfigureAwait(false); }
+        catch (Exception) { return new(ProjectFolderRecycleStatus.Indeterminate); }
+        finally { lock (ownerLock) open = false; }
+
+        if (native.Status == RecycleStatus.Recycled && approved)
+            return new(ProjectFolderRecycleStatus.Recycled, native.Detail);
+        if ((native.Status == RecycleStatus.Cancelled ||
+            !approved && native.Status is RecycleStatus.Refused or RecycleStatus.AdmissionRefused) &&
+            ReadMatches(new ScanWait(budget, CancellationToken.None, null)))
+            return new(ProjectFolderRecycleStatus.RefusedOriginalVerified, native.Detail);
+        return new(ProjectFolderRecycleStatus.Indeterminate, native.Detail);
+
+        bool ApproveAtPreDelete()
+        {
+            if (Interlocked.Exchange(ref invoked, 1) != 0 || !ValidateLiveSnapshot())
+                return false;
+            lock (ownerLock)
+            {
+                // No owner delegate or other preflight after this check. The check is not a
+                // descendant freeze; the read handles have closed so Shell can move the root.
+                approved = open && !wait.IsStopped() && IsLive(request);
+                return approved;
+            }
+        }
+
+        bool ValidateLiveSnapshot()
+        {
+            lock (ownerLock)
+                if (!IsLive(request))
+                    return false;
+            if (!ReadMatches(wait))
+                return false;
+            lock (ownerLock)
+                return !wait.IsStopped() && IsLive(request);
+        }
+
+        bool ReadMatches(ScanWait readWait) => request.Snapshot.Matches(ReadProjectFolderSnapshot(
+            request.Plan, request.Snapshot.Tree, readWait, requireRecycleRule: true)) && !readWait.IsStopped();
+    }
+
+    // Called under ownerLock; the owner retires the captured lifetime on selection/scope changes.
+    private bool IsLive(PendingFolderRecycle request) => request.Revision == folderRecycleRevision &&
+        !request.Lifetime.IsCancellationRequested && clock.GetElapsedTime(request.Started) < ProjectFolderRecycleReviewLifetime;
+}

@@ -9,6 +9,7 @@ internal sealed partial class SafeRecycleBinService
     private const uint FofNoErrorUi = 0x0400;
     private const uint FofWantNukeWarning = 0x4000;
     private const uint FofxRecycleOnDelete = 0x00080000;
+    private const uint FofxEarlyFailure = 0x00100000;
     internal const uint RecycleOperationFlags = FofSilent | FofAllowUndo | FofNoErrorUi | FofWantNukeWarning | FofxRecycleOnDelete;
 
     private const uint TsfDeleteRecycleIfPossible = 0x0080;
@@ -19,10 +20,11 @@ internal sealed partial class SafeRecycleBinService
     private static readonly Guid FileOperationClass = new("3ad05575-8857-4850-9277-11b85bdb8e09");
     private static readonly Guid ShellItemInterface = new("43826d1e-e718-42ee-bc55-a1e261c37bfe");
 
-    private static RecycleResult InvokeShell(string path, Func<bool> approveAtPreDelete, CancellationToken token)
+    private static RecycleResult InvokeShell(string path, Func<bool> approveAtPreDelete, CancellationToken token,
+        bool projectFolder = false)
     {
         var owner = new OwnedRecycleDialog();
-        var sink = new RecycleProgressSink(approveAtPreDelete, token);
+        uint flags = projectFolder ? RecycleOperationFlags | FofxEarlyFailure : RecycleOperationFlags;
         IFileOperation? operation = null;
         IShellItem? source = null;
         uint cookie = 0;
@@ -30,6 +32,8 @@ internal sealed partial class SafeRecycleBinService
         bool? aborted = null;
         int? performHr = null, abortQueryHr = null, unadviseHr = null;
         string? cleanupError = null;
+        var sink = new RecycleProgressSink(projectFolder ? ApproveWithoutDialog : approveAtPreDelete, token,
+            projectFolder ? MatchesFolderSource : null);
         RecycleResult outcome;
 
         try { outcome = Execute(); }
@@ -52,7 +56,7 @@ internal sealed partial class SafeRecycleBinService
             GC.KeepAlive(sink);
         }
 
-        string detail = $"{outcome.Detail} [Flags=0x{RecycleOperationFlags:X8}; PreDelete={HexFlags(sink.PreDeleteFlags)}; " +
+        string detail = $"{outcome.Detail} [Flags=0x{flags:X8}; PreDelete={HexFlags(sink.PreDeleteFlags)}; " +
             $"Admission={sink.Admission}; PostDelete={HexFlags(sink.PostDeleteFlags)}; ItemHRESULT={Hex(sink.ItemHResult)}; " +
             $"Receipt={sink.HasRecycleReceipt}; WM_ENABLE(FALSE)={owner.DisableObserved}; WM_CLOSE={owner.CloseSource ?? "none"}; " +
             $"PerformHRESULT={Hex(performHr)}; AbortQueryHRESULT={Hex(abortQueryHr)}; Aborted={aborted?.ToString() ?? "unknown"}; " +
@@ -72,7 +76,7 @@ internal sealed partial class SafeRecycleBinService
             if (hr != 0)
                 return SetupFailed("SetOwnerWindow", hr);
 
-            hr = operation.SetOperationFlags(RecycleOperationFlags);
+            hr = operation.SetOperationFlags(flags);
             if (hr != 0)
                 return SetupFailed("SetOperationFlags", hr);
 
@@ -116,8 +120,24 @@ internal sealed partial class SafeRecycleBinService
 
             // A posted WM_CLOSE, a no-error return, a missing source or a missing receipt
             // do not establish that the operation was cancelled, intact, or recycled.
-            return new(RecycleStatus.Uncertain, "El Shell no confirmó el resultado de reciclaje para este archivo.");
+            return new(RecycleStatus.Uncertain, projectFolder ? "El Shell no confirmó el reciclaje de la carpeta." :
+                "El Shell no confirmó el resultado de reciclaje para este archivo.");
         }
+
+        bool MatchesFolderSource(nint item)
+        {
+            object? callbackItem = null;
+            try
+            {
+                callbackItem = Marshal.GetTypedObjectForIUnknown(item, typeof(IShellItem));
+                return callbackItem is IShellItem shellItem && shellItem.GetDisplayName(SigdnFileSysPath, out var actual) == 0 &&
+                    string.Equals(path, actual, StringComparison.Ordinal);
+            }
+            catch (Exception) { return false; }
+            finally { Release(callbackItem); }
+        }
+
+        bool ApproveWithoutDialog() => !owner.DisableObserved && approveAtPreDelete() && !owner.DisableObserved;
 
         void Release(object? com)
         {
@@ -139,7 +159,8 @@ internal sealed partial class SafeRecycleBinService
 
     [ComVisible(true)]
     [ClassInterface(ClassInterfaceType.None)]
-    private sealed class RecycleProgressSink(Func<bool> approve, CancellationToken token) : IFileOperationProgressSink
+    private sealed class RecycleProgressSink(Func<bool> approve, CancellationToken token,
+        Func<nint, bool>? matchesFolderSource) : IFileOperationProgressSink
     {
         private readonly Thread sta = Thread.CurrentThread;
         internal uint? PreDeleteFlags { get; private set; }
@@ -160,7 +181,8 @@ internal sealed partial class SafeRecycleBinService
             }
             PreDeleteFlags = flags;
             Admission = Admission.Refused; // Includes reentry while the approval delegate is running.
-            if (Thread.CurrentThread != sta || item == 0 || (flags & TsfDeleteRecycleIfPossible) == 0)
+            if (Thread.CurrentThread != sta || item == 0 || (flags & TsfDeleteRecycleIfPossible) == 0 ||
+                matchesFolderSource is not null && !matchesFolderSource(item))
                 return Abort;
             if (token.IsCancellationRequested)
             {
@@ -191,31 +213,41 @@ internal sealed partial class SafeRecycleBinService
 
         public int PostDeleteItem(uint flags, nint item, int result, nint recycledItem)
         {
-            if (PostDeleteFlags is not null || Thread.CurrentThread != sta || item == 0)
+            if (PostDeleteFlags is not null || Thread.CurrentThread != sta || item == 0 ||
+                matchesFolderSource is not null && !matchesFolderSource(item))
             {
                 UnexpectedNotification = true;
                 return Abort;
             }
             PostDeleteFlags = flags;
             ItemHResult = result;
-            HasRecycleReceipt = result >= 0 && recycledItem != 0;
+            HasRecycleReceipt = result >= 0 && recycledItem != 0 &&
+                (matchesFolderSource is null || (flags & TsfDeleteRecycleIfPossible) != 0);
             return 0;
         }
 
         public int StartOperations() => 0;
         public int FinishOperations(int result) => 0;
-        public int PreRenameItem(uint flags, nint item, nint name) => Abort;
-        public int PostRenameItem(uint flags, nint item, nint name, int result, nint created) => 0;
-        public int PreMoveItem(uint flags, nint item, nint destination, nint name) => Abort;
-        public int PostMoveItem(uint flags, nint item, nint destination, nint name, int result, nint created) => 0;
-        public int PreCopyItem(uint flags, nint item, nint destination, nint name) => Abort;
-        public int PostCopyItem(uint flags, nint item, nint destination, nint name, int result, nint created) => 0;
-        public int PreNewItem(uint flags, nint destination, nint name) => Abort;
-        public int PostNewItem(uint flags, nint destination, nint name, nint template, uint attributes, int result, nint created) => 0;
+        public int PreRenameItem(uint flags, nint item, nint name) => UnexpectedOperation(Abort);
+        public int PostRenameItem(uint flags, nint item, nint name, int result, nint created) => UnexpectedOperation(0);
+        public int PreMoveItem(uint flags, nint item, nint destination, nint name) => UnexpectedOperation(Abort);
+        public int PostMoveItem(uint flags, nint item, nint destination, nint name, int result, nint created) => UnexpectedOperation(0);
+        public int PreCopyItem(uint flags, nint item, nint destination, nint name) => UnexpectedOperation(Abort);
+        public int PostCopyItem(uint flags, nint item, nint destination, nint name, int result, nint created) => UnexpectedOperation(0);
+        public int PreNewItem(uint flags, nint destination, nint name) => UnexpectedOperation(Abort);
+        public int PostNewItem(uint flags, nint destination, nint name, nint template, uint attributes, int result, nint created) =>
+            UnexpectedOperation(0);
         public int UpdateProgress(uint total, uint completed) => 0;
         public int ResetTimer() => 0;
         public int PauseTimer() => 0;
         public int ResumeTimer() => 0;
+
+        private int UnexpectedOperation(int result)
+        {
+            if (matchesFolderSource is not null)
+                UnexpectedNotification = true;
+            return result;
+        }
     }
 
     [DllImport("shell32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
