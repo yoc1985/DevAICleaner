@@ -52,6 +52,30 @@ function Get-VolumeName([string] $DriveRoot) {
     $name
 }
 
+function Assert-ExactAnchor([string] $Path) {
+    # Look up the already validated anchor itself. Do not list its parent.
+    try {
+        $fs = New-Object -ComObject Scripting.FileSystemObject
+        $name = $fs.GetFolder($Path).Name
+    } catch { throw 'OBSERVATION_MISMATCH: exact fixture anchor spelling is unavailable.' }
+    if (![string]::Equals($name, [IO.Path]::GetFileName($Path), [StringComparison]::Ordinal)) {
+        throw 'OBSERVATION_MISMATCH: the fixture anchor has different spelling.'
+    }
+}
+
+function Assert-ExactChildDirectory([string] $Parent, [string] $Name) {
+    # Parents are already checked; the enumeration supplies the actual child name, not the prefix.
+    $children = [IO.Directory]::EnumerateDirectories($Parent, $Name).GetEnumerator()
+    try {
+        if (!$children.MoveNext() -or
+            ![string]::Equals([IO.Path]::GetFileName($children.Current), $Name, [StringComparison]::Ordinal) -or
+            $children.MoveNext()) {
+            throw "OBSERVATION_MISMATCH: no unique exact fixture directory named '$Name'."
+        }
+    } finally { $children.Dispose() }
+    Assert-Plain "$Parent\$Name" $true
+}
+
 $systemVolume = [IO.Path]::GetPathRoot([Environment]::SystemDirectory)
 if ($Mode -eq 'Guest') {
     # This path is a guardrail, not attestation of Sandbox or its redirection settings.
@@ -78,6 +102,9 @@ if ($Mode -eq 'Guest') {
         throw 'Control requires a unique ingenium-* TMPDIR on ordinary off-system storage.'
     }
 }
+
+$baseMayBeCreated = $Mode -eq 'Guest' -and $Phase -in 'Preflight','New' -and $null -eq (Get-AttributesOrMissing $base)
+if (!$baseMayBeCreated) { Assert-ExactAnchor $base }
 
 if ($Phase -eq 'Preflight') {
     [pscustomobject] @{ Observation = 'PREFLIGHT_ONLY'; Mode = $Mode; FixtureParent = $base }
@@ -173,7 +200,8 @@ function New-DisposableGitSeed {
 
 if ($Phase -eq 'New') { $RunId = [guid]::NewGuid().ToString('N') }
 if ($RunId -cnotmatch '\A[0-9a-f]{32}\z') { throw 'RunId must be 32 lowercase hexadecimal characters.' }
-$run = "$base\lab-$RunId"
+$runName = "lab-$RunId"
+$run = "$base\$runName"
 $project = "$run\project"
 $target = "$project\obj"
 $neighborProject = "$project\neighbor"
@@ -191,7 +219,10 @@ function New-Observation([string] $Observation, [string] $Digest) {
 }
 
 if ($Phase -eq 'New') {
-    if ($Mode -eq 'Guest' -and $null -eq (Get-AttributesOrMissing $base)) { New-Directory $base }
+    if ($baseMayBeCreated) {
+        New-Directory $base
+        Assert-ExactAnchor $base
+    }
     New-Directory $run
     New-Directory $project
     New-Directory $neighborProject
@@ -221,15 +252,9 @@ if ($Phase -eq 'New') {
     return
 }
 
-Assert-Plain $run $true
+Assert-ExactChildDirectory $base $runName
 if ((Read-BoundedText $owner 256) -cne $ownerText) { throw 'Fixture owner marker does not match this run.' }
-$children = [IO.Directory]::EnumerateDirectories($run, 'project').GetEnumerator()
-try {
-    if (!$children.MoveNext() -or $children.Current -cne $project -or $children.MoveNext()) {
-        throw 'OBSERVATION_MISMATCH: the original project parent is missing or has different spelling.'
-    }
-} finally { $children.Dispose() }
-Assert-Plain $project $true
+Assert-ExactChildDirectory $run 'project'
 
 function Get-ProjectRecords {
     # Enumerate immediate children only. Bound depth, entry count and bytes. Never follow links.
@@ -270,6 +295,13 @@ function Add-DirectoryRecords([string] $Path, [string] $Prefix, [int] $Depth) {
 
 function Join-Records([string[]] $Records) { [string]::Join("`n", $Records) }
 
+function Test-RecordPrefix([string[]] $Records, [string] $Prefix) {
+    foreach ($record in $Records) {
+        if ($record.StartsWith($Prefix, [StringComparison]::Ordinal)) { return $true }
+    }
+    $false
+}
+
 function Get-TextDigest([string] $Text) {
     $sha = [Security.Cryptography.SHA256]::Create()
     try { [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($Text))).Replace('-', '') }
@@ -278,9 +310,10 @@ function Get-TextDigest([string] $Text) {
 
 $actual = @(Get-ProjectRecords)
 if ($Phase -eq 'Seal') {
-    if ($actual -cnotcontains 'D|obj' -or $actual -cnotcontains 'D|neighbor\obj' -or
-        !($actual -clike 'F|obj\*') -or !($actual -clike 'F|neighbor\obj\*') -or
-        !($actual -clike 'F|Library.cs|*')) { throw 'Incomplete fixture: target, neighbor or source missing.' }
+    $records = [Collections.Generic.HashSet[string]]::new([string[]] $actual, [StringComparer]::Ordinal)
+    if (!$records.Contains('D|obj') -or !$records.Contains('D|neighbor\obj') -or
+        !(Test-RecordPrefix $actual 'F|obj\') -or !(Test-RecordPrefix $actual 'F|neighbor\obj\') -or
+        !(Test-RecordPrefix $actual 'F|Library.cs|')) { throw 'Incomplete fixture: target, neighbor or source missing.' }
     if ($null -ne (Get-AttributesOrMissing $baseline)) { throw 'Baseline already exists; use a fresh run.' }
     $reference = Join-Records $actual
     Write-NewText $baseline $reference
@@ -290,9 +323,13 @@ if ($Phase -eq 'Seal') {
 
 $reference = Read-BoundedText $baseline 65536
 $expected = if ($Phase -eq 'Absent') {
-    ($reference -split "`n") | Where-Object { $_ -cne 'D|obj' -and $_ -cnotmatch '^[DF]\|obj\\' }
+    ($reference -split "`n") | Where-Object {
+        ![string]::Equals($_, 'D|obj', [StringComparison]::Ordinal) -and
+        !$_.StartsWith('D|obj\', [StringComparison]::Ordinal) -and
+        !$_.StartsWith('F|obj\', [StringComparison]::Ordinal)
+    }
 } else { $reference -split "`n" }
-if ((Join-Records $actual) -cne (Join-Records $expected)) {
+if (![string]::Equals((Join-Records $actual), (Join-Records $expected), [StringComparison]::Ordinal)) {
     throw "OBSERVATION_MISMATCH: $Phase; original tree, source or unchecked neighbor disagrees with the sealed baseline."
 }
 $label = @{ Before = 'BEFORE_MATCH'; Absent = 'ORIGINAL_ABSENT_ONLY'

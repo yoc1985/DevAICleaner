@@ -16,7 +16,23 @@ function Expect-Failure([scriptblock] $Action, [string] $Text) {
         Assert ($_.Exception.Message.Contains($Text)) "Expected '$Text', got: $_"
         return
     }
-    throw "Expected failure: $Text"
+    throw "Expected failure: $Text; action returned normally: $Action"
+}
+
+function With-CaseChangedDirectory([string] $Path, [string] $WrongName, [scriptblock] $Action) {
+    $parent = [IO.Path]::GetDirectoryName($Path)
+    $heldPath = Join-Path $parent 'ancestor-held-by-control'
+    $wrongPath = Join-Path $parent $WrongName
+    [IO.Directory]::Move($Path, $heldPath)
+    try {
+        [IO.Directory]::Move($heldPath, $wrongPath)
+        try {
+            $names = @([IO.Directory]::EnumerateDirectories($parent, $WrongName))
+            Assert ($names.Count -eq 1 -and
+                [string]::Equals([IO.Path]::GetFileName($names[0]), $WrongName, [StringComparison]::Ordinal)) 'Control did not change the on-disk spelling.'
+            & $Action
+        } finally { [IO.Directory]::Move($wrongPath, $heldPath) }
+    } finally { [IO.Directory]::Move($heldPath, $Path) }
 }
 
 $hostProbe = & (Join-Path $PSScriptRoot 'Get-FolderRecycleLabHost.ps1')
@@ -60,7 +76,7 @@ Expect-Failure { & $lab @params -Phase Seal } 'Baseline already exists'
 Assert (($(& $lab @params -Phase Before).BaselineSha256) -ceq $sealed.BaselineSha256) 'Before must match the sealed baseline.'
 Expect-Failure { & $lab @params -Phase Absent } 'OBSERVATION_MISMATCH'
 
-# Simulate path states with ordinary test-only renames within the owned scratch run.
+# Simulate path states with ordinary test-only renames within owned scratch.
 # No Recycle/restore call. No deletion. Retain all artifacts for review.
 $held = Join-Path $run.Root 'held-by-control'
 [IO.Directory]::Move($run.Original, $held)
@@ -85,6 +101,30 @@ finally {
     [IO.Directory]::Move($parentHeld, $run.Project)
 }
 
+With-CaseChangedDirectory $run.Root "LAB-$($run.RunId)" {
+    Expect-Failure { & $lab @params -Phase Restored } 'OBSERVATION_MISMATCH'
+    Expect-Failure { & $lab @params -Phase Refused } 'OBSERVATION_MISMATCH'
+}
+$before = & $lab @params -Phase Before
+Assert ($before.Observation -ceq 'BEFORE_MATCH' -and $before.BaselineSha256 -ceq $sealed.BaselineSha256 -and
+    [string]::Equals($before.Original, $run.Original, [StringComparison]::Ordinal)) 'Before must match again at the original spelling.'
+
+With-CaseChangedDirectory $other.Root "LAB-$($other.RunId)" {
+    Expect-Failure { & $lab -Mode Control -RunId $other.RunId -Phase Seal } 'OBSERVATION_MISMATCH'
+    Assert (![IO.File]::Exists((Join-Path $scratch "LAB-$($other.RunId)\baseline.txt"))) 'A mismatched ancestor must not be sealed.'
+}
+Assert ((& $lab -Mode Control -RunId $other.RunId -Phase Seal).Observation -ceq 'BASELINE_SEALED') 'Seal must accept the original spelling.'
+
+$anchorSuffix = $other.RunId.Substring(0, 8)
+$env:TMPDIR = Join-Path $scratch "ingenium-$anchorSuffix"
+[void] [IO.Directory]::CreateDirectory($env:TMPDIR)
+try {
+    With-CaseChangedDirectory $env:TMPDIR "Ingenium-$anchorSuffix" {
+        Expect-Failure { & $lab -Mode Control -Phase Preflight } 'OBSERVATION_MISMATCH'
+    }
+    Assert ((& $lab -Mode Control -Phase Preflight).Observation -ceq 'PREFLIGHT_ONLY') 'Preflight must accept the original anchor spelling.'
+} finally { $env:TMPDIR = $scratch }
+
 $sourceBytes = [IO.File]::ReadAllBytes($run.Source)
 $sourceChange = [byte[]] $sourceBytes.Clone()
 $sourceChange[0] = $sourceChange[0] -bxor 1
@@ -104,6 +144,16 @@ Expect-Failure { & $lab @params -Phase Absent } 'OBSERVATION_MISMATCH'
 [IO.File]::WriteAllBytes($neighborFile, $neighborBytes)
 
 $targetFile = Join-Path $run.Original 'nested\marker.bin'
+$heldFile = Join-Path $run.Original 'nested\marker-held-by-control.bin'
+$wrongFile = Join-Path $run.Original 'nested\Marker.bin'
+[IO.File]::Move($targetFile, $heldFile)
+[IO.File]::Move($heldFile, $wrongFile)
+try { Expect-Failure { & $lab @params -Phase Restored } 'OBSERVATION_MISMATCH' }
+finally {
+    [IO.File]::Move($wrongFile, $heldFile)
+    [IO.File]::Move($heldFile, $targetFile)
+}
+Assert ((& $lab @params -Phase Restored).Observation -ceq 'RESTORED_SHAPE_ONLY') 'Restored must accept the original file spelling.'
 $targetBytes = [IO.File]::ReadAllBytes($targetFile)
 $targetChange = [byte[]] $targetBytes.Clone()
 $targetChange[0] = $targetChange[0] -bxor 1
