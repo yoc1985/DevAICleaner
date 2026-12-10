@@ -13,7 +13,7 @@ namespace DevAICleaner.Mcp.Tests;
 
 public sealed class ClientSelectionReviewTests
 {
-    private const string FirstPath = @"X:\fixture\app\bin", LastPath = @"X:\fixture\test tools\obj",
+    private const string FirstPath = @"X:\fixture\app ñ\bin", LastPath = @"X:\fixture\test tools\最後\obj",
         UncheckedPath = @"X:\fixture\untouched\obj";
     private static readonly OpaqueId Session = new(new string('a', 32)), Scan = new(new string('b', 32)),
         First = new(new string('c', 32)), Unchecked = new(new string('d', 32)), Last = new(new string('e', 32)),
@@ -90,7 +90,12 @@ public sealed class ClientSelectionReviewTests
         }, list.GetProperty("result").GetProperty("tools").EnumerateArray()
             .Select(tool => tool.GetProperty("name").GetString()).Order(StringComparer.Ordinal));
 
-        var proposal = await v1.CallAsync(12, "cleaner_prepare_cleanup",
+        var denied = await v1.CallAsync(12, "cleaner_request_cleanup",
+            new { action = "recycle", scanId = TestGateway.ScanId, candidateIds = new[] { TestGateway.CandidateId } });
+        StdioTests.AssertToolError(denied, "INVALID_ARGUMENT");
+        Assert.Empty(app.Requests);
+
+        var proposal = await v1.CallAsync(13, "cleaner_prepare_cleanup",
             new { scanId = TestGateway.ScanId, candidateIds = new[] { TestGateway.CandidateId } });
         Assert.False(proposal.GetProperty("isError").GetBoolean());
         var content = proposal.GetProperty("structuredContent");
@@ -267,6 +272,54 @@ public sealed class ClientSelectionReviewTests
         AssertOutcome(await fixture.ReadAsync(), 20, "Interrupted");
     }
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task Reopening_keeps_the_earliest_host_deadline_despite_a_wall_clock_jump(int earliest)
+    {
+        var clock = new ReviewClock();
+        var started = clock.GetTimestamp();
+        clock.Advance(TimeSpan.FromSeconds(16));
+        // The older window has a longer total lifetime but less time remaining.
+        var older = new ClientReviewWindow(started, TimeSpan.FromSeconds(24));
+        var later = new ClientReviewWindow(clock.GetTimestamp(), TimeSpan.FromSeconds(10));
+        await using var fixture = new Fixture(Snapshot(clock: clock,
+            snapshotWindow: earliest == 0 ? older : later,
+            sessionWindow: earliest == 1 ? older : later,
+            grantWindow: earliest == 2 ? older : later));
+        await fixture.InitializeAsync();
+        await fixture.CallAsync(20);
+        var first = await fixture.ReadAsync();
+        AssertForm(first);
+        Assert.Equal(TimeSpan.FromSeconds(8), clock.TimerRemaining);
+
+        clock.Advance(TimeSpan.FromMilliseconds(5250));
+        clock.ShiftUtcNow(TimeSpan.FromDays(7));
+        await fixture.ReplyAsync(first, Decline);
+        AssertOutcome(await fixture.ReadAsync(), 20, "Declined");
+
+        clock.Advance(TimeSpan.FromMilliseconds(2500));
+        await fixture.CallAsync(21);
+        var reopened = await fixture.ReadAsync();
+        AssertForm(reopened);
+        Assert.Equal(TimeSpan.FromMilliseconds(250), clock.TimerRemaining);
+        clock.Advance(TimeSpan.FromMilliseconds(249));
+        await fixture.ReplyAsync(reopened, Accept);
+        AssertOutcome(await fixture.ReadAsync(), 21, "ReportedAffirmative", affirmative: true);
+
+        await fixture.CallAsync(22);
+        var last = await fixture.ReadAsync();
+        AssertForm(last);
+        Assert.Equal(TimeSpan.FromMilliseconds(1), clock.TimerRemaining);
+        clock.Advance(TimeSpan.FromMilliseconds(1), fireTimers: false);
+        await fixture.ReplyAsync(last, Accept);
+        AssertOutcome(await fixture.ReadAsync(), 22, "Interrupted");
+
+        await fixture.CallAsync(23);
+        AssertOutcome(await fixture.ReadAsync(), 23, "Interrupted");
+    }
+
     [Fact]
     public async Task Already_expired_host_input_does_not_open_a_form()
     {
@@ -290,9 +343,11 @@ public sealed class ClientSelectionReviewTests
     }
 
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task Canceled_or_expired_review_cannot_accept_a_late_reply(bool cancel)
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    public async Task Canceled_or_expired_review_cannot_accept_a_late_reply(bool cancel, bool currentAccepts)
     {
         var clock = new ReviewClock();
         await using var fixture = new Fixture(Snapshot(clock: clock));
@@ -319,9 +374,12 @@ public sealed class ClientSelectionReviewTests
         var current = await fixture.ReadAsync();
         AssertForm(current);
         Assert.NotEqual(expired.GetProperty("id").GetRawText(), current.GetProperty("id").GetRawText());
-        await fixture.ReplyAsync(expired, Accept);
-        await fixture.ReplyAsync(current, Decline);
-        AssertOutcome(await fixture.ReadAsync(), 21, "Declined");
+        if (currentAccepts)
+            clock.Advance(TimeSpan.FromMilliseconds(5500));
+        await fixture.ReplyAsync(expired, currentAccepts ? Decline : Accept);
+        await fixture.ReplyAsync(current, currentAccepts ? Accept : Decline);
+        AssertOutcome(await fixture.ReadAsync(), 21, currentAccepts ? "ReportedAffirmative" : "Declined",
+            affirmative: currentAccepts);
     }
 
     private static ClientReviewSnapshot Snapshot(bool permanent = false, TimeProvider? clock = null,
@@ -481,10 +539,22 @@ public sealed class ClientSelectionReviewTests
     {
         private readonly object sync = new();
         private readonly HashSet<Timer> timers = [];
-        private long ticks;
+        private long ticks = TimeSpan.FromSeconds(37).Ticks;
+        private long utcOffsetTicks;
 
-        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
-        public override long GetTimestamp() => Interlocked.Read(ref ticks);
+        public override long TimestampFrequency => 1_000;
+        public override long GetTimestamp() => Interlocked.Read(ref ticks) / TimeSpan.TicksPerMillisecond;
+        public override DateTimeOffset GetUtcNow() => DateTimeOffset.UnixEpoch.AddTicks(Interlocked.Read(ref utcOffsetTicks));
+        public void ShiftUtcNow(TimeSpan by) => Interlocked.Add(ref utcOffsetTicks, by.Ticks);
+
+        public TimeSpan TimerRemaining
+        {
+            get
+            {
+                lock (sync)
+                    return TimeSpan.FromTicks(Assert.Single(timers).Due - ticks);
+            }
+        }
 
         public void Advance(TimeSpan by, bool fireTimers = true)
         {

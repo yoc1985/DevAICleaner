@@ -313,6 +313,38 @@ public sealed class StdioTests
     }
 
     [Fact]
+    public async Task Stalled_response_write_cancels_the_transport()
+    {
+        Assert.Equal(TimeSpan.FromSeconds(5), Limits.ExchangeTime);
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+        using var lifetime = new CancellationTokenSource();
+        var input = new Pipe();
+        using var reader = input.Reader.AsStream();
+        using var writer = input.Writer.AsStream();
+        using var output = new StalledOutput();
+        await using var transport = new BoundedStdio(reader, output, TimeProvider.System, lifetime);
+        var receive = transport.ReceiveAsync();
+        try
+        {
+            await writer.WriteAsync(Encoding.UTF8.GetBytes(Ping(1) + "\n"), guard.Token);
+            var request = Assert.IsType<JsonRpcRequest>(await transport.MessageReader.ReadAsync(guard.Token));
+            var sending = transport.SendMessageAsync(new JsonRpcResponse { Id = request.Id, Result = null });
+            var writeToken = await output.Entered.Task.WaitAsync(guard.Token);
+            // A watchdog timeout is a test failure, not the expected write cancellation.
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => sending.WaitAsync(TimeSpan.FromSeconds(9)));
+            Assert.True(writeToken.IsCancellationRequested);
+            Assert.True(lifetime.IsCancellationRequested);
+            await receive.WaitAsync(guard.Token);
+        }
+        finally
+        {
+            transport.Stop();
+            output.Release();
+            await receive.WaitAsync(TimeSpan.FromSeconds(3));
+        }
+    }
+
+    [Fact]
     public async Task UnauthorizedStaleAndFaultedResultsDoNotEchoValues()
     {
         var fake = new TestGateway
@@ -355,6 +387,20 @@ public sealed class StdioTests
     }
 
     private static string Ping(int id) => $$"""{"jsonrpc":"2.0","id":{{id}},"method":"ping"}""";
+
+    private sealed class StalledOutput : MemoryStream
+    {
+        private readonly TaskCompletionSource released = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal TaskCompletionSource<CancellationToken> Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            Entered.TrySetResult(cancellationToken);
+            return new(released.Task.WaitAsync(cancellationToken));
+        }
+
+        internal void Release() => released.TrySetResult();
+    }
 
     // Observe the real SDK-facing reader, with a stub only for the initialize acknowledgement.
     // A following ping occupies the slot iff the earlier frame was refused before dispatch.
