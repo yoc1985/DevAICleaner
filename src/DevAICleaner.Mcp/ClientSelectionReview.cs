@@ -1,5 +1,4 @@
 using System.Collections.Immutable;
-using System.Diagnostics;
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
@@ -15,7 +14,51 @@ namespace DevAICleaner.Mcp.ReviewV2;
 internal sealed record ClientReviewPath(OpaqueId Id, string Path);
 // The host supplies both the checked IDs and the reviewed rows. Neither is populated from a form reply.
 internal sealed record ClientReviewSnapshot(OpaqueId SessionId, CleanupSubmission Marked,
-    ImmutableArray<ClientReviewPath> ReviewedPaths);
+    ImmutableArray<ClientReviewPath> ReviewedPaths, ClientReviewDeadline Deadline)
+{
+    public ClientReviewDeadline Deadline { get; } = Deadline;
+}
+
+// Start stamps come from the same host clock, at the creation of the respective inputs.
+internal readonly record struct ClientReviewWindow(long Started, TimeSpan Lifetime);
+
+// Create once when freezing the reviewed context, not when a call opens its form.
+internal sealed class ClientReviewDeadline(TimeProvider clock, ClientReviewWindow? snapshotWindow = null,
+    ClientReviewWindow? sessionWindow = null, ClientReviewWindow? grantWindow = null)
+{
+    private static readonly TimeSpan FixtureReviewLimit = TimeSpan.FromMinutes(2);
+    private readonly long started = clock.GetTimestamp();
+
+    internal TimeProvider Clock => clock;
+
+    internal TimeSpan Remaining
+    {
+        get
+        {
+            var now = clock.GetTimestamp();
+            var remaining = RemainingIn(new(started, FixtureReviewLimit), now);
+            remaining = Cap(remaining, snapshotWindow, now);
+            remaining = Cap(remaining, sessionWindow, now);
+            return Cap(remaining, grantWindow, now);
+        }
+    }
+
+    private TimeSpan Cap(TimeSpan limit, ClientReviewWindow? window, long now)
+    {
+        if (window is not { } bound)
+            return limit;
+        var remaining = RemainingIn(bound, now);
+        return remaining < limit ? remaining : limit;
+    }
+
+    private TimeSpan RemainingIn(ClientReviewWindow window, long now)
+    {
+        if (window.Started > started)
+            return TimeSpan.Zero;
+        var elapsed = clock.GetElapsedTime(window.Started, now);
+        return elapsed < TimeSpan.Zero || elapsed >= window.Lifetime ? TimeSpan.Zero : window.Lifetime - elapsed;
+    }
+}
 
 internal enum ClientReviewStatus
 {
@@ -34,7 +77,6 @@ internal sealed class ClientSelectionReview
 {
     private const string Reviewed = "reviewed";
     private const int MaxPathChars = 1024, MaxEncodedMessageBytes = Limits.FrameBytes / 2;
-    private static readonly TimeSpan PromptTime = TimeSpan.FromSeconds(3);
     private int pending;
 
     // Call with strictly parsed initialize capabilities before the SDK can normalize a blank
@@ -51,7 +93,8 @@ internal sealed class ClientSelectionReview
     internal async ValueTask<ClientReportedReviewInput> ReviewAsync(McpServer server, ClientReviewSnapshot snapshot,
         OpaqueId sessionId, CleanupSubmission? request, CancellationToken lifetime)
     {
-        if (lifetime.IsCancellationRequested)
+        var reviewDeadline = snapshot.Deadline;
+        if (reviewDeadline.Remaining <= TimeSpan.Zero || lifetime.IsCancellationRequested)
             return new(ClientReviewStatus.Interrupted);
         if (server.ClientCapabilities?.Elicitation?.Form is null)
             return new(ClientReviewStatus.Unavailable);
@@ -63,10 +106,14 @@ internal sealed class ClientSelectionReview
             if (BuildMessage(snapshot, sessionId, request) is not { } message)
                 return new(ClientReviewStatus.ContextMismatch);
 
-            var start = Stopwatch.GetTimestamp();
-            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(lifetime);
-            deadline.CancelAfter(PromptTime);
-            deadline.Token.ThrowIfCancellationRequested();
+            var remaining = reviewDeadline.Remaining;
+            if (remaining <= TimeSpan.Zero)
+                return new(ClientReviewStatus.Interrupted);
+            // This timer cancels the human wait, not the transport's independent per-write limit.
+            using var timer = new CancellationTokenSource(remaining, reviewDeadline.Clock);
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(lifetime, timer.Token);
+            if (reviewDeadline.Remaining <= TimeSpan.Zero || deadline.IsCancellationRequested)
+                return new(ClientReviewStatus.Interrupted);
             var reply = await server.ElicitAsync(new ElicitRequestParams
             {
                 Mode = "form",
@@ -81,16 +128,17 @@ internal sealed class ClientSelectionReview
                 }
             }, deadline.Token).ConfigureAwait(false);
 
-            if (deadline.IsCancellationRequested || Stopwatch.GetElapsedTime(start) >= PromptTime)
-                return new(ClientReviewStatus.Interrupted);
-            return new(reply.Action switch
+            var status = reply.Action switch
             {
                 "decline" => ClientReviewStatus.Declined,
                 "cancel" => ClientReviewStatus.Cancelled,
                 "accept" when reply.Content is { Count: 1 } content && content.TryGetValue(Reviewed, out var value)
                     && value.ValueKind == JsonValueKind.True => ClientReviewStatus.ReportedAffirmative,
                 _ => ClientReviewStatus.InvalidReply
-            });
+            };
+            // Timer delivery can lag behind expiry; the monotonic deadline governs the result.
+            return new(reviewDeadline.Remaining <= TimeSpan.Zero || deadline.IsCancellationRequested
+                ? ClientReviewStatus.Interrupted : status);
         }
         catch (OperationCanceledException) { return new(ClientReviewStatus.Interrupted); }
         catch (JsonException) { return new(ClientReviewStatus.InvalidReply); }

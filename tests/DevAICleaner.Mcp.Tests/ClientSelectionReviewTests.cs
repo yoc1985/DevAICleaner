@@ -40,6 +40,7 @@ public sealed class ClientSelectionReviewTests
         var checkbox = Assert.Single(form.GetProperty("requestedSchema").GetProperty("properties").EnumerateObject());
         Assert.Equal("reviewed", checkbox.Name);
         Assert.Equal("boolean", checkbox.Value.GetProperty("type").GetString());
+        Assert.Equal("Revisé las rutas marcadas", checkbox.Value.GetProperty("title").GetString());
         Assert.False(checkbox.Value.TryGetProperty("default", out _));
 
         // A second call cannot acquire the form slot or finish the first call.
@@ -174,24 +175,146 @@ public sealed class ClientSelectionReviewTests
         AssertOutcome(await fixture.ReadAsync(), 20, "ContextMismatch");
     }
 
+    [Fact]
+    public async Task Scripted_read_longer_than_three_seconds_can_report_affirmative_input()
+    {
+        var clock = new ReviewClock();
+        await using var fixture = new Fixture(Snapshot(clock: clock));
+        await fixture.InitializeAsync();
+        await fixture.CallAsync(20);
+        var callback = await fixture.ReadAsync();
+        AssertForm(callback);
+
+        clock.Advance(TimeSpan.FromSeconds(4));
+        await fixture.ReplyAsync(callback, Accept);
+        AssertOutcome(await fixture.ReadAsync(), 20, "ReportedAffirmative", affirmative: true);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task Earliest_host_window_ends_the_outstanding_form(int earliest)
+    {
+        var clock = new ReviewClock();
+        var started = clock.GetTimestamp();
+        clock.Advance(TimeSpan.FromSeconds(8));
+        var later = new ClientReviewWindow(clock.GetTimestamp(), TimeSpan.FromSeconds(10));
+        var windows = Enumerable.Range(0, 3)
+            .Select(i => i == earliest ? new ClientReviewWindow(started, TimeSpan.FromSeconds(15)) : later).ToArray();
+        var snapshot = Snapshot(clock: clock, snapshotWindow: windows[0], sessionWindow: windows[1],
+            grantWindow: windows[2]);
+        await using var fixture = new Fixture(snapshot);
+        await fixture.InitializeAsync();
+        await fixture.CallAsync(20);
+        var callback = await fixture.ReadAsync();
+        AssertForm(callback);
+
+        clock.Advance(TimeSpan.FromSeconds(6));
+        await fixture.CallAsync(21);
+        AssertOutcome(await fixture.ReadAsync(), 21, "Busy");
+        clock.Advance(TimeSpan.FromSeconds(1));
+        AssertCallbackCancellation(await fixture.ReadAsync(), callback);
+        AssertOutcome(await fixture.ReadAsync(), 20, "Interrupted");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Waiting_retrying_and_reopening_do_not_renew_the_fixture_deadline(bool supplyLongerHostWindows)
+    {
+        var clock = new ReviewClock();
+        ClientReviewWindow? later = supplyLongerHostWindows
+            ? new(clock.GetTimestamp(), TimeSpan.FromMinutes(3)) : null;
+        var snapshot = Snapshot(clock: clock, snapshotWindow: later, sessionWindow: later, grantWindow: later);
+        clock.Advance(TimeSpan.FromSeconds(110));
+        await using var fixture = new Fixture(snapshot);
+        await fixture.InitializeAsync();
+
+        await fixture.CallAsync(20);
+        var first = await fixture.ReadAsync();
+        AssertForm(first);
+        clock.Advance(TimeSpan.FromSeconds(3));
+        await fixture.ReplyAsync(first, Decline);
+        AssertOutcome(await fixture.ReadAsync(), 20, "Declined");
+
+        clock.Advance(TimeSpan.FromSeconds(5));
+        await fixture.CallAsync(21);
+        var reopened = await fixture.ReadAsync();
+        AssertForm(reopened);
+        Assert.NotEqual(first.GetProperty("id").GetRawText(), reopened.GetProperty("id").GetRawText());
+        clock.Advance(TimeSpan.FromSeconds(2));
+        AssertCallbackCancellation(await fixture.ReadAsync(), reopened);
+        AssertOutcome(await fixture.ReadAsync(), 21, "Interrupted");
+
+        await fixture.CallAsync(22);
+        AssertOutcome(await fixture.ReadAsync(), 22, "Interrupted");
+    }
+
+    [Fact]
+    public async Task Accept_at_expiry_is_interrupted_even_if_timer_delivery_has_not_run()
+    {
+        var clock = new ReviewClock();
+        var snapshot = Snapshot(clock: clock, snapshotWindow: new(clock.GetTimestamp(), TimeSpan.FromSeconds(4)));
+        await using var fixture = new Fixture(snapshot);
+        await fixture.InitializeAsync();
+        await fixture.CallAsync(20);
+        var callback = await fixture.ReadAsync();
+        AssertForm(callback);
+
+        clock.Advance(TimeSpan.FromSeconds(4), fireTimers: false);
+        await fixture.ReplyAsync(callback, Accept);
+        AssertOutcome(await fixture.ReadAsync(), 20, "Interrupted");
+    }
+
+    [Fact]
+    public async Task Already_expired_host_input_does_not_open_a_form()
+    {
+        var clock = new ReviewClock();
+        var session = new ClientReviewWindow(clock.GetTimestamp(), TimeSpan.FromSeconds(4));
+        clock.Advance(TimeSpan.FromSeconds(5));
+        await using var fixture = new Fixture(Snapshot(clock: clock, sessionWindow: session));
+        await fixture.InitializeAsync();
+        await fixture.CallAsync(20);
+        AssertOutcome(await fixture.ReadAsync(), 20, "Interrupted");
+    }
+
+    [Fact]
+    public async Task Already_canceled_request_does_not_open_a_form()
+    {
+        await using var fixture = new Fixture(Snapshot());
+        await fixture.InitializeAsync();
+        await fixture.CancelHostContextAsync();
+        await fixture.CallAsync(20);
+        AssertOutcome(await fixture.ReadAsync(), 20, "Interrupted");
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
     public async Task Canceled_or_expired_review_cannot_accept_a_late_reply(bool cancel)
     {
-        await using var fixture = new Fixture(Snapshot());
+        var clock = new ReviewClock();
+        await using var fixture = new Fixture(Snapshot(clock: clock));
         await fixture.InitializeAsync();
         await fixture.CallAsync(20);
         var expired = await fixture.ReadAsync();
         AssertForm(expired);
         if (cancel)
             await fixture.CancelHostContextAsync();
-        var cancellation = await fixture.ReadAsync();
-        Assert.Equal("notifications/cancelled", cancellation.GetProperty("method").GetString());
-        Assert.Equal(expired.GetProperty("id").GetRawText(),
-            cancellation.GetProperty("params").GetProperty("requestId").GetRawText());
+        else
+            clock.Advance(TimeSpan.FromMinutes(2));
+        AssertCallbackCancellation(await fixture.ReadAsync(), expired);
         AssertOutcome(await fixture.ReadAsync(), 20, "Interrupted");
 
+        if (!cancel)
+        {
+            // A retry of the expired snapshot is refused. A distinct snapshot can open a fresh
+            // review in the same fixture session; the previous callback still cannot affect it.
+            await fixture.CallAsync(22);
+            AssertOutcome(await fixture.ReadAsync(), 22, "Interrupted");
+            fixture.ReplaceHostSnapshot(Snapshot(clock: clock, scan: Other));
+        }
         await fixture.CallAsync(21);
         var current = await fixture.ReadAsync();
         AssertForm(current);
@@ -201,9 +324,19 @@ public sealed class ClientSelectionReviewTests
         AssertOutcome(await fixture.ReadAsync(), 21, "Declined");
     }
 
-    private static ClientReviewSnapshot Snapshot(bool permanent = false) => new(Session,
-        new(permanent ? CleanupAction.PermanentDelete : CleanupAction.Recycle, Scan, [First, Last]),
-        [new(First, FirstPath), new(Unchecked, UncheckedPath), new(Last, LastPath)]);
+    private static ClientReviewSnapshot Snapshot(bool permanent = false, TimeProvider? clock = null,
+        ClientReviewWindow? snapshotWindow = null, ClientReviewWindow? sessionWindow = null,
+        ClientReviewWindow? grantWindow = null, OpaqueId? scan = null) => new(Session,
+        new(permanent ? CleanupAction.PermanentDelete : CleanupAction.Recycle, scan ?? Scan, [First, Last]),
+        [new(First, FirstPath), new(Unchecked, UncheckedPath), new(Last, LastPath)],
+        new(clock ?? TimeProvider.System, snapshotWindow, sessionWindow, grantWindow));
+
+    private static void AssertCallbackCancellation(JsonElement notification, JsonElement callback)
+    {
+        Assert.Equal("notifications/cancelled", notification.GetProperty("method").GetString());
+        Assert.Equal(callback.GetProperty("id").GetRawText(),
+            notification.GetProperty("params").GetProperty("requestId").GetRawText());
+    }
 
     private static JsonElement AssertForm(JsonElement frame)
     {
@@ -234,7 +367,7 @@ public sealed class ClientSelectionReviewTests
     {
         private readonly CancellationTokenSource deadline = new(TimeSpan.FromSeconds(15));
         private readonly CancellationTokenSource firstContext = new();
-        private readonly ClientReviewSnapshot snapshot;
+        private ClientReviewSnapshot snapshot;
         private readonly LocalWire wire;
         private readonly McpServer server;
         private readonly Task run;
@@ -259,7 +392,8 @@ public sealed class ClientSelectionReviewTests
                             CleanupRequestContract.ReadArguments("cleaner_request_cleanup", payload));
                         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(token, deadline.Token,
                             call.JsonRpcRequest.Id == new RequestId(20L) ? firstContext.Token : CancellationToken.None);
-                        var result = await review.ReviewAsync(call.Server, snapshot, session ?? Session, request, lifetime.Token);
+                        var result = await review.ReviewAsync(call.Server, Volatile.Read(ref this.snapshot),
+                            session ?? Session, request, lifetime.Token);
                         return new CallToolResult
                         {
                             StructuredContent = StrictJson.Element(new
@@ -296,7 +430,7 @@ public sealed class ClientSelectionReviewTests
 
         internal Task CallAsync(int id, CleanupSubmission? request = null)
         {
-            request ??= snapshot.Marked;
+            request ??= Volatile.Read(ref snapshot).Marked;
             return WriteAsync(JsonSerializer.Serialize(new
             {
                 jsonrpc = "2.0", id, method = "tools/call",
@@ -323,6 +457,8 @@ public sealed class ClientSelectionReviewTests
 
         internal Task CancelHostContextAsync() => firstContext.CancelAsync();
 
+        internal void ReplaceHostSnapshot(ClientReviewSnapshot replacement) => Volatile.Write(ref snapshot, replacement);
+
         internal Task<JsonElement> ReadAsync() => wire.ReadAsync();
         private Task WriteAsync(string json) => wire.WriteAsync(json);
 
@@ -336,6 +472,80 @@ public sealed class ClientSelectionReviewTests
                 await server.DisposeAsync();
                 deadline.Dispose();
                 firstContext.Dispose();
+            }
+        }
+    }
+
+    // One-shot timers, matching the review CTS. Delivery can lag behind the monotonic clock.
+    private sealed class ReviewClock : TimeProvider
+    {
+        private readonly object sync = new();
+        private readonly HashSet<Timer> timers = [];
+        private long ticks;
+
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        public override long GetTimestamp() => Interlocked.Read(ref ticks);
+
+        public void Advance(TimeSpan by, bool fireTimers = true)
+        {
+            Timer[] due;
+            lock (sync)
+            {
+                var now = Interlocked.Add(ref ticks, by.Ticks);
+                if (!fireTimers)
+                    return;
+                due = timers.Where(timer => timer.Due <= now).ToArray();
+                timers.ExceptWith(due);
+            }
+            foreach (var timer in due)
+                timer.Invoke();
+        }
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            var timer = new Timer(this, callback, state);
+            timer.Change(dueTime, period);
+            return timer;
+        }
+
+        private sealed class Timer(ReviewClock clock, TimerCallback callback, object? state) : ITimer
+        {
+            internal long Due { get; private set; }
+            private bool disposed;
+
+            public bool Change(TimeSpan dueTime, TimeSpan period)
+            {
+                Assert.Equal(Timeout.InfiniteTimeSpan, period);
+                lock (clock.sync)
+                {
+                    if (disposed)
+                        return false;
+                    if (dueTime == Timeout.InfiniteTimeSpan)
+                        clock.timers.Remove(this);
+                    else
+                    {
+                        Due = clock.ticks + dueTime.Ticks;
+                        clock.timers.Add(this);
+                    }
+                    return true;
+                }
+            }
+
+            internal void Invoke() => callback(state);
+
+            public void Dispose()
+            {
+                lock (clock.sync)
+                {
+                    disposed = true;
+                    clock.timers.Remove(this);
+                }
+            }
+
+            public ValueTask DisposeAsync()
+            {
+                Dispose();
+                return ValueTask.CompletedTask;
             }
         }
     }
