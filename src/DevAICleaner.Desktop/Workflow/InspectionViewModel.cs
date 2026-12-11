@@ -43,9 +43,10 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
         CancellationToken ScanToken);
     private FolderDiagnosisOwner? folderDiagnosisOwner;
     private sealed record NpmProjectFinding(FolderDiagnosisOwner Owner, ManualScanPlan Plan, ScanSettings Restrictions,
-        long ViewRevision, string FullPath);
+        long ViewRevision, bool Markable, InspectionDiagnosis Diagnosis);
     private NpmProjectFinding? npmProjectFinding;
     private CancellationTokenSource? activeNpmScan;
+    private bool npmChecklistPending;
     private bool npmProjectViewAttached;
     private long npmProjectViewRevision;
     private ImmutableArray<InspectionRow> visibleRows = [];
@@ -286,11 +287,12 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
     public string OmissionsText => Omissions.IsEmpty ? "Omisiones: ninguna registrada"
         : $"Omisiones: {Omissions.Sum(omission => (long)omission.Count):N0} ({Omissions.Length:N0} motivos)";
 
-    public InspectionDiagnosis? Diagnostics =>
-        folderDiagnosisOwner is not { } owner || CanOwnFolderDiagnosis(owner) ? diagnostics : null;
+    public InspectionDiagnosis? Diagnostics => npmProjectFinding is { } finding && CanOwnNpmProject(finding)
+        ? finding.Diagnosis
+        : folderDiagnosisOwner is not { } owner || CanOwnFolderDiagnosis(owner) ? diagnostics : null;
     public bool HasDiagnostics => Diagnostics is not null;
     public string? NpmProjectPath => npmProjectFinding is { } finding && CanOwnNpmProject(finding)
-        ? finding.FullPath : null;
+        ? finding.Diagnosis.NpmPaths.FirstOrDefault() : null;
 
     private bool CanOwnFolderDiagnosis(FolderDiagnosisOwner owner) =>
         !disposed && Mode == CleanMode.AiDev && IsFolderScope && owner.Generation == generation &&
@@ -311,16 +313,24 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
 
     private bool CanOwnNpmProject(NpmProjectFinding finding) =>
         npmProjectViewAttached && finding.ViewRevision == npmProjectViewRevision && finding.Owner.Source is null &&
-        Roots.Length == 1 && ReferenceEquals(completePlan, finding.Plan) &&
+        (!finding.Markable || ReferenceEquals(completePlan, finding.Plan)) &&
         ReferenceEquals(sessionSettings, finding.Restrictions) && CanOwnFolderDiagnosis(finding.Owner);
 
-    private async Task InspectNpmProjectAsync(ManualScanPlan plan, string project,
+    private async Task PublishNpmScopeAsync(ManualScanPlan plan, NpmScopeObservation report,
         FolderDiagnosisOwner owner, ScanSettings restrictions, long viewRevision)
     {
-        // The native helper checks the selected project and current policy. Its
-        // result may be marked for inspection, not admitted for cleanup.
-        var result = new NpmProjectFinding(owner, plan, restrictions, viewRevision, Path.Combine(project, "node_modules"));
-        if (manualScanner is null || ActiveProjectFolder is not null || !CanOwnNpmProject(result))
+        if (diagnostics is not { } primary || (report.Folders.IsEmpty && report.Omissions.IsEmpty))
+            return;
+        var diagnosis = primary with
+        {
+            NpmPaths = [.. report.Folders.Select(folder => folder.FullPath)
+                .OrderBy(path => path, StringComparer.OrdinalIgnoreCase).ThenBy(path => path, StringComparer.Ordinal)],
+            NpmOmissions = [.. report.Omissions.OrderBy(entry => entry.Key)
+                .Select(entry => new ScanOmission(entry.Key, entry.Value))]
+        };
+        var result = new NpmProjectFinding(owner, plan, restrictions, viewRevision,
+            primary.Status == ScanStatus.Complete, diagnosis);
+        if (ActiveProjectFolder is not null || !CanOwnNpmProject(result))
             return;
 
         using var run = CancellationTokenSource.CreateLinkedTokenSource(owner.ScanToken);
@@ -328,19 +338,15 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
         activeNpmScan = run;
         try
         {
-            // Legacy outcomes are already settled. Keep their commands from acquiring
-            // the scanner's one native read slot until the optional pass returns.
+            // The scanner already settled in the shared read slot. Give the dispatcher a
+            // chance to retire this presentation without discarding the primary report.
             IsScanning = true;
             NotifyNpmScanCommands();
-            if (!ReferenceEquals(activeNpmScan, run) || !CanOwnNpmProject(result))
-                return;
-            var evidence = await manualScanner.InspectNpmProjectFolderAsync(plan, run.Token);
-            if (ReferenceEquals(activeNpmScan, run) &&
-                evidence is { Entries: [{ RelativePath: "", Directory: true }, ..] } &&
-                evidence.ProjectPath == project && evidence.FullPath == result.FullPath)
+            await Dispatcher.Yield(DispatcherPriority.Background);
+            if (ReferenceEquals(activeNpmScan, run) && CanOwnNpmProject(result) && await CheckPreferencesAsync(run.Token))
                 PublishNpmProject(result);
         }
-        catch (Exception) { } // Optional evidence never replaces the completed primary report.
+        catch (OperationCanceledException) when (run.IsCancellationRequested) { }
         finally
         {
             if (ReferenceEquals(activeNpmScan, run))
@@ -364,10 +370,13 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
         if (!CanOwnNpmProject(finding))
             return;
         npmProjectFinding = finding;
-        SetNpmProjectFolder(finding.FullPath);
+        SetNpmProjectFolders(finding.Markable ? finding.Diagnosis.NpmPaths : []);
         if (!ReferenceEquals(npmProjectFinding, finding))
             return;
         OnPropertyChanged(nameof(NpmProjectPath));
+        if (!ReferenceEquals(npmProjectFinding, finding))
+            return;
+        NotifyDiagnostics(finding.Owner.Generation);
         if (!ReferenceEquals(npmProjectFinding, finding))
             return;
         if (CanOwnNpmProject(finding))
@@ -380,9 +389,14 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
     {
         if (npmProjectFinding is null)
             return;
+        var current = generation;
         npmProjectFinding = null;
-        SetNpmProjectFolder(null);
+        SetNpmProjectFolders([]);
+        if (current != generation || npmProjectFinding is not null)
+            return;
         OnPropertyChanged(nameof(NpmProjectPath));
+        if (current == generation && npmProjectFinding is null)
+            NotifyDiagnostics(current);
     }
 
     public SimulationPreview? Preview
@@ -552,7 +566,7 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
         var pump = PumpProgressAsync(current, mailbox, stopProgress.Token);
         ManualFileObservation? offer = null;
         FolderDiagnosisOwner? projectFolder = null;
-        string? npmProject = null;
+        NpmScopeObservation? npmReport = null;
         ImmutableArray<DotnetCleanupFolderEvidence> exactFindings = [];
         ImmutableArray<ProjectFolderObservation> observedFolders = [];
         CancellationTokenSource? savedGeneration = null;
@@ -587,7 +601,8 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
                 }
                 else if (projectFolder is not null)
                 {
-                    projectReport = await manualScanner.ScanManualProjectFoldersAsync(plan, token, mailbox);
+                    projectReport = await manualScanner.ScanManualProjectFoldersAsync(plan, token, mailbox,
+                        inspectNpm: npmProjectViewAttached && npmViewRevision == npmProjectViewRevision);
                     scan = projectReport.Scan;
                 }
                 else
@@ -637,7 +652,8 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
                 offer = new(source, savedResult, restrictions, current, viewRevision, savedGeneration!);
             if (current == generation && !stopped && !cancelRequested && !token.IsCancellationRequested &&
                  (!folderScope || (projectFolder is not null && (!result.Items.IsEmpty ||
-                     projectReport is { ProjectFolders.IsEmpty: false } or { BuildOmissions.IsEmpty: false }))) &&
+                     projectReport is { ProjectFolders.IsEmpty: false } or { BuildOmissions.IsEmpty: false }
+                        or { Npm.Folders.IsEmpty: false } or { Npm.Omissions.IsEmpty: false }))) &&
                 preparation is not null && result.Status is ScanStatus.Complete or ScanStatus.Partial)
             {
                 var next = InspectionDiagnosis.FromObservations(scanMode, scope, result.Status,
@@ -675,9 +691,13 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
                 if (!exactFindings.IsEmpty && CanFindProjectFolders() && !await CheckPreferencesAsync(token))
                     exactFindings = [];
             }
-            if (complete && plan is not null &&
-                preparation is { Status: ScanStatus.Complete, Roots: [{ Omission: null, SearchPath: { } npmRoot }] })
-                npmProject = npmRoot;
+            if (!stopped && current == generation)
+            {
+                npmReport = projectReport?.Npm;
+                // While there are verified npm rows waiting to join the checklist, the
+                // already-published .NET rows must not offer an incomplete mixed review.
+                npmChecklistPending = complete && npmReport is { Folders.IsEmpty: false };
+            }
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
@@ -764,8 +784,19 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
             }
         }
 
-        if (npmProject is not null && plan is not null && projectFolder is { } npmOwner)
-            await InspectNpmProjectAsync(plan, npmProject, npmOwner, restrictions, npmViewRevision);
+        try
+        {
+            if (npmReport is not null && plan is not null && projectFolder is { } npmOwner)
+                await PublishNpmScopeAsync(plan, npmReport, npmOwner, restrictions, npmViewRevision);
+        }
+        finally
+        {
+            if (current == generation && npmChecklistPending)
+            {
+                npmChecklistPending = false;
+                NotifyProjectFolderCommands();
+            }
+        }
 
         bool CanFindProjectFolders() => current == generation && !cancelRequested && !token.IsCancellationRequested &&
             Roots.Length == 1 && savedScope is null && preferences?.Snapshot is not null;
@@ -1181,6 +1212,7 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
         var current = generation;
         var optional = activeNpmScan;
         activeNpmScan = null;
+        npmChecklistPending = false;
         optional?.Cancel();
         ClearNpmProject();
         if (current != generation)

@@ -62,6 +62,12 @@ public sealed class NpmProjectFolderEvidenceTests : Fixture
             (currentItem.FullPath, currentItem.Kind, currentItem.Identity, currentItem.EstimatedBytes, currentItem.Snapshot));
         Assert.Empty(before.ProjectFolders);
         Assert.Empty(after.ProjectFolders);
+        Assert.Null(before.Npm);
+        Assert.Null(after.Npm);
+        var plain = await scanner.ScanManualAsync(plan);
+        Assert.Equal(before.Scan.Status, plain.Status);
+        Assert.Equal(before.Scan.Omissions, plain.Omissions);
+        Assert.Equal(oldItem.FullPath, Assert.Single(plain.Items).FullPath);
         Assert.Equal(files.OrderBy(pair => pair.Key), Directory.GetFiles(Project, "*", SearchOption.AllDirectories)
             .ToDictionary(path => path, Hash).OrderBy(pair => pair.Key));
     }
@@ -136,7 +142,9 @@ public sealed class NpmProjectFolderEvidenceTests : Fixture
             var catalog = DetectionCatalog.Factory.WithAdditionalProtectedPaths([Archive]);
             var setup = await scanner.PrepareCatalogManualAsync(request, catalog);
             Assert.Equal(ScanStatus.Complete, setup.Status);
-            Assert.Null(await scanner.InspectNpmProjectFolderAsync(Assert.IsAssignableFrom<ManualScanPlan>(setup.Plan)));
+            var protectedPlan = Assert.IsAssignableFrom<ManualScanPlan>(setup.Plan);
+            Assert.Null(await scanner.InspectNpmProjectFolderAsync(protectedPlan));
+            Assert.Empty((await scanner.ScanManualProjectFoldersAsync(protectedPlan, inspectNpm: true)).Npm!.Folders);
             return;
         }
 
@@ -154,6 +162,7 @@ public sealed class NpmProjectFolderEvidenceTests : Fixture
         }
         using var locked = change == "locked-file" ? File.Open(PayloadPath, FileMode.Open, FileAccess.Read, FileShare.None) : null;
         Assert.Null(await scanner.InspectNpmProjectFolderAsync(plan));
+        Assert.Empty((await scanner.ScanManualProjectFoldersAsync(plan, inspectNpm: true)).Npm!.Folders);
     }
 
     [Fact]
@@ -172,17 +181,166 @@ public sealed class NpmProjectFolderEvidenceTests : Fixture
         Assert.Null(await scanner.InspectNpmProjectFolderAsync(plan));
     }
 
-    private void Seed()
+    [Fact]
+    public async Task DiscoversOnlyQualifiedTreesInVisiblePreparedBranches()
     {
-        Write(Path.Combine(Project, "package.json"), RootManifest);
-        File.WriteAllBytes(Archive, Convert.FromBase64String(Packed));
-        WriteLocks(Integrity);
-        Write(Path.Combine(Package, "package.json"), PackageManifest);
-        Write(PayloadPath, Payload);
-        Write(Path.Combine(Project, "keep.data"), "unrelated project sibling");
+        var container = Directory.CreateDirectory(Path.Combine(Root, "container")).FullName;
+        var nested = Path.Combine(container, "nested");
+        var pruned = Path.Combine(container, "repo");
+        var outside = Path.Combine(Root, "unselected");
+        Seed(nested);
+        Seed(Project);
+        Seed(pruned);
+        Seed(outside);
+        Seed(Path.Combine(container, "obj", "under-obj"));
+        Directory.CreateDirectory(Path.Combine(pruned, ".git"));
+        Directory.CreateDirectory(Path.Combine(container, "name-only", "node_modules"));
+        var scanner = Scanner();
+        var setup = await scanner.PrepareManualAsync(new(CleanMode.AiDev, ManualScopeKind.Folders,
+            [container, Project, nested]));
+        var plan = Assert.IsAssignableFrom<ManualScanPlan>(setup.Plan);
+        Assert.Equal(ScanStatus.Complete, setup.Status);
+        Assert.Contains(setup.Roots, root => root.Selection == nested && root.Omission == SkipReason.DuplicateRoot);
+
+        var report = await scanner.ScanManualProjectFoldersAsync(plan, inspectNpm: true);
+
+        Assert.Equal(ScanStatus.Complete, report.Scan.Status);
+        Assert.Empty(report.Scan.Items);
+        Assert.Empty(report.ProjectFolders);
+        var npm = Assert.IsType<NpmScopeObservation>(report.Npm);
+        Assert.Equal(new[] { (Path.Combine(nested, "node_modules"), container), (Tree, Project) },
+            npm.Folders.Select(folder => (folder.FullPath, folder.SearchRoot)));
+        Assert.True(npm.Omissions.ContainsKey(SkipReason.NestedRepository));
+        Assert.True(npm.Omissions.ContainsKey(SkipReason.MissingProjectContext));
+        Assert.Null(await scanner.InspectNpmProjectFolderAsync(plan));
     }
 
-    private void WriteLocks(string integrity)
+    [Fact]
+    public async Task LockedPayloadDoesNotPublishAPathOrClaimCompleteCoverage()
+    {
+        Seed();
+        var scanner = Scanner();
+        var plan = await Prepare(scanner, Root);
+        using var locked = File.Open(PayloadPath, FileMode.Open, FileAccess.Read, FileShare.None);
+        var report = await scanner.ScanManualProjectFoldersAsync(plan, inspectNpm: true);
+        var npm = Assert.IsType<NpmScopeObservation>(report.Npm);
+        Assert.Empty(npm.Folders);
+        Assert.NotEmpty(npm.Omissions);
+        Assert.Empty(report.Scan.Items);
+    }
+
+    [Fact]
+    public async Task SharesEntryAllowanceWithTheWalkAndAcrossAllProofs()
+    {
+        Seed();
+        var second = Path.Combine(Root, "second");
+        Seed(second);
+        var scanner = Scanner();
+        var limits = new ScanLimits(30, 20, TimeSpan.FromSeconds(10));
+        foreach (var single in new[] { Project, second })
+            Assert.Single((await scanner.ScanManualProjectFoldersAsync(await Prepare(scanner, single, limits),
+                inspectNpm: true)).Npm!.Folders);
+        var preparation = await scanner.PrepareManualAsync(new(CleanMode.AiDev, ManualScopeKind.Folders,
+            [Project, second], limits: limits));
+        var report = await scanner.ScanManualProjectFoldersAsync(
+            Assert.IsAssignableFrom<ManualScanPlan>(preparation.Plan), inspectNpm: true);
+        Assert.Equal(ScanStatus.Complete, report.Scan.Status);
+        Assert.Empty(report.Scan.Items);
+        var npm = Assert.IsType<NpmScopeObservation>(report.Npm);
+        Assert.Empty(npm.Folders);
+        Assert.True(npm.Omissions.ContainsKey(SkipReason.EntryLimit));
+    }
+
+    [Fact]
+    public async Task LimitsCandidateCollectionAcrossRoots()
+    {
+        Seed();
+        var second = Path.Combine(Root, "second");
+        Seed(second);
+        var scanner = Scanner();
+        var preparation = await scanner.PrepareManualAsync(new(CleanMode.AiDev, ManualScopeKind.Folders,
+            [Project, second], limits: new(100, 1, TimeSpan.FromSeconds(10))));
+        var report = await scanner.ScanManualProjectFoldersAsync(
+            Assert.IsAssignableFrom<ManualScanPlan>(preparation.Plan), inspectNpm: true);
+        var npm = Assert.IsType<NpmScopeObservation>(report.Npm);
+        Assert.Equal(Tree, Assert.Single(npm.Folders).FullPath);
+        Assert.True(npm.Omissions.ContainsKey(SkipReason.CandidateLimit));
+        Assert.Empty(report.Scan.Items);
+    }
+
+    [Fact]
+    public async Task RootReplacedAfterTheWalkCannotPublishAnNpmFinding()
+    {
+        Seed();
+        var scanner = Scanner();
+        var plan = await Prepare(scanner, Project);
+        var replaced = false;
+        var progress = new InlineProgress(snapshot =>
+        {
+            if (snapshot.Totals.EntriesVisited == 0)
+                return;
+            Assert.False(replaced);
+            Directory.Move(Project, Path.Combine(Root, "retired"));
+            Seed();
+            replaced = true;
+        });
+        var report = await scanner.ScanManualProjectFoldersAsync(plan, progress: progress, inspectNpm: true);
+        Assert.True(replaced);
+        var npm = Assert.IsType<NpmScopeObservation>(report.Npm);
+        Assert.Empty(npm.Folders);
+        Assert.True(npm.Omissions.ContainsKey(SkipReason.ObjectChanged));
+    }
+
+    [Fact]
+    public async Task CancelledScopeCannotPublishAnNpmFinding()
+    {
+        Seed();
+        var scanner = Scanner();
+        var plan = await Prepare(scanner, Root);
+        using var cancellation = new CancellationTokenSource();
+        var entered = false;
+        var report = await scanner.ScanManualProjectFoldersAsync(plan, cancellation.Token,
+            new InlineProgress(_ => { entered = true; cancellation.Cancel(); }), inspectNpm: true);
+        if (scanner.ActiveRead is { } worker)
+            await worker;
+        Assert.True(entered);
+        Assert.Equal(ScanStatus.Cancelled, report.Scan.Status);
+        Assert.Null(report.Npm);
+        Assert.Empty(report.Scan.Items);
+    }
+
+    [Fact]
+    public async Task WallDeadlineCannotPublishAnNpmFinding()
+    {
+        Seed();
+        var scanner = Scanner();
+        var plan = await Prepare(scanner, Root, new(100, 5, TimeSpan.FromTicks(1)));
+        var report = await scanner.ScanManualProjectFoldersAsync(plan, inspectNpm: true);
+        if (scanner.ActiveRead is { } worker)
+            await worker;
+        Assert.Equal(ScanStatus.Partial, report.Scan.Status);
+        Assert.True(report.Scan.Omissions.ContainsKey(SkipReason.ElapsedLimit));
+        Assert.Null(report.Npm);
+    }
+
+    private sealed class InlineProgress(Action<ManualScanProgress> report) : IProgress<ManualScanProgress>
+    {
+        public void Report(ManualScanProgress value) => report(value);
+    }
+
+    private void Seed(string? project = null)
+    {
+        project ??= Project;
+        var package = Path.Combine(project, "node_modules", "dg5-owned");
+        Write(Path.Combine(project, "package.json"), RootManifest);
+        File.WriteAllBytes(Path.Combine(project, "dg5-owned-1.0.0.tgz"), Convert.FromBase64String(Packed));
+        WriteLocks(Integrity, project);
+        Write(Path.Combine(package, "package.json"), PackageManifest);
+        Write(Path.Combine(package, "payload.txt"), Payload);
+        Write(Path.Combine(project, "keep.data"), "unrelated project sibling");
+    }
+
+    private void WriteLocks(string integrity, string? project = null)
     {
         var rootEntry = JsonNode.Parse(RootManifest)!.AsObject();
         rootEntry.Remove("private");
@@ -192,9 +350,10 @@ public sealed class NpmProjectFolderEvidenceTests : Fixture
         {
             ["name"] = "dg5-root", ["version"] = "1.0.0", ["lockfileVersion"] = 3, ["requires"] = true, ["packages"] = packages
         };
-        Write(RootLock, lockfile.ToJsonString());
+        project ??= Project;
+        Write(Path.Combine(project, "package-lock.json"), lockfile.ToJsonString());
         packages.Remove("");
-        Write(HiddenLock, lockfile.ToJsonString());
+        Write(Path.Combine(project, "node_modules", ".package-lock.json"), lockfile.ToJsonString());
     }
 
     private static void Edit(string path, Action<JsonNode> edit)

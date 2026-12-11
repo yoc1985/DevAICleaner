@@ -62,6 +62,190 @@ public sealed partial class WindowsScanner
     }
 }
 
+internal sealed partial class ScanOperation
+{
+    private sealed record NpmProbe(ManualRootAnchor Root, string ParentPath,
+        (FileIdentity Identity, FileStamp Stamp)[] Ancestry, DirectoryEntry Modules, FileStamp ModulesStamp);
+
+    private readonly List<NpmProbe> npmProbes = [];
+    private readonly Dictionary<SkipReason, int> npmOmissions = [];
+
+    private void StageNpmProject(WindowsNode project, WindowsNode modules, DirectoryEntry entry)
+    {
+        if (manual?.InspectNpm != true || activeManualRoot is not { } root)
+            return;
+        if (npmProbes.Count >= request.Limits.MaxCandidates)
+        {
+            RecordNpmOmission(SkipReason.CandidateLimit);
+            return;
+        }
+        npmProbes.Add(new(root.Target, project.FullPath, BuildAncestry(project, root.Target.Identity), entry, modules.Initial));
+    }
+
+    private void RecordNpmOmission(SkipReason reason)
+    {
+        if (manual?.InspectNpm == true)
+            npmOmissions[reason] = npmOmissions.GetValueOrDefault(reason) + 1;
+    }
+
+    internal NpmScopeObservation CompleteNpmInspection(ScanResult primary, Action<Action> checkPolicy)
+    {
+        if (primary.Status != ScanStatus.Complete)
+        {
+            // The primary operation may have stopped before validating every bound root.
+            foreach (var (reason, count) in primary.Omissions)
+                npmOmissions[reason] = Math.Max(npmOmissions.GetValueOrDefault(reason), count);
+            RecordNpmOmission(SkipReason.IncompleteScan);
+            return Finish([]);
+        }
+
+        var matches = new List<(NpmProbe Probe, NpmFolderObservation Folder)>();
+        var built = projectFolders.Count(folder => folder.Observation is DotnetBuildFolderObservation);
+        try
+        {
+            checkPolicy(Checkpoint);
+            foreach (var probe in npmProbes)
+            {
+                Checkpoint();
+                if (candidatesAccepted + built + matches.Count >= request.Limits.MaxCandidates)
+                    throw new StopScan(SkipReason.CandidateLimit);
+                try
+                {
+                    if (ObserveNpmProject(probe) is { } observation)
+                        matches.Add((probe, observation));
+                }
+                catch (ScanIoException ex) { RecordNpmOmission(ex.Reason); }
+                catch (Exception ex) when (ex is InvalidDataException or JsonException)
+                {
+                    // This is a looked-at but unsupported tree, not positive evidence.
+                }
+                catch (IOException) { RecordNpmOmission(SkipReason.ObjectUnavailable); }
+                catch (Exception ex) when (ex is UnauthorizedAccessException or SecurityException)
+                {
+                    RecordNpmOmission(SkipReason.AccessDenied);
+                }
+            }
+            // A branch observed early may have been replaced while a later branch was
+            // being read. Recheck only exact paths, not a second directory walk.
+            for (var index = matches.Count - 1; index >= 0; index--)
+            {
+                Checkpoint();
+                try
+                {
+                    if (ObserveNpmProject(matches[index].Probe, recheckOnly: true) is null)
+                        matches.RemoveAt(index);
+                }
+                catch (ScanIoException ex)
+                {
+                    RecordNpmOmission(ex.Reason);
+                    matches.RemoveAt(index);
+                }
+            }
+            checkPolicy(Checkpoint);
+            return Finish([.. matches.Select(match => match.Folder)]);
+        }
+        catch (ScanPolicyException ex) { RecordNpmOmission(ex.Reason); }
+        catch (StopScan ex) { RecordNpmOmission(ex.Reason); }
+        return Finish([]);
+
+        NpmScopeObservation Finish(ImmutableArray<NpmFolderObservation> folders) =>
+            new(folders, npmOmissions.ToImmutableDictionary());
+    }
+
+    private NpmFolderObservation? ObserveNpmProject(NpmProbe probe, bool recheckOnly = false)
+    {
+        using var root = OpenManualAnchor(probe.Root, request.Mode);
+        if (!CheckGitAncestors(root, npmOnly: true))
+            return null;
+        using var git = OpenRootGit(root.Leaf);
+        if (!ScanPath.TryParse(probe.ParentPath, allowVolume: false, out var path) ||
+            probe.Ancestry.Length == 0 || !probe.Root.Path.Parts.SequenceEqual(path.Parts.Take(probe.Root.Path.Parts.Length),
+                StringComparer.Ordinal))
+            throw new ScanIoException(SkipReason.ObjectChanged);
+
+        var parts = path.Parts.Skip(probe.Root.Path.Parts.Length).ToArray();
+        if (parts.Length != probe.Ancestry.Length - 1 ||
+            (root.Leaf.Identity, root.Leaf.Initial) != probe.Ancestry[^1])
+            throw new ScanIoException(SkipReason.ObjectChanged);
+        var held = new List<WindowsNode>();
+        var parent = root.Leaf;
+        try
+        {
+            for (var index = 0; index < parts.Length; index++)
+            {
+                AdvanceBuildEntry();
+                var (identity, stamp) = probe.Ancestry[^(index + 2)];
+                var entry = new DirectoryEntry(parts[index], identity.FileId, stamp.Attributes);
+                if (protection.CheckEntry(parent, entry, request.Mode) is { } omission)
+                    throw new ScanIoException(omission);
+                var child = OpenObserved(parent, entry);
+                held.Add(child);
+                if ((child.Identity, child.Initial) != (identity, stamp))
+                    throw new ScanIoException(SkipReason.ObjectChanged);
+                RequireVisibleDirectory(child);
+                parent = child;
+            }
+
+            if (recheckOnly)
+            {
+                AdvanceBuildEntry();
+                if (protection.CheckEntry(parent, probe.Modules, request.Mode) is { } omission)
+                    throw new ScanIoException(omission);
+                using var modules = OpenObserved(parent, probe.Modules);
+                RequireStagedDirectory(modules);
+                VerifyObservation(modules);
+                RecheckContext();
+                return new(modules.FullPath, probe.Root.Path.Value);
+            }
+
+            var evidence = NpmLockedTree.Read(parent, protection, AdvanceBuildEntry, Checkpoint,
+                RecheckContext, RequireStagedDirectory);
+            return new(evidence.FullPath, probe.Root.Path.Value);
+        }
+        finally
+        {
+            for (var index = held.Count - 1; index >= 0; index--)
+                held[index].Dispose();
+        }
+
+        void RecheckContext()
+        {
+            probe.Root.Match(root.Leaf, Checkpoint);
+            if (!CheckGitAncestors(root, npmOnly: true))
+                throw new ScanIoException(SkipReason.SnapshotChanged);
+            if (git is null)
+                RequireVisibleDirectory(root.Leaf);
+            else
+                git.Guard();
+            foreach (var node in held)
+            {
+                VerifyObservation(node);
+                RequireVisibleDirectory(node);
+            }
+        }
+
+        void RequireStagedDirectory(WindowsNode node)
+        {
+            if (ReferenceEquals(node.Parent, parent) &&
+                (node.Identity.FileId != probe.Modules.Id || node.Initial != probe.ModulesStamp))
+                throw new ScanIoException(SkipReason.ObjectChanged);
+            RequireVisibleDirectory(node);
+        }
+
+        void RequireVisibleDirectory(WindowsNode node)
+        {
+            Checkpoint();
+            if (node.Name.Equals(catalog.IntermediateDirectory, StringComparison.OrdinalIgnoreCase))
+                throw new ScanIoException(SkipReason.MissingProjectContext);
+            if (git?.IsGitlink(node) == true)
+                throw new ScanIoException(SkipReason.NestedRepository);
+            using var nested = LocalGitIndex.Probe(node);
+            if (nested is not null)
+                throw new ScanIoException(SkipReason.NestedRepository);
+        }
+    }
+}
+
 internal static class NpmLockedTree
 {
     private const int JsonLimit = 32 * 1024, ArchiveLimit = 512 * 1024, InflatedLimit = 1024 * 1024;
@@ -69,7 +253,11 @@ internal static class NpmLockedTree
     private const string Modules = "node_modules";
 
     internal static NpmProjectFolderEvidence Read(WindowsNode project, ProtectionPolicy protection, int entriesLeft,
-        Action check, Action recheckContext)
+        Action check, Action recheckContext) => Read(project, protection, () => Require(entriesLeft-- > 0),
+            check, recheckContext);
+
+    internal static NpmProjectFolderEvidence Read(WindowsNode project, ProtectionPolicy protection, Action advance,
+        Action check, Action recheckContext, Action<WindowsNode>? requireVisibleDirectory = null)
     {
         var held = new List<WindowsNode>();
         var inputs = new List<NpmFolderEntry>();
@@ -131,7 +319,12 @@ internal static class NpmLockedTree
                 check();
                 node.GuardChain();
                 Require(node.ReadStamp() == node.Initial);
-                if (node.Directory) node.RequireNoDirectoryDataStreams();
+                if (node.Directory)
+                {
+                    node.RequireNoDirectoryDataStreams();
+                    if (!ReferenceEquals(node, project))
+                        requireVisibleDirectory?.Invoke(node);
+                }
                 else node.RequireUnnamedStream();
             }
             check();
@@ -149,19 +342,29 @@ internal static class NpmLockedTree
         {
             var observed = new Dictionary<string, DirectoryEntry>(StringComparer.OrdinalIgnoreCase);
             foreach (var entry in parent.Entries(check))
-                Require(entriesLeft-- > 0 && observed.Count < 1024 && observed.TryAdd(entry.Name, entry));
+            {
+                advance();
+                if (requireVisibleDirectory is not null && observed.Count >= 1024)
+                    throw new ScanIoException(SkipReason.TraversalCapacity);
+                Require(observed.Count < 1024 && observed.TryAdd(entry.Name, entry));
+            }
             return observed;
         }
 
         WindowsNode Open(WindowsNode parent, DirectoryEntry entry, bool directory)
         {
             check();
-            Require(entry.Directory == directory && protection.CheckEntry(parent, entry, CleanMode.AiDev) is null);
+            Require(entry.Directory == directory);
+            if (protection.CheckEntry(parent, entry, CleanMode.AiDev) is { } omission)
+                throw new ScanIoException(omission);
             var node = parent.Open(entry.Name, entry.Id, exactName: true);
             held.Add(node);
             Require(node.Initial.Attributes == entry.Attributes && node.Initial.Links == 1);
             if (directory)
+            {
                 node.RequireNoDirectoryDataStreams();
+                requireVisibleDirectory?.Invoke(node);
+            }
             return node;
         }
 

@@ -4,6 +4,7 @@ using DevAICleaner.Core;
 using DevAICleaner.Core.ManualSelection;
 using DevAICleaner.Core.RuleEditing;
 using DevAICleaner.Windows.ApprovedRoots;
+using DevAICleaner.Windows.RuleEditing;
 
 namespace DevAICleaner.Windows.Scanning;
 
@@ -78,17 +79,19 @@ public sealed partial class WindowsScanner
 
     internal Task<ManualProjectScanResult> ScanManualProjectFoldersAsync(ManualScanPlan plan,
         CancellationToken cancellationToken = default, IProgress<ManualScanProgress>? progress = null,
-        ApprovedRootRegistry? registry = null, ApprovedRootSelection? selection = null)
+        ApprovedRootRegistry? registry = null, ApprovedRootSelection? selection = null, bool inspectNpm = false)
     {
         var saved = registry is not null && selection is not null &&
             plan is PreparedManualScan { Request.Selections.Length: 1 } prepared &&
             prepared.Request.Selections[0] == selection.Path && IsApprovedRootPlan(plan, selection)
             ? new SavedManualSource(registry, selection, cancellationToken) : null;
-        return ScanManualReportAsync(plan, cancellationToken, progress, saved, inspectProjectFolders: true);
+        return ScanManualReportAsync(plan, cancellationToken, progress, saved, inspectProjectFolders: true,
+            inspectNpm: inspectNpm && registry is null && selection is null);
     }
 
     private async Task<ManualProjectScanResult> ScanManualReportAsync(ManualScanPlan plan, CancellationToken cancellationToken,
-        IProgress<ManualScanProgress>? progress, SavedManualSource? savedSource, bool inspectProjectFolders)
+        IProgress<ManualScanProgress>? progress, SavedManualSource? savedSource, bool inspectProjectFolders,
+        bool inspectNpm = false)
     {
         ArgumentNullException.ThrowIfNull(plan);
         if (plan is not PreparedManualScan prepared || !ReferenceEquals(prepared.Owner, this))
@@ -96,8 +99,8 @@ public sealed partial class WindowsScanner
                 ImmutableDictionary<SkipReason, int>.Empty.Add(SkipReason.InvalidRoot, 1), default, 0), []);
 
         var observation = BeginManualObservation(prepared, savedSource);
-        var report = await ReadManualReportAsync(prepared, cancellationToken, progress,
-            inspectProjectFolders && prepared.Request is { Mode: CleanMode.AiDev, Scope: ManualScopeKind.Folders })
+        var projects = inspectProjectFolders && prepared.Request is { Mode: CleanMode.AiDev, Scope: ManualScopeKind.Folders };
+        var report = await ReadManualReportAsync(prepared, cancellationToken, progress, projects, projects && inspectNpm)
             .ConfigureAwait(false);
         PublishManualObservation(observation, report.Scan, cancellationToken);
         return report;
@@ -107,12 +110,15 @@ public sealed partial class WindowsScanner
         (await ReadManualReportAsync(prepared, cancellationToken, null, inspectProjectFolders: false).ConfigureAwait(false)).Scan;
 
     private Task<ManualProjectScanResult> ReadManualReportAsync(PreparedManualScan prepared, CancellationToken cancellationToken,
-        IProgress<ManualScanProgress>? progress, bool inspectProjectFolders)
+        IProgress<ManualScanProgress>? progress, bool inspectProjectFolders, bool inspectNpm = false)
     {
         var request = new ScanRequest(prepared.Request.Mode, prepared.Roots.Select(root => root.Target.Path.Value),
             prepared.Request.Settings, prepared.Request.Limits);
         var wait = new ScanWait(request.Limits.MaxElapsed, cancellationToken, null);
         ManualProjectScanResult? primary = null;
+        ManualProjectScanResult? beforeNpm = null;
+        CatalogSnapshot? npmCatalog = null;
+        bool capturedNpmPolicy = false;
         void Report(ManualScanProgress snapshot)
         {
             if (!wait.IsStopped())
@@ -121,24 +127,44 @@ public sealed partial class WindowsScanner
         return ReadAsync(wait, cancellationToken, () =>
             {
                 var operation = new ScanOperation(request, context, clock, wait.IsStopped, wait,
-                    manual: new(prepared.Policy, prepared.Roots, prepared.Preview, Report, prepared.Catalog, inspectProjectFolders));
+                    manual: new(prepared.Policy, prepared.Roots, prepared.Preview, Report, prepared.Catalog,
+                        inspectProjectFolders, inspectNpm));
                 var result = new ManualProjectScanResult(operation.Run(), operation.ProjectFolders);
-                if (!operation.HasPendingBuildInspection || wait.IsStopped())
+                if (operation.HasPendingBuildInspection && !wait.IsStopped())
+                {
+                    // Only an already-completed primary report can survive a supplemental wall timeout.
+                    Volatile.Write(ref primary, result);
+                    result = operation.CompleteBuildInspection(result);
+                }
+                if (!inspectNpm || result.Scan.Status is ScanStatus.Cancelled or ScanStatus.Refused)
                     return result;
-
-                // Only an already-completed primary report can survive a supplemental wall timeout.
-                Volatile.Write(ref primary, result);
-                return operation.CompleteBuildInspection(result);
+                Volatile.Write(ref beforeNpm, result);
+                return result with { Npm = operation.CompleteNpmInspection(result.Scan, CheckNpmPolicy) };
             }, StopReport);
+
+        void CheckNpmPolicy(Action checkpoint)
+        {
+            var (policy, catalog) = ReloadPermanentPolicy(prepared, checkpoint);
+            if (!prepared.Policy.SameAs(policy) || policy.IsDisabled(CleanMode.AiDev) ||
+                capturedNpmPolicy && !SameCleanupRevision(npmCatalog, catalog) ||
+                prepared.Catalog is { } preview && catalog is not null && !SameDetectionPolicy(preview, catalog.Catalog))
+                throw new ScanPolicyException(SkipReason.SnapshotChanged);
+            npmCatalog = catalog;
+            capturedNpmPolicy = true;
+        }
 
         ManualProjectScanResult StopReport(ReadStop stop)
         {
-            if (stop == ReadStop.Elapsed && Volatile.Read(ref primary) is { } finished)
+            if (stop == ReadStop.Elapsed && !cancellationToken.IsCancellationRequested)
             {
-                if (!cancellationToken.IsCancellationRequested)
-                    return finished with { BuildOmissions = finished.BuildOmissions.Add(SkipReason.ElapsedLimit, 1) };
-                stop = ReadStop.Cancelled;
+                var elapsed = ImmutableDictionary<SkipReason, int>.Empty.Add(SkipReason.ElapsedLimit, 1);
+                if (Volatile.Read(ref beforeNpm) is { } finished)
+                    return finished with { Npm = new([], elapsed) };
+                if (Volatile.Read(ref primary) is { } baseReport)
+                    return baseReport with { BuildOmissions = elapsed, Npm = inspectNpm ? new([], elapsed) : null };
             }
+            if (stop == ReadStop.Elapsed && cancellationToken.IsCancellationRequested)
+                stop = ReadStop.Cancelled;
             return new(stop switch
             {
                 ReadStop.Cancelled => wait.Stop(ScanStatus.Cancelled, SkipReason.Cancelled),
@@ -357,7 +383,7 @@ public sealed partial class WindowsScanner
 
 internal sealed record ManualTraversal(EffectiveScanPolicy Policy, ImmutableArray<ManualSearchRoot> Roots,
     ImmutableArray<ManualRootSelection> Preview, Action<ManualScanProgress> Report, DetectionCatalog? Catalog,
-    bool InspectProjectFolders);
+    bool InspectProjectFolders, bool InspectNpm = false);
 internal sealed record ManualSearchRoot(string Label, ManualRootAnchor Source, CleanMode SourceMode, ManualRootAnchor Target);
 
 internal sealed record ManualRootAnchor(ScanPath Path, PhysicalPath Physical, FileIdentity Identity, long Created,

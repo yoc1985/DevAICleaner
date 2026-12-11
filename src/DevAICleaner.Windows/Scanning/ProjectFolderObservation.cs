@@ -9,8 +9,14 @@ internal sealed record DotnetRestoreFolderObservation(string FullPath, string Se
     : ProjectFolderObservation(FullPath, SearchRoot);
 internal sealed record DotnetBuildFolderObservation(string FullPath, string SearchRoot)
     : ProjectFolderObservation(FullPath, SearchRoot);
+internal sealed record NpmFolderObservation(string FullPath, string SearchRoot)
+    : ProjectFolderObservation(FullPath, SearchRoot);
+
+internal sealed record NpmScopeObservation(ImmutableArray<NpmFolderObservation> Folders,
+    ImmutableDictionary<SkipReason, int> Omissions);
 
 internal sealed record ManualProjectScanResult(ScanResult Scan, ImmutableArray<ProjectFolderObservation> ProjectFolders)
 {
     internal ImmutableDictionary<SkipReason, int> BuildOmissions { get; init; } = ImmutableDictionary<SkipReason, int>.Empty;
+    internal NpmScopeObservation? Npm { get; init; }
 }

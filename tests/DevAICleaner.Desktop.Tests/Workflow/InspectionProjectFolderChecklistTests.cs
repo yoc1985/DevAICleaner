@@ -262,17 +262,46 @@ public sealed class InspectionProjectFolderChecklistTests
             }
             else
             {
-                using var anotherNpm = new InspectionDiagnosticsTests.NpmFixture(second, edited: false);
+                var nested = Directory.CreateDirectory(Path.Combine(second, "nested-project")).FullName;
+                using var anotherNpm = new InspectionDiagnosticsTests.NpmFixture(nested, edited: false);
                 var anotherBefore = anotherNpm.ReadFiles();
+                var inspectedPendingChecklist = false;
+                var reviewOfferedBeforeNpm = false;
+                model.PropertyChanged += (_, change) =>
+                {
+                    if (change.PropertyName != nameof(model.ProjectFolderGroups))
+                        return;
+                    var staged = model.ProjectFolderGroups.SelectMany(group => group.Folders).ToArray();
+                    if (!staged.Any(row => row.FullPath == obj) || staged.Any(row => row.IsNpm))
+                        return;
+                    inspectedPendingChecklist = true;
+                    reviewOfferedBeforeNpm |= model.ReviewMarkedProjectFoldersCommand.CanExecute(null);
+                };
                 Assert.True(model.AddRoots([second]));
-                await Analyze(); // The current npm detector does not admit multiple roots.
-                Assert.DoesNotContain(Elements(checklist).OfType<CheckBox>(), item =>
-                    AutomationProperties.GetName(item) == npm.Modules ||
-                    AutomationProperties.GetName(item) == anotherNpm.Modules);
+                await Analyze();
+                Assert.True(inspectedPendingChecklist);
+                Assert.False(reviewOfferedBeforeNpm);
+                Assert.True(Box(npm.Modules).IsChecked);
+                Assert.True(Box(anotherNpm.Modules).IsChecked);
+                Assert.Equal(new[] { initialRoot, nested }.Order(StringComparer.OrdinalIgnoreCase),
+                    Elements(checklist).OfType<TextBlock>()
+                        .Where(item => AutomationProperties.GetAutomationId(item) == "InspectionProjectFolderParent")
+                        .Select(item => item.Text));
+                Assert.Equal(new[] { npm.Modules, anotherNpm.Modules }.Order(StringComparer.OrdinalIgnoreCase),
+                    Assert.IsType<InspectionDiagnosis>(model.Diagnostics).NpmPaths);
+                Execute(review);
+                Assert.Equal(new[] { npm.Modules, anotherNpm.Modules, obj }.Order(StringComparer.OrdinalIgnoreCase),
+                    paths.Text.ReplaceLineEndings("\n").Split('\n'));
+                await RejectActions();
+                Toggle(Box(npm.Modules));
+                Toggle(Box(obj));
+                Execute(review);
+                Assert.Equal(anotherNpm.Modules, paths.Text);
+                await RejectActions();
 
                 model.RemoveRoot(initialRoot);
                 await Analyze();
-                Assert.Equal(second, Find<TextBlock>("InspectionProjectFolderParent").Text);
+                Assert.Equal(nested, Find<TextBlock>("InspectionProjectFolderParent").Text);
                 Assert.True(Box(anotherNpm.Modules).IsChecked);
                 Assert.DoesNotContain(Elements(checklist).OfType<CheckBox>(),
                     item => AutomationProperties.GetName(item) == npm.Modules);
