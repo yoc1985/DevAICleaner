@@ -1,4 +1,6 @@
+using System.ComponentModel;
 using System.IO;
+using System.Security.Cryptography;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Automation.Peers;
@@ -320,6 +322,303 @@ public sealed class InspectionProjectFolderChecklistTests
         T Find<T>(string id) where T : FrameworkElement => Assert.Single(Elements(view).OfType<T>(),
             item => AutomationProperties.GetAutomationId(item) == id);
     });
+
+    [Theory]
+    [InlineData("settled")]
+    [InlineData("cancel")]
+    [InlineData("retire")]
+    public Task NpmPublicationRevokesAnActionableDotnetReview(string scenario) => OnSta(async () =>
+    {
+        var (root, project, temp) = await InspectionProjectFolderCleanupTests.CreateOwnedProject(build: false);
+        using var npm = new InspectionDiagnosticsTests.NpmFixture(project, edited: false);
+        var obj = Path.Combine(project, "obj");
+        var neighbor = Path.Combine(Directory.CreateDirectory(Path.Combine(root, "neighbor")).FullName, "keep.txt");
+        File.WriteAllText(neighbor, "Unselected neighbor.\r\n");
+        var before = SealFiles(project, neighbor);
+        var (scanner, preferences) = CreateInspection(root, temp);
+        List<(string Path, string Action)> presented = [];
+        var handoffs = 0;
+        using var view = new InspectionView(scanner, null, null, null,
+            projectFolders: new(scanner.InspectDotnetCleanupFoldersAsync, new InspectionProjectFolderCleanup(scanner),
+                (_, _, _, _, _) => { handoffs++; throw new InvalidOperationException("No deletion handoff is allowed."); }),
+            testProjectFolderPresenter: item => { presented.Add((item.FullPath, item.ActionText)); return false; });
+        var host = new Window { Content = view, Width = 858, Height = 623, ShowInTaskbar = false, ShowActivated = false };
+        try
+        {
+            host.Show();
+            await Layout();
+            var model = Assert.IsType<InspectionViewModel>(view.DataContext);
+            model.BindPreferences(preferences);
+            Assert.True(model.AddRoots([project]));
+            await model.PrepareScopeCommand.ExecuteAsync(null);
+            Assert.Equal(new[] { project }, model.EffectiveScope);
+            Assert.True(model.AnalyzeCommand.CanExecute(null), model.StatusText);
+
+            var review = model.ReviewMarkedProjectFoldersCommand;
+            var permanent = model.ReviewProjectFolderPermanentCommand;
+            var cancel = model.CancelScanCommand;
+            InspectionProjectFolderPreview? oldPreview = null;
+            var oldActionable = false;
+            InspectionProjectFolderPreview? previewAtPublication = null;
+            var markedAtPublication = false;
+            var didCancel = false;
+            Task? staleRequest = null;
+            review.CanExecuteChanged += ReviewDotnetOnce;
+            model.PropertyChanged += ObserveNpmPublication;
+            try { await model.AnalyzeCommand.ExecuteAsync(null); }
+            finally
+            {
+                review.CanExecuteChanged -= ReviewDotnetOnce;
+                model.PropertyChanged -= ObserveNpmPublication;
+            }
+
+            Assert.Equal(obj, Assert.IsType<InspectionProjectFolderPreview>(oldPreview).PathsText);
+            Assert.True(oldActionable);
+            Assert.True(markedAtPublication);
+            Assert.Null(previewAtPublication);
+            await Assert.IsAssignableFrom<Task>(staleRequest);
+            AssertNoAction();
+            Assert.False(model.IsScanning);
+            Assert.False(cancel.CanExecute(null));
+            Assert.StartsWith("Análisis completo.", model.StatusText);
+            Assert.Equal(scenario == "cancel", didCancel);
+            Assert.Null(model.ProjectFolderPreview);
+            await RefuseDirect();
+            await Layout();
+
+            var checklist = FindControl<ItemsControl>(view, "InspectionProjectFolderChecklist");
+            var reviewButton = FindControl<Button>(view, "InspectionReviewMarkedProjectFolders");
+            var permanentButton = FindControl<Button>(view, "InspectionReviewProjectFolderPermanent");
+            var paths = FindControl<TextBox>(view, "InspectionMarkedProjectFolderPaths");
+            var availability = FindControl<TextBlock>(view, "InspectionMarkedProjectFolderAvailability");
+            var dotnet = Box(obj);
+            Assert.True(dotnet.IsChecked);
+            if (scenario == "cancel")
+                AssertOnlyDotnetRemains();
+            else
+            {
+                Assert.Equal(npm.Modules, model.NpmProjectPath);
+                Assert.Equal(project, FindControl<TextBlock>(checklist, "InspectionProjectFolderParent").Text);
+                var npmBox = Box(npm.Modules);
+                Assert.True(npmBox.IsChecked);
+                Assert.Equal(npm.Modules, Assert.IsType<TextBlock>(npmBox.Content).Text);
+                Assert.Contains("Solo inspección", AutomationProperties.GetHelpText(npmBox));
+                var row = Assert.IsAssignableFrom<FrameworkElement>(npmBox.Parent);
+                var notice = FindControl<TextBlock>(row, "InspectionNpmFolderNotice");
+                Assert.True(notice.IsVisible);
+                Assert.Contains("Solo inspección", notice.Text);
+
+                Review(npm.Modules, obj);
+                Assert.Contains(npm.Modules, availability.Text);
+                Assert.Contains("ninguna carpeta marcada", availability.Text);
+                await RefuseDirect();
+
+                Toggle(dotnet);
+                Assert.Null(model.ProjectFolderPreview);
+                Review(npm.Modules);
+                await RefuseDirect();
+                Toggle(dotnet);
+                if (scenario == "retire")
+                {
+                    Toggle(npmBox);
+                    Review(obj);
+                    Assert.True(permanentButton.IsEnabled);
+                    view.DataContext = null;
+                    Assert.Null(model.ProjectFolderPreview);
+                    await RefuseDirect();
+                    view.DataContext = model;
+                    await Layout();
+                    AssertOnlyDotnetRemains();
+                }
+                else
+                {
+                    Toggle(npmBox);
+                    Review(obj);
+                    Assert.True(permanentButton.IsEnabled);
+                    Toggle(npmBox);
+                    Assert.Null(model.ProjectFolderPreview);
+                    await RefuseDirect();
+                    Toggle(npmBox);
+                }
+                Assert.Null(model.ProjectFolderPreview);
+                await RefuseDirect();
+            }
+
+            // Cancel/retire affects npm only. The settled .NET result can be reviewed
+            // again, but the prior selection cannot authorize or even present an action.
+            Review(obj);
+            Assert.NotSame(oldPreview, model.ProjectFolderPreview);
+            Assert.True(permanentButton.IsEnabled);
+            await permanent.ExecuteAsync(null);
+            Assert.Equal(0, handoffs);
+            Assert.Empty(model.ActionRows);
+            Assert.Equal(before, SealFiles(project, neighbor));
+            Assert.True(presented.SequenceEqual([(obj, "Eliminar permanentemente")]),
+                $"Presented: {string.Join(", ", presented)}; report: {model.ProjectFolderActionReport}");
+            Assert.StartsWith(obj + "\nNo se confirmó la eliminación", model.ProjectFolderActionReport);
+
+            void ReviewDotnetOnce(object? sender, EventArgs args)
+            {
+                if (!review.CanExecute(null) || !model.ProjectFolderGroups.SelectMany(group => group.Folders)
+                        .Select(row => row.FullPath).SequenceEqual([obj]))
+                    return;
+                review.CanExecuteChanged -= ReviewDotnetOnce; // Review notifies this command again.
+                review.Execute(null);
+                oldPreview = model.ProjectFolderPreview;
+                oldActionable = permanent.CanExecute(null);
+            }
+
+            void ObserveNpmPublication(object? sender, PropertyChangedEventArgs args)
+            {
+                if (args.PropertyName != nameof(model.ProjectFolderGroups) ||
+                    model.ProjectFolderGroups.SelectMany(group => group.Folders)
+                        .SingleOrDefault(row => row.FullPath == npm.Modules) is not { } npmRow)
+                    return;
+                model.PropertyChanged -= ObserveNpmPublication;
+                markedAtPublication = npmRow.IsChecked;
+                previewAtPublication = model.ProjectFolderPreview;
+                staleRequest = permanent.ExecuteAsync(null);
+                if (scenario == "cancel" && cancel.CanExecute(null))
+                {
+                    didCancel = true;
+                    cancel.Execute(null);
+                }
+            }
+
+            void AssertOnlyDotnetRemains()
+            {
+                Assert.Null(model.NpmProjectPath);
+                var remaining = Assert.Single(Elements(checklist).OfType<CheckBox>());
+                Assert.Equal(obj, AutomationProperties.GetName(remaining));
+                Assert.True(remaining.IsChecked);
+            }
+
+            async Task RefuseDirect()
+            {
+                Assert.False(permanent.CanExecute(null));
+                await permanent.ExecuteAsync(null);
+                AssertNoAction();
+            }
+
+            void AssertNoAction()
+            {
+                Assert.Null(model.ProjectFolderActionReport);
+                Assert.Empty(presented);
+                Assert.Equal(0, handoffs);
+                Assert.Empty(model.ActionRows);
+                Assert.Equal(before, SealFiles(project, neighbor));
+            }
+
+            void Review(params string[] expected)
+            {
+                Assert.True(reviewButton.IsEnabled);
+                Execute(reviewButton);
+                Assert.True(paths.IsReadOnly);
+                Assert.Equal(expected, paths.Text.ReplaceLineEndings("\n").Split('\n'));
+            }
+
+            CheckBox Box(string path) => Assert.Single(Elements(checklist).OfType<CheckBox>(),
+                item => AutomationProperties.GetName(item) == path);
+        }
+        finally { host.Close(); }
+
+        async Task Layout()
+        {
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            view.UpdateLayout();
+        }
+    });
+
+    [Fact]
+    public Task SeparateSingleRootNpmAnalysesPresentTheExactPathsForSameLeafNames() => OnSta(async () =>
+    {
+        var parent = Environment.GetEnvironmentVariable("DEV_AICLEANER_DESKTOP_FIXTURE_PARENT");
+        Assert.True(parent is not null && Path.IsPathFullyQualified(parent)
+            && !string.Equals(Path.GetPathRoot(parent), Path.GetPathRoot(Environment.SystemDirectory),
+                StringComparison.OrdinalIgnoreCase));
+        var root = Path.Combine(parent, Guid.NewGuid().ToString("N"));
+        var first = Directory.CreateDirectory(Path.Combine(root, "first")).FullName;
+        var second = Directory.CreateDirectory(Path.Combine(root, "second")).FullName;
+        var temp = Directory.CreateDirectory(Path.Combine(root, "temp")).FullName;
+        using var firstNpm = new InspectionDiagnosticsTests.NpmFixture(first, edited: false);
+        using var secondNpm = new InspectionDiagnosticsTests.NpmFixture(second, edited: false);
+        var neighbor = Path.Combine(root, "keep.txt");
+        File.WriteAllText(neighbor, "Unselected neighbor.\r\n");
+        var (scanner, preferences) = CreateInspection(root, temp);
+        var before = SealFiles(root);
+
+        var firstPath = await Inspect(first, firstNpm.Modules);
+        var secondPath = await Inspect(second, secondNpm.Modules);
+        Assert.Equal(Path.GetFileName(firstPath), Path.GetFileName(secondPath));
+        Assert.NotEqual(firstPath, secondPath);
+        Assert.Equal(before, SealFiles(root));
+
+        async Task<string> Inspect(string project, string expected)
+        {
+            List<string> presented = [];
+            var handoffs = 0;
+            using var view = new InspectionView(scanner, null, null, null,
+                projectFolders: new(scanner.InspectDotnetCleanupFoldersAsync, new InspectionProjectFolderCleanup(scanner),
+                    (_, _, _, _, _) => { handoffs++; throw new InvalidOperationException("No deletion handoff is allowed."); }),
+                testProjectFolderPresenter: item => { presented.Add(item.FullPath); return false; });
+            var host = new Window { Content = view, Width = 858, Height = 623, ShowInTaskbar = false, ShowActivated = false };
+            try
+            {
+                host.Show();
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                var model = Assert.IsType<InspectionViewModel>(view.DataContext);
+                model.BindPreferences(preferences);
+                Assert.True(model.AddRoots([project]));
+                await model.PrepareScopeCommand.ExecuteAsync(null);
+                Assert.Equal(new[] { project }, model.EffectiveScope);
+                Assert.True(model.AnalyzeCommand.CanExecute(null), model.StatusText);
+                await model.AnalyzeCommand.ExecuteAsync(null);
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                view.UpdateLayout();
+
+                var checklist = FindControl<ItemsControl>(view, "InspectionProjectFolderChecklist");
+                Assert.Equal(project, FindControl<TextBlock>(checklist, "InspectionProjectFolderParent").Text);
+                var box = Assert.Single(Elements(checklist).OfType<CheckBox>());
+                Assert.True(box.IsChecked);
+                Assert.Equal(expected, AutomationProperties.GetName(box));
+                var review = FindControl<Button>(view, "InspectionReviewMarkedProjectFolders");
+                Assert.True(review.IsEnabled);
+                Execute(review);
+                var paths = FindControl<TextBox>(view, "InspectionMarkedProjectFolderPaths");
+                Assert.True(paths.IsReadOnly);
+                Assert.Equal(expected, paths.Text);
+                Assert.False(model.SimulateCommand.CanExecute(null));
+                Assert.False(model.ReviewProjectFolderPermanentCommand.CanExecute(null));
+                await model.ReviewProjectFolderPermanentCommand.ExecuteAsync(null);
+                Assert.Null(model.ProjectFolderActionReport);
+                Assert.Empty(model.ActionRows);
+                Assert.Empty(presented);
+                Assert.Equal(0, handoffs);
+                Assert.Equal(before, SealFiles(root));
+                return paths.Text;
+            }
+            finally { host.Close(); }
+        }
+    });
+
+    private static (WindowsScanner Scanner, InspectionPreferences Preferences) CreateInspection(string root, string temp)
+    {
+        var settings = Path.Combine(root, "settings.json");
+        File.WriteAllText(settings, """{"schemaVersion":1,"disabledRuleIds":[],"protectedPaths":[]}""");
+        var store = new DetectionCatalogStore(root);
+        var preferences = new InspectionPreferences(() => store);
+        preferences.Update(new(RuleEditorChange.Refreshed, CatalogStatus.Ready, null,
+            Assert.IsType<CatalogSnapshot>(store.Open().Snapshot)));
+        return (new(new ScanProtectionContext(temp, [], settings)), preferences);
+    }
+
+    private static string[] SealFiles(string project, params string[] neighbors) =>
+        Directory.GetFiles(project, "*", SearchOption.AllDirectories).Concat(neighbors)
+            .Order(StringComparer.Ordinal)
+            .Select(path => $"{path}={Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path)))}").ToArray();
+
+    private static T FindControl<T>(DependencyObject root, string id) where T : FrameworkElement =>
+        Assert.Single(Elements(root).OfType<T>(), item => AutomationProperties.GetAutomationId(item) == id);
 
     private static void Execute(Button button) => Assert.IsAssignableFrom<ICommand>(button.Command).Execute(null);
 
