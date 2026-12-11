@@ -450,6 +450,8 @@ public sealed class InspectionDiagnosticsTests
 
     [Theory]
     [InlineData("matched")]
+    [InlineData("pruned")]
+    [InlineData("locked")]
     [InlineData("edited")]
     [InlineData("partial")]
     [InlineData("cancel")]
@@ -458,6 +460,15 @@ public sealed class InspectionDiagnosticsTests
     {
         using var fixture = new Fixture();
         using var npm = new NpmFixture(fixture.Temp, scenario == "edited");
+        var pruned = scenario == "pruned" ? Directory.CreateDirectory(Path.Combine(fixture.Temp, "nested-repo")).FullName : null;
+        var nested = pruned is null ? null : new NpmFixture(pruned, edited: false);
+        if (pruned is not null)
+            Directory.CreateDirectory(Path.Combine(pruned, ".git"));
+        var before = npm.ReadFiles();
+        var nestedBefore = nested?.ReadFiles();
+        using var locked = scenario == "locked"
+            ? File.Open(Path.Combine(npm.Modules, "dg5-owned", "payload.txt"), FileMode.Open, FileAccess.Read, FileShare.None)
+            : null;
         using var view = new InspectionView(fixture.Scanner);
         var window = new Window
         {
@@ -484,13 +495,12 @@ public sealed class InspectionDiagnosticsTests
                     window.Content = null;
             };
 
-            var before = npm.ReadFiles();
             await PrepareProjectFolder(model, fixture, scenario == "partial");
             await model.AnalyzeCommand.ExecuteAsync(null);
             await Dispatcher.CurrentDispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
             view.UpdateLayout();
 
-            if (scenario == "matched")
+            if (scenario is "matched" or "pruned")
             {
                 Assert.True(panel.IsVisible);
                 var labels = VisualDescendants(checklist).OfType<TextBlock>().ToArray();
@@ -514,6 +524,20 @@ public sealed class InspectionDiagnosticsTests
             Assert.False(model.SimulateCommand.CanExecute(null));
             Assert.Empty(model.ActionRows);
             Assert.Equal(scenario is "cancel" or "detach", retiredDuringPublication);
+            if (scenario is "pruned" or "locked" or "partial")
+            {
+                var diagnosis = Assert.IsType<InspectionDiagnosis>(model.Diagnostics);
+                Assert.NotEmpty(diagnosis.NpmOmissions);
+                Assert.Contains(diagnosis.Lines, line => line.StartsWith("Cobertura npm incompleta:", StringComparison.Ordinal));
+                if (scenario == "pruned")
+                {
+                    Assert.Equal(npm.Modules, Assert.Single(diagnosis.NpmPaths));
+                    Assert.Equal(nestedBefore, nested!.ReadFiles());
+                }
+                else
+                    Assert.Empty(diagnosis.NpmPaths);
+            }
+            locked?.Dispose();
             Assert.Equal(before, npm.ReadFiles());
 
             if (scenario == "matched")
@@ -524,7 +548,16 @@ public sealed class InspectionDiagnosticsTests
                 Assert.Null(model.NpmProjectPath);
             }
         }
-        finally { window.Close(); }
+        finally
+        {
+            window.Close();
+            nested?.Dispose();
+            if (pruned is not null)
+            {
+                Directory.Delete(Path.Combine(pruned, ".git"));
+                Directory.Delete(pruned);
+            }
+        }
     });
 
     [Fact]
@@ -594,6 +627,7 @@ public sealed class InspectionDiagnosticsTests
         var context = new ScanProtectionContext(temp, [], settings);
         var scanner = new WindowsScanner(context);
         var savedFolder = Directory.CreateDirectory(Path.Combine(root, "saved")).FullName;
+        using var savedNpm = new NpmFixture(savedFolder, edited: false);
         var chosen = Path.Combine(savedFolder, "draft.txt");
         File.WriteAllText(chosen, "Synthetic draft to inspect");
         var before = File.ReadAllBytes(chosen);

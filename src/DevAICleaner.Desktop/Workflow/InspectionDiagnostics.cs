@@ -43,6 +43,9 @@ internal sealed record InspectionDiagnosis(CleanMode Mode, ManualScopeKind Scope
         ? "Solo lectura. Un resultado .NET reconoce la estructura observada, no quién la generó ni si se puede borrar."
         : "Resumen en solo lectura del análisis sin filtros de la tabla.";
 
+    internal ImmutableArray<string> NpmPaths { get; init; } = [];
+    internal ImmutableArray<ScanOmission> NpmOmissions { get; init; } = [];
+
     public ImmutableArray<string> Lines
     {
         get
@@ -84,7 +87,11 @@ internal sealed record InspectionDiagnosis(CleanMode Mode, ManualScopeKind Scope
                     "Las salidas .NET bin se muestran solo para la carpeta exacta de destino, no para toda la carpeta bin." } : [],
                 .. ProjectFolders.Where(folder => folder.IsBuildOutput)
                     .Select(folder => $"Carpeta .NET bin con estructura de compilación reconocida · {folder.FullPath}"),
-                .. Groups.IsEmpty && ProjectFolders.IsEmpty ? new[] { "No se registraron hallazgos en este análisis." }
+                .. NpmOmissions.IsEmpty ? [] : new[] {
+                    "Cobertura npm incompleta: parte del alcance no se pudo comprobar. No se descarta que haya más carpetas npm." },
+                .. NpmOmissions.Select(omission => omission.Text),
+                .. NpmPaths.Select(path => $"Carpeta npm con contenido verificado · {path} · Solo inspección; sin acción de limpieza."),
+                .. Groups.IsEmpty && ProjectFolders.IsEmpty && NpmPaths.IsEmpty ? new[] { "No se registraron hallazgos en este análisis." }
                     : Groups.Select(group => group.Describe(Status))
             ];
         }

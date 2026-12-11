@@ -69,17 +69,17 @@ internal sealed partial class InspectionViewModel
             exactPaths[path].Take(2).ToArray() is [var finding] ? finding : null)));
     }
 
-    private void SetNpmProjectFolder(string? path)
+    private void SetNpmProjectFolders(ImmutableArray<string> paths)
     {
-        if (path is null && !projectFolderRows.Any(row => row.IsNpm))
+        if (paths.IsEmpty && !projectFolderRows.Any(row => row.IsNpm))
             return;
 
-        // The supplemental pass can only add or retire its own inspection row.
+        // The scoped report can only add or retire its own inspection rows.
         // Keep the existing .NET row objects and their marks.
-        if (path is not null)
+        if (!paths.IsEmpty)
             projectFolderGeneration = generation;
         var rows = projectFolderRows.Where(row => !row.IsNpm);
-        SetProjectFolderRows(path is null ? rows : rows.Prepend(new(path, null, isNpm: true)));
+        SetProjectFolderRows(paths.Select(path => new InspectionProjectFolderRow(path, null, isNpm: true)).Concat(rows));
     }
 
     private void SetProjectFolderRows(IEnumerable<InspectionProjectFolderRow> rows)
@@ -102,7 +102,7 @@ internal sealed partial class InspectionViewModel
     }
 
     private bool OwnsProjectFolderChecklist() => !disposed && projectFolderViewAttached &&
-        completePlan is not null && !cancelRequested && projectFolderGeneration == generation &&
+        completePlan is not null && !cancelRequested && !npmChecklistPending && projectFolderGeneration == generation &&
         !publishingProjectFolders.IsCancellationRequested && Mode == CleanMode.AiDev && IsFolderScope && savedScope is null;
 
     private bool CanReviewMarkedProjectFolders() => OwnsProjectFolderChecklist() && !IsScanning &&

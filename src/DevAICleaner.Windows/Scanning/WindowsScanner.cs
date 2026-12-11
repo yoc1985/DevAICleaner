@@ -346,8 +346,9 @@ internal sealed partial class ScanOperation(ScanRequest request, ScanProtectionC
             ReportProgress(ProgressSnapshot());
             var first = items.Count;
             var firstFolder = projectFolders.Count;
+            var firstNpm = npmProbes.Count;
             ManualSegment Segment() => new(root, first, items.Count - first,
-                firstFolder, projectFolders.Count - firstFolder);
+                firstFolder, projectFolders.Count - firstFolder, firstNpm, npmProbes.Count - firstNpm);
             try
             {
                 if (ScanRoot(root.Target.Path))
@@ -386,6 +387,7 @@ internal sealed partial class ScanOperation(ScanRequest request, ScanProtectionC
     {
         var firstItem = items.Count;
         var firstFolder = projectFolders.Count;
+        var firstNpm = npmProbes.Count;
         try
         {
             using var source = OpenDistinctManualSource(activeManualRoot);
@@ -396,7 +398,7 @@ internal sealed partial class ScanOperation(ScanRequest request, ScanProtectionC
                 Record(SkipReason.DuplicateRoot);
                 return true;
             }
-            if (!CheckGitAncestors(chain))
+            if (!CheckGitAncestors(chain, npmBranch: true))
                 return true;
 
             using var git = OpenRootGit(root);
@@ -409,6 +411,7 @@ internal sealed partial class ScanOperation(ScanRequest request, ScanProtectionC
             else if (root.Name.Equals(catalog.IntermediateDirectory, StringComparison.OrdinalIgnoreCase))
             {
                 Record(SkipReason.MissingProjectContext);
+                RecordNpmOmission(SkipReason.MissingProjectContext);
             }
             else
             {
@@ -439,6 +442,7 @@ internal sealed partial class ScanOperation(ScanRequest request, ScanProtectionC
                     published.Remove(items[index].Identity);
                 items.RemoveRange(firstItem, items.Count - firstItem);
                 projectFolders.RemoveRange(firstFolder, projectFolders.Count - firstFolder);
+                npmProbes.RemoveRange(firstNpm, npmProbes.Count - firstNpm);
                 status = ScanStatus.Partial;
             }
             Record(ex.Reason);
@@ -450,7 +454,8 @@ internal sealed partial class ScanOperation(ScanRequest request, ScanProtectionC
         }
     }
 
-    private readonly record struct ManualSegment(ManualSearchRoot Root, int Start, int Count, int FolderStart, int FolderCount);
+    private readonly record struct ManualSegment(ManualSearchRoot Root, int Start, int Count, int FolderStart, int FolderCount,
+        int NpmStart, int NpmCount);
 
     private void RecheckManualRoots(List<ManualSegment> inspected)
     {
@@ -469,6 +474,7 @@ internal sealed partial class ScanOperation(ScanRequest request, ScanProtectionC
             {
                 items.RemoveRange(segment.Start, segment.Count);
                 projectFolders.RemoveRange(segment.FolderStart, segment.FolderCount);
+                npmProbes.RemoveRange(segment.NpmStart, segment.NpmCount);
                 Record(ex.Reason);
                 status = ScanStatus.Partial;
             }
@@ -523,7 +529,7 @@ internal sealed partial class ScanOperation(ScanRequest request, ScanProtectionC
         }
     }
 
-    private bool CheckGitAncestors(NodeChain chain)
+    private bool CheckGitAncestors(NodeChain chain, bool npmBranch = false, bool npmOnly = false)
     {
         foreach (var ancestor in chain.Nodes.Take(chain.Nodes.Count - 1))
         {
@@ -537,13 +543,21 @@ internal sealed partial class ScanOperation(ScanRequest request, ScanProtectionC
             catch (ScanIoException ex)
             {
                 // A failed probe isn't evidence that metadata is absent.
-                Record(GitProbeReason(ex));
+                Omit(GitProbeReason(ex));
                 return false;
             }
-            Record(SkipReason.GitUnverified);
+            Omit(SkipReason.GitUnverified);
             return false;
         }
         return true;
+
+        void Omit(SkipReason reason)
+        {
+            if (!npmOnly)
+                Record(reason);
+            if (npmBranch || npmOnly)
+                RecordNpmOmission(reason);
+        }
     }
 
     private LocalGitIndex? OpenRootGit(WindowsNode root)
@@ -572,7 +586,7 @@ internal sealed partial class ScanOperation(ScanRequest request, ScanProtectionC
         }
     }
 
-    private bool HasUnexpectedGit(WindowsNode directory)
+    private bool HasUnexpectedGit(WindowsNode directory, bool npmBranch = false)
     {
         try
         {
@@ -581,10 +595,14 @@ internal sealed partial class ScanOperation(ScanRequest request, ScanProtectionC
             if (git is null)
                 return false;
             Record(SkipReason.NestedRepository);
+            if (npmBranch)
+                RecordNpmOmission(SkipReason.NestedRepository);
         }
         catch (ScanIoException ex)
         {
             Record(GitProbeReason(ex));
+            if (npmBranch)
+                RecordNpmOmission(GitProbeReason(ex));
         }
         return true;
     }
@@ -644,11 +662,13 @@ internal sealed partial class ScanOperation(ScanRequest request, ScanProtectionC
         Publish(node, CandidateKind.StaleUserTemporaryFile, TemporarySnapshotOf(node, catalog), null);
     }
 
-    private bool Excluded(WindowsNode directory, DirectoryEntry entry)
+    private bool Excluded(WindowsNode directory, DirectoryEntry entry, bool npmBranch = false)
     {
         if (protection.CheckEntry(directory, entry, request.Mode) is not { } reason)
             return false;
         Record(reason);
+        if (npmBranch && entry.Directory && reason != SkipReason.GitMetadata)
+            RecordNpmOmission(reason);
         return true;
     }
 

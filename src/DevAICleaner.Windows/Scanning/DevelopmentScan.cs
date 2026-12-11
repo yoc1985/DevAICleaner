@@ -22,7 +22,7 @@ internal sealed partial class ScanOperation
                     objCount++;
                 if (isMarker)
                     markerCount++;
-                if (Excluded(directory, entry))
+                if (Excluded(directory, entry, npmBranch: true))
                     continue;
 
                 if (inspectBuildOutput && entry is { Name: "bin", Directory: true })
@@ -32,6 +32,7 @@ internal sealed partial class ScanOperation
                 {
                     if (entry.Directory)
                     {
+                        RecordNpmOmission(SkipReason.MissingProjectContext);
                         obj = entry;
                         if (MayMatchCustom(depth + 1, directory: true))
                         {
@@ -72,15 +73,22 @@ internal sealed partial class ScanOperation
                     if (git?.IsGitlink(child) == true)
                     {
                         Record(SkipReason.NestedRepository);
+                        RecordNpmOmission(SkipReason.NestedRepository);
                         continue;
                     }
-                    if (!HasUnexpectedGit(child))
+                    if (!HasUnexpectedGit(child, npmBranch: true))
                     {
+                        if (entry.Name == "node_modules")
+                            StageNpmProject(directory, child, entry);
                         ConsiderCustom(child, depth + 1, git);
                         WalkDevelopment(child, git, depth + 1);
                     }
                 }
-                catch (ScanIoException ex) { Record(ex.Reason); }
+                catch (ScanIoException ex)
+                {
+                    Record(ex.Reason);
+                    RecordNpmOmission(ex.Reason);
+                }
             }
 
             if (factoryEnabled && obj is { } intermediate)
@@ -95,7 +103,11 @@ internal sealed partial class ScanOperation
             if (bin is { } build && markerCount == 1 && marker is { } sdkProject && activeManualRoot is { } root)
                 buildProjects.Add(new(root.Target, directory.FullPath, BuildAncestry(directory, root.Target.Identity), build, sdkProject));
         }
-        catch (ScanIoException ex) { Record(ex.Reason); }
+        catch (ScanIoException ex)
+        {
+            Record(ex.Reason);
+            RecordNpmOmission(ex.Reason);
+        }
     }
 
     private void InspectObj(WindowsNode parent, DirectoryEntry intermediate, DirectoryEntry project, LocalGitIndex? git)
