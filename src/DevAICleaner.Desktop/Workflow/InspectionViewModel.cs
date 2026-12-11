@@ -317,10 +317,10 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
     private async Task InspectNpmProjectAsync(ManualScanPlan plan, string project,
         FolderDiagnosisOwner owner, ScanSettings restrictions, long viewRevision)
     {
-        // The native helper checks the selected project and current policy. This is
-        // only a point-in-time display, not a selection or cleanup-admission seam.
+        // The native helper checks the selected project and current policy. Its
+        // result may be marked for inspection, not admitted for cleanup.
         var result = new NpmProjectFinding(owner, plan, restrictions, viewRevision, Path.Combine(project, "node_modules"));
-        if (manualScanner is null || !CanOwnNpmProject(result))
+        if (manualScanner is null || ActiveProjectFolder is not null || !CanOwnNpmProject(result))
             return;
 
         using var run = CancellationTokenSource.CreateLinkedTokenSource(owner.ScanToken);
@@ -364,6 +364,9 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
         if (!CanOwnNpmProject(finding))
             return;
         npmProjectFinding = finding;
+        SetNpmProjectFolder(finding.FullPath);
+        if (!ReferenceEquals(npmProjectFinding, finding))
+            return;
         OnPropertyChanged(nameof(NpmProjectPath));
         if (!ReferenceEquals(npmProjectFinding, finding))
             return;
@@ -378,6 +381,7 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
         if (npmProjectFinding is null)
             return;
         npmProjectFinding = null;
+        SetNpmProjectFolder(null);
         OnPropertyChanged(nameof(NpmProjectPath));
     }
 

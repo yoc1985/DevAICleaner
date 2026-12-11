@@ -174,6 +174,153 @@ public sealed class InspectionProjectFolderChecklistTests
             item => AutomationProperties.GetAutomationId(item) == id);
     });
 
+    [Theory]
+    [InlineData("npm-only")]
+    [InlineData("mixed")]
+    [InlineData("same-leaf")]
+    public Task ReviewedNpmMarksAreExactAndInspectionOnly(string scenario) => OnSta(async () =>
+    {
+        var (root, project, temp) = await InspectionProjectFolderCleanupTests.CreateOwnedProject(build: false);
+        var second = Directory.CreateDirectory(Path.Combine(root, "other")).FullName;
+        using var npm = new InspectionDiagnosticsTests.NpmFixture(scenario == "npm-only" ? second : project, edited: false);
+        var neighbor = Directory.CreateDirectory(Path.Combine(root, "neighbor")).FullName;
+        var sibling = Path.Combine(neighbor, "keep.txt");
+        var obj = Path.Combine(project, "obj");
+        File.WriteAllText(sibling, "Unselected neighbor");
+        var before = npm.ReadFiles();
+        var objBefore = Directory.GetFiles(obj).Order(StringComparer.Ordinal).Select(File.ReadAllBytes).ToArray();
+        var settings = Path.Combine(root, "settings.json");
+        File.WriteAllText(settings, """{"schemaVersion":1,"disabledRuleIds":[],"protectedPaths":[]}""");
+        var store = new DetectionCatalogStore(root);
+        var preferences = new InspectionPreferences(() => store);
+        preferences.Update(new(RuleEditorChange.Refreshed, CatalogStatus.Ready, null,
+            Assert.IsType<CatalogSnapshot>(store.Open().Snapshot)));
+        var scanner = new WindowsScanner(new ScanProtectionContext(temp, [], settings));
+        List<string> confirmations = [];
+        var handoffs = 0;
+        using var view = new InspectionView(scanner, null, null, null,
+            projectFolders: new(scanner.InspectDotnetCleanupFoldersAsync, new InspectionProjectFolderCleanup(scanner),
+                (_, _, _, _, _) => { handoffs++; throw new InvalidOperationException("No deletion handoff is allowed."); }),
+            testProjectFolderPresenter: confirmation => { confirmations.Add(confirmation.FullPath); return false; });
+        var host = new Window { Content = view, Width = 858, Height = 623, ShowInTaskbar = false, ShowActivated = false };
+        try
+        {
+            host.Show();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            var model = Assert.IsType<InspectionViewModel>(view.DataContext);
+            model.BindPreferences(preferences);
+            var initialRoot = Path.GetDirectoryName(npm.Modules)!;
+            Assert.True(model.AddRoots([initialRoot]));
+            await Analyze();
+
+            var checklist = Find<ItemsControl>("InspectionProjectFolderChecklist");
+            var review = Find<Button>("InspectionReviewMarkedProjectFolders");
+            var permanent = Find<Button>("InspectionReviewProjectFolderPermanent");
+            var recycle = Elements(view).OfType<Button>().SingleOrDefault(
+                item => AutomationProperties.GetAutomationId(item) == "InspectionReviewProjectFolderRecycle");
+            var paths = Find<TextBox>("InspectionMarkedProjectFolderPaths");
+            var availability = Find<TextBlock>("InspectionMarkedProjectFolderAvailability");
+            var box = Box(npm.Modules);
+            Assert.True(box.IsChecked);
+            Assert.Equal(npm.Modules, Assert.IsType<TextBlock>(box.Content).Text);
+            Assert.Equal(initialRoot, Find<TextBlock>("InspectionProjectFolderParent").Text);
+            Assert.True(review.IsEnabled);
+            Assert.Empty(paths.Text);
+            Assert.False(permanent.IsEnabled);
+            Assert.False(model.SimulateCommand.CanExecute(null));
+            Assert.Empty(model.ActionRows);
+
+            Execute(review);
+            Assert.True(paths.IsReadOnly);
+            Assert.Equal(scenario == "npm-only" ? [npm.Modules] : new[] { npm.Modules, obj }.Order(StringComparer.Ordinal),
+                paths.Text.ReplaceLineEndings("\n").Split('\n'));
+            Assert.Contains(npm.Modules, availability.Text);
+            Assert.Contains("solo inspección", availability.Text, StringComparison.OrdinalIgnoreCase);
+            await RejectActions();
+
+            Toggle(box);
+            Assert.Empty(paths.Text);
+            Assert.False(permanent.IsEnabled);
+            if (scenario == "npm-only")
+            {
+                Assert.False(review.IsEnabled);
+                Execute(review);
+                Assert.Empty(paths.Text);
+                await RejectActions();
+            }
+            else if (scenario == "mixed")
+            {
+                Assert.True(Box(obj).IsChecked);
+                Assert.True(review.IsEnabled);
+                Execute(review);
+                Assert.Equal(obj, paths.Text);
+                Assert.True(permanent.IsEnabled);
+                await model.ReviewProjectFolderPermanentCommand.ExecuteAsync(null);
+                Assert.Equal([obj], confirmations);
+            }
+            else
+            {
+                using var anotherNpm = new InspectionDiagnosticsTests.NpmFixture(second, edited: false);
+                var anotherBefore = anotherNpm.ReadFiles();
+                Assert.True(model.AddRoots([second]));
+                await Analyze(); // The current npm detector does not admit multiple roots.
+                Assert.DoesNotContain(Elements(checklist).OfType<CheckBox>(), item =>
+                    AutomationProperties.GetName(item) == npm.Modules ||
+                    AutomationProperties.GetName(item) == anotherNpm.Modules);
+
+                model.RemoveRoot(initialRoot);
+                await Analyze();
+                Assert.Equal(second, Find<TextBlock>("InspectionProjectFolderParent").Text);
+                Assert.True(Box(anotherNpm.Modules).IsChecked);
+                Assert.DoesNotContain(Elements(checklist).OfType<CheckBox>(),
+                    item => AutomationProperties.GetName(item) == npm.Modules);
+                Execute(review);
+                Assert.Equal(anotherNpm.Modules, paths.Text);
+                await RejectActions();
+                Assert.Equal(anotherBefore, anotherNpm.ReadFiles());
+            }
+            Assert.Equal(0, handoffs);
+            Assert.Equal(before, npm.ReadFiles());
+            Assert.Equal("Unselected neighbor", File.ReadAllText(sibling));
+            var remainingObj = Directory.GetFiles(obj).Order(StringComparer.Ordinal).Select(File.ReadAllBytes).ToArray();
+            Assert.Equal(objBefore.Length, remainingObj.Length);
+            for (var index = 0; index < objBefore.Length; index++)
+                Assert.Equal(objBefore[index], remainingObj[index]);
+
+            async Task Analyze()
+            {
+                await model.PrepareScopeCommand.ExecuteAsync(null);
+                Assert.True(model.AnalyzeCommand.CanExecute(null), model.StatusText);
+                await model.AnalyzeCommand.ExecuteAsync(null);
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                view.UpdateLayout();
+                Assert.StartsWith("Análisis completo.", model.StatusText);
+            }
+
+            async Task RejectActions()
+            {
+                Assert.False(permanent.IsEnabled);
+                await model.ReviewProjectFolderPermanentCommand.ExecuteAsync(null);
+                if (recycle is not null)
+                {
+                    Assert.False(recycle.IsEnabled);
+                    Execute(recycle);
+                    await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                }
+                Assert.Empty(confirmations);
+                Assert.Equal(0, handoffs);
+                Assert.Empty(model.ActionRows);
+            }
+
+            CheckBox Box(string path) => Assert.Single(Elements(checklist).OfType<CheckBox>(),
+                item => AutomationProperties.GetName(item) == path);
+        }
+        finally { host.Close(); }
+
+        T Find<T>(string id) where T : FrameworkElement => Assert.Single(Elements(view).OfType<T>(),
+            item => AutomationProperties.GetAutomationId(item) == id);
+    });
+
     private static void Execute(Button button) => Assert.IsAssignableFrom<ICommand>(button.Command).Execute(null);
 
     private static void Toggle(CheckBox box)

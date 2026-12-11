@@ -7,13 +7,16 @@ using DevAICleaner.Windows.Scanning;
 
 namespace DevAICleaner.Desktop.Workflow;
 
-internal sealed class InspectionProjectFolderRow(string fullPath, DotnetCleanupFolderEvidence? finding) : ObservableObject
+internal sealed class InspectionProjectFolderRow(string fullPath, DotnetCleanupFolderEvidence? finding, bool isNpm = false) : ObservableObject
 {
     private bool isChecked = true;
     internal event Action? MarkChanged;
 
     public string FullPath { get; } = fullPath;
-    internal DotnetCleanupFolderEvidence? Finding { get; } = finding;
+    public bool IsNpm { get; } = isNpm;
+    public string? InspectionNotice => IsNpm
+        ? "npm · Solo inspección. No se puede mover a la Papelera ni eliminar permanentemente." : null;
+    internal DotnetCleanupFolderEvidence? Finding { get; } = isNpm ? null : finding;
     public bool IsChecked
     {
         get => isChecked;
@@ -61,13 +64,30 @@ internal sealed partial class InspectionViewModel
                     StringComparison.OrdinalIgnoreCase))));
         }
 
+        projectFolderGeneration = generation;
+        SetProjectFolderRows(paths.Select(path => new InspectionProjectFolderRow(path,
+            exactPaths[path].Take(2).ToArray() is [var finding] ? finding : null)));
+    }
+
+    private void SetNpmProjectFolder(string? path)
+    {
+        if (path is null && !projectFolderRows.Any(row => row.IsNpm))
+            return;
+
+        // The supplemental pass can only add or retire its own inspection row.
+        // Keep the existing .NET row objects and their marks.
+        if (path is not null)
+            projectFolderGeneration = generation;
+        var rows = projectFolderRows.Where(row => !row.IsNpm);
+        SetProjectFolderRows(path is null ? rows : rows.Prepend(new(path, null, isNpm: true)));
+    }
+
+    private void SetProjectFolderRows(IEnumerable<InspectionProjectFolderRow> rows)
+    {
         foreach (var row in projectFolderRows)
             row.MarkChanged -= InvalidateProjectFolderPreview;
-        projectFolderGeneration = generation;
-        projectFolderRows = [.. paths.Distinct(StringComparer.Ordinal)
-            .Order(StringComparer.OrdinalIgnoreCase).ThenBy(path => path, StringComparer.Ordinal)
-            .Select(path => new InspectionProjectFolderRow(path,
-                exactPaths[path].Take(2).ToArray() is [var finding] ? finding : null))];
+        projectFolderRows = [.. rows.DistinctBy(row => row.FullPath, StringComparer.Ordinal)
+            .OrderBy(row => row.FullPath, StringComparer.OrdinalIgnoreCase).ThenBy(row => row.FullPath, StringComparer.Ordinal)];
         foreach (var row in projectFolderRows)
             row.MarkChanged += InvalidateProjectFolderPreview;
         ProjectFolderGroups = [.. projectFolderRows.GroupBy(row => Path.GetDirectoryName(row.FullPath)!)
@@ -93,6 +113,9 @@ internal sealed partial class InspectionViewModel
         if (!CanReviewMarkedProjectFolders())
             return;
         var marked = projectFolderRows.Where(row => row.IsChecked).ToImmutableArray();
+        if (TryReviewNpmProjectFolders(marked))
+            return;
+
         var unavailable = marked.Where(row => row.Finding is null || projectFolderRows.Any(other =>
             !ReferenceEquals(row, other) && PathsOverlap(row.FullPath, other.FullPath))).ToArray();
         var findings = unavailable.Length == 0 && projectFolderServices is not null && presentProjectFolder is not null
@@ -114,6 +137,23 @@ internal sealed partial class InspectionViewModel
             guidance + " Mover carpetas a la papelera no está disponible.") { PermanentFindings = findings };
         OnPropertyChanged(nameof(ProjectFolderPreview));
         NotifyProjectFolderCommands();
+    }
+
+    private bool TryReviewNpmProjectFolders(ImmutableArray<InspectionProjectFolderRow> marked)
+    {
+        var npmPaths = marked.Where(row => row.IsNpm).Select(row => row.FullPath).ToImmutableArray();
+        if (npmPaths.IsEmpty)
+            return false;
+
+        var guidance = "No se actuará sobre ninguna carpeta marcada. " +
+            "Mover a la Papelera y eliminar permanentemente no están disponibles para esta selección.\n" +
+            "Rutas npm de solo inspección:\n" + string.Join('\n', npmPaths);
+        if (npmPaths.Length < marked.Length)
+            guidance += "\nPara revisar una acción sobre otras carpetas, desmarque las rutas npm y vuelva a revisar.";
+        projectFolderPreview = new([.. marked.Select(row => row.FullPath)], guidance);
+        OnPropertyChanged(nameof(ProjectFolderPreview));
+        NotifyProjectFolderCommands();
+        return true;
     }
 
     private static bool PathsOverlap(string left, string right) =>
