@@ -28,6 +28,7 @@ internal sealed partial class InspectionViewModel
     private ProjectFolderRun? ActiveProjectFolder => folderRun as ProjectFolderRun;
 
     public AsyncRelayCommand ReviewProjectFolderPermanentCommand { get; }
+    public AsyncRelayCommand ReviewProjectFolderRecycleCommand { get; }
     public RelayCommand StopProjectFolderCommand { get; }
     public bool HasProjectFolderPanel => !projectFolderRows.IsEmpty || ProjectFolderActionReport is not null;
     public string? ProjectFolderActionReport => projectFolderActionReport;
@@ -74,11 +75,102 @@ internal sealed partial class InspectionViewModel
         }
     }
 
-    private bool CanReviewProjectFolderPermanent() => OwnsProjectFolderChecklist() &&
+    private bool CanStartProjectFolderAction() => OwnsProjectFolderChecklist() &&
         projectFolderServices is not null && presentProjectFolder is not null &&
-        preferences?.Snapshot is not null && projectFolderPreview is { PermanentFindings.IsEmpty: false } &&
+        preferences?.Snapshot is not null &&
         !IsScanning && !preparing && !manualPickActive && !checkingDiagnosticFolder &&
         cleanupRun is null && folderRun is null && simulationRun is null;
+
+    private bool CanReviewProjectFolderPermanent() => CanStartProjectFolderAction() &&
+        projectFolderPreview is { Findings.IsEmpty: false };
+
+    // The qualified Windows adapter accepts the entire marked set only if it
+    // contains exactly one root. Never partition it or silently pick a subset.
+    private bool CanReviewProjectFolderRecycle() => CanStartProjectFolderAction() &&
+        projectFolderServices!.Review.CanRecycle && projectFolderPreview is { Paths.Length: 1, Findings.Length: 1 };
+
+    private async Task ReviewProjectFolderRecycleAsync()
+    {
+        if (!CanReviewProjectFolderRecycle() || projectFolderPreview is not { } preview ||
+            preview.Paths is not [var path] || preview.Findings is not [var finding] || finding.FullPath != path)
+            return;
+
+        using var run = new ProjectFolderRun();
+        folderRun = run;
+        var current = generation;
+        var plan = completePlan!;
+        var catalog = preferences!.Snapshot!;
+        var workflow = projectFolderServices!.Review;
+        var token = run.Token;
+        var declined = false;
+        var confirmed = false;
+        ProjectFolderRecycleResult result = new(ProjectFolderRecycleStatus.NotHandedOff);
+        try
+        {
+            PublishProjectFolderReport($"{path}\nVerificando la carpeta para su traslado a la Papelera…");
+            NotifyProjectFolderRun();
+            if (!await CheckCurrentAsync())
+                return;
+            var review = await workflow.PrepareRecycleAsync(plan, preview.Findings, token);
+            if (review is null || !await CheckCurrentAsync())
+                return;
+            result = await workflow.ConfirmRecycleAsync(review, path, presentation =>
+            {
+                if (!OwnsReview() || presentation.Action != CleanupAction.Recycle)
+                    return false;
+                declined = !presentProjectFolder!(presentation);
+                if (declined || !OwnsReview())
+                    return false;
+                PublishProjectFolderReport($"{path}\nTraslado a la Papelera en curso. Se espera el resultado de la operación.");
+                return confirmed = OwnsReview();
+            });
+        }
+        catch (Exception)
+        {
+            // An error after authorization is not proof that the original is intact.
+            if (confirmed)
+                result = new(ProjectFolderRecycleStatus.Indeterminate);
+        }
+        finally
+        {
+            try
+            {
+                var status = result.Status switch
+                {
+                    ProjectFolderRecycleStatus.Recycled => "Carpeta movida a la Papelera.",
+                    ProjectFolderRecycleStatus.RefusedOriginalVerified => "Traslado a la Papelera rechazado. Se verificó que la carpeta original está intacta.",
+                    ProjectFolderRecycleStatus.NotHandedOff when declined => "No se confirmó el traslado a la Papelera. No se envió la carpeta a Windows.",
+                    ProjectFolderRecycleStatus.NotHandedOff => "Solicitud revocada o no validada. No se envió la carpeta a la Papelera.",
+                    _ => "Resultado indeterminado. No se pudo comprobar el resultado del traslado a la Papelera."
+                };
+                PublishProjectFolderReport($"{path}\n{status}" +
+                    (result.PreflightDetail is { } detail ? $"\n{detail}" : "") +
+                    (result.Status is ProjectFolderRecycleStatus.Recycled ? "" : "\nNo se reintentará automáticamente."));
+                if (!disposed && generation == current)
+                {
+                    if (result.Status is not (ProjectFolderRecycleStatus.NotHandedOff or ProjectFolderRecycleStatus.RefusedOriginalVerified))
+                        ResetScope("El estado del contenido puede haber cambiado. Revise el alcance y vuelva a analizar.");
+                    else if (confirmed)
+                        SetProjectFolders([]);
+                    else
+                        InvalidateProjectFolderPreview();
+                }
+            }
+            finally
+            {
+                RevokeProjectFolderAction();
+                folderRun = null;
+                NotifyProjectFolderRun();
+            }
+        }
+
+        bool OwnsReview() => !token.IsCancellationRequested && OwnsProjectFolderChecklist() &&
+            ReferenceEquals(ActiveProjectFolder, run) && generation == current &&
+            ReferenceEquals(completePlan, plan) && ReferenceEquals(preferences?.Snapshot, catalog) &&
+            ReferenceEquals(projectFolderPreview, preview);
+
+        async Task<bool> CheckCurrentAsync() => OwnsReview() && await CheckPreferencesAsync(token) && OwnsReview();
+    }
 
     private async Task ReviewProjectFolderPermanentAsync()
     {
@@ -92,7 +184,7 @@ internal sealed partial class InspectionViewModel
         var catalog = preferences!.Snapshot!;
         var plan = completePlan!;
         var services = projectFolderServices!;
-        var findings = preview.PermanentFindings;
+        var findings = preview.Findings;
         const CleanupAction action = CleanupAction.PermanentDelete;
         const string pending = "Pendiente. No se inició la eliminación.";
         const string revoked = "Solicitud revocada o no validada. No se inició la eliminación.";
@@ -219,10 +311,8 @@ internal sealed partial class InspectionViewModel
 
         void Publish(string? summary = null)
         {
-            projectFolderActionReport = string.Join("\n\n", findings.Select((finding, i) => $"{finding.FullPath}\n{statuses[i]}"))
-                + (summary is null ? "" : $"\n\n{summary}");
-            OnPropertyChanged(nameof(ProjectFolderActionReport));
-            OnPropertyChanged(nameof(HasProjectFolderPanel));
+            PublishProjectFolderReport(string.Join("\n\n", findings.Select((finding, i) => $"{finding.FullPath}\n{statuses[i]}"))
+                + (summary is null ? "" : $"\n\n{summary}"));
         }
 
         async Task<ProjectFolderPermanentResult> DeleteReviewedRootAsync(ValidatedProjectFolderRequest approved)
@@ -281,6 +371,13 @@ internal sealed partial class InspectionViewModel
             return $"{status} Entradas eliminadas y confirmadas: {result.ConfirmedRemoved:N0}." +
                 (reason is null ? "" : $" {reason}.") + " Vuelva a analizar para ver el estado actual.";
         }
+    }
+
+    private void PublishProjectFolderReport(string report)
+    {
+        projectFolderActionReport = report;
+        OnPropertyChanged(nameof(ProjectFolderActionReport));
+        OnPropertyChanged(nameof(HasProjectFolderPanel));
     }
 
     private void NotifyProjectFolderRun()
