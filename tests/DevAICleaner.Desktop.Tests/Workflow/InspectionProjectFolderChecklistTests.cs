@@ -386,26 +386,18 @@ public sealed class InspectionProjectFolderChecklistTests
             var review = model.ReviewMarkedProjectFoldersCommand;
             var permanent = model.ReviewProjectFolderPermanentCommand;
             var cancel = model.CancelScanCommand;
-            InspectionProjectFolderPreview? oldPreview = null;
-            var oldActionable = false;
-            InspectionProjectFolderPreview? previewAtPublication = null;
+            InspectionProjectFolderPreview? superseded = null;
+            var sawPending = false;
             var markedAtPublication = false;
             var didCancel = false;
-            Task? staleRequest = null;
-            review.CanExecuteChanged += ReviewDotnetOnce;
+            List<Task> refusedRequests = [];
             model.PropertyChanged += ObserveNpmPublication;
             try { await model.AnalyzeCommand.ExecuteAsync(null); }
-            finally
-            {
-                review.CanExecuteChanged -= ReviewDotnetOnce;
-                model.PropertyChanged -= ObserveNpmPublication;
-            }
+            finally { model.PropertyChanged -= ObserveNpmPublication; }
 
-            Assert.Equal(obj, Assert.IsType<InspectionProjectFolderPreview>(oldPreview).PathsText);
-            Assert.True(oldActionable);
+            Assert.True(sawPending);
             Assert.True(markedAtPublication);
-            Assert.Null(previewAtPublication);
-            await Assert.IsAssignableFrom<Task>(staleRequest);
+            await Task.WhenAll(refusedRequests);
             AssertNoAction();
             Assert.False(model.IsScanning);
             Assert.False(cancel.CanExecute(null));
@@ -447,11 +439,12 @@ public sealed class InspectionProjectFolderChecklistTests
                 Review(npm.Modules);
                 await RefuseDirect();
                 Toggle(dotnet);
+                Toggle(npmBox);
+                Review(obj);
+                superseded = Assert.IsType<InspectionProjectFolderPreview>(model.ProjectFolderPreview);
+                Assert.True(permanentButton.IsEnabled);
                 if (scenario == "retire")
                 {
-                    Toggle(npmBox);
-                    Review(obj);
-                    Assert.True(permanentButton.IsEnabled);
                     view.DataContext = null;
                     Assert.Null(model.ProjectFolderPreview);
                     await RefuseDirect();
@@ -461,9 +454,6 @@ public sealed class InspectionProjectFolderChecklistTests
                 }
                 else
                 {
-                    Toggle(npmBox);
-                    Review(obj);
-                    Assert.True(permanentButton.IsEnabled);
                     Toggle(npmBox);
                     Assert.Null(model.ProjectFolderPreview);
                     await RefuseDirect();
@@ -476,7 +466,7 @@ public sealed class InspectionProjectFolderChecklistTests
             // Cancel/retire affects npm only. The settled .NET result can be reviewed
             // again, but the prior selection cannot authorize or even present an action.
             Review(obj);
-            Assert.NotSame(oldPreview, model.ProjectFolderPreview);
+            if (superseded is not null) Assert.NotSame(superseded, model.ProjectFolderPreview);
             Assert.True(permanentButton.IsEnabled);
             await permanent.ExecuteAsync(null);
             Assert.Equal(0, handoffs);
@@ -486,27 +476,25 @@ public sealed class InspectionProjectFolderChecklistTests
                 $"Presented: {string.Join(", ", presented)}; report: {model.ProjectFolderActionReport}");
             Assert.StartsWith(obj + "\nNo se confirmó la eliminación", model.ProjectFolderActionReport);
 
-            void ReviewDotnetOnce(object? sender, EventArgs args)
-            {
-                if (!review.CanExecute(null) || !model.ProjectFolderGroups.SelectMany(group => group.Folders)
-                        .Select(row => row.FullPath).SequenceEqual([obj]))
-                    return;
-                review.CanExecuteChanged -= ReviewDotnetOnce; // Review notifies this command again.
-                review.Execute(null);
-                oldPreview = model.ProjectFolderPreview;
-                oldActionable = permanent.CanExecute(null);
-            }
-
             void ObserveNpmPublication(object? sender, PropertyChangedEventArgs args)
             {
-                if (args.PropertyName != nameof(model.ProjectFolderGroups) ||
-                    model.ProjectFolderGroups.SelectMany(group => group.Folders)
-                        .SingleOrDefault(row => row.FullPath == npm.Modules) is not { } npmRow)
-                    return;
+                if (args.PropertyName != nameof(model.ProjectFolderGroups)) return;
+                var rows = model.ProjectFolderGroups.SelectMany(group => group.Folders).ToArray();
+                if (rows.Length == 1 && rows[0].FullPath == obj)
+                {
+                    sawPending = true;
+                    Assert.False(review.CanExecute(null));
+                    Assert.False(permanent.CanExecute(null));
+                    review.Execute(null);
+                    Assert.Null(model.ProjectFolderPreview);
+                    refusedRequests.Add(permanent.ExecuteAsync(null));
+                }
+                if (rows.SingleOrDefault(row => row.FullPath == npm.Modules) is not { } npmRow) return;
                 model.PropertyChanged -= ObserveNpmPublication;
                 markedAtPublication = npmRow.IsChecked;
-                previewAtPublication = model.ProjectFolderPreview;
-                staleRequest = permanent.ExecuteAsync(null);
+                Assert.Null(model.ProjectFolderPreview);
+                Assert.False(permanent.CanExecute(null));
+                refusedRequests.Add(permanent.ExecuteAsync(null));
                 if (scenario == "cancel" && cancel.CanExecute(null))
                 {
                     didCancel = true;
