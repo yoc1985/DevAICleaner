@@ -12,7 +12,7 @@
             <Button x:Name="CancelButton" Content="Cancelar" IsCancel="True" IsDefault="False"
                     MinHeight="44" Padding="12,4" Margin="0,0,8,0"
                     AutomationProperties.AutomationId="ProjectFolderCancel" />
-            <Button Content="Eliminar permanentemente" IsDefault="False" Click="Confirm_Click"
+            <Button x:Name="ConfirmButton" Content="Eliminar permanentemente" IsDefault="False" Click="Confirm_Click"
                     MinHeight="44" Padding="12,4" AutomationProperties.AutomationId="ProjectFolderConfirmPermanent" />
         </WrapPanel>
         <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">

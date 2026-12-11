@@ -36,7 +36,7 @@ internal sealed record InspectionProjectFolderGroup(string ParentPath, Immutable
 internal sealed record InspectionProjectFolderPreview(ImmutableArray<string> Paths, string Guidance)
 {
     public string PathsText => string.Join('\n', Paths);
-    internal ImmutableArray<DotnetCleanupFolderEvidence> PermanentFindings { get; init; } = [];
+    internal ImmutableArray<DotnetCleanupFolderEvidence> Findings { get; init; } = [];
 }
 
 internal sealed partial class InspectionViewModel
@@ -125,7 +125,7 @@ internal sealed partial class InspectionViewModel
         var guidance = Roots.Length > 1 && marked.Length > 1
             ? "No se pueden ejecutar acciones sobre varias carpetas con varias raíces de análisis. Analice un solo proyecto."
             : unavailable.Length != 0
-                ? "No se eliminará ninguna carpeta de esta selección. Desmarque las rutas no disponibles o superpuestas y vuelva a revisar:\n" +
+                ? "No se actuará sobre ninguna carpeta de esta selección. Desmarque las rutas no disponibles o superpuestas y vuelva a revisar:\n" +
                     string.Join('\n', unavailable.Select(row => row.FullPath)) + "\n"
                 : findings.IsEmpty
                     ? "La eliminación permanente no está disponible para esta selección."
@@ -133,8 +133,13 @@ internal sealed partial class InspectionViewModel
                         ? "Puede solicitar la revisión para eliminar esta carpeta completa de forma permanente."
                         : "Se verificarán todas las rutas antes de actuar. Cada carpeta requiere su propia confirmación. " +
                             "Si una no se confirma o no se completa, se detendrá la solicitud.";
+        var recycleGuidance = projectFolderServices?.Review.CanRecycle != true || findings.IsEmpty
+            ? "Mover a la Papelera no está disponible para esta selección."
+            : findings.Length == 1
+                ? "También puede solicitar una revisión para mover esta carpeta completa a la Papelera."
+                : "Para mover a la Papelera, deje marcada una sola carpeta y vuelva a revisar.";
         projectFolderPreview = new([.. marked.Select(row => row.FullPath)],
-            guidance + " Mover carpetas a la papelera no está disponible.") { PermanentFindings = findings };
+            guidance + "\n" + recycleGuidance) { Findings = findings };
         OnPropertyChanged(nameof(ProjectFolderPreview));
         NotifyProjectFolderCommands();
     }
@@ -174,6 +179,12 @@ internal sealed partial class InspectionViewModel
     private void NotifyProjectFolderCommands()
     {
         ReviewMarkedProjectFoldersCommand.NotifyCanExecuteChanged();
+        NotifyProjectFolderActionCommands();
+    }
+
+    private void NotifyProjectFolderActionCommands()
+    {
         ReviewProjectFolderPermanentCommand.NotifyCanExecuteChanged();
+        ReviewProjectFolderRecycleCommand.NotifyCanExecuteChanged();
     }
 }

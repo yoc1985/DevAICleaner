@@ -260,6 +260,8 @@
                         <WrapPanel Margin="0,6,0,0">
                             <Button Content="Revisar carpetas _marcadas" Command="{Binding ReviewMarkedProjectFoldersCommand}"
                                     IsDefault="False" AutomationProperties.AutomationId="InspectionReviewMarkedProjectFolders" />
+                            <Button Content="Revisar traslado a la Papelera…" Command="{Binding ReviewProjectFolderRecycleCommand}"
+                                    IsDefault="False" AutomationProperties.AutomationId="InspectionReviewProjectFolderRecycle" />
                             <Button Content="Revisar eliminación permanente…" Command="{Binding ReviewProjectFolderPermanentCommand}"
                                     IsDefault="False" AutomationProperties.AutomationId="InspectionReviewProjectFolderPermanent" />
                             <Button Content="Detener solicitud" Command="{Binding StopProjectFolderCommand}"

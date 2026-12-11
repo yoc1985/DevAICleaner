@@ -102,9 +102,10 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
         StopCleanupCommand = new(StopCleanup, () => CanStopCleanup);
         ReviewMarkedProjectFoldersCommand = new(ReviewMarkedProjectFolders, CanReviewMarkedProjectFolders);
         ReviewProjectFolderPermanentCommand = new(ReviewProjectFolderPermanentAsync, CanReviewProjectFolderPermanent);
+        ReviewProjectFolderRecycleCommand = new(ReviewProjectFolderRecycleAsync, CanReviewProjectFolderRecycle);
         StopProjectFolderCommand = new(RevokeProjectFolderAction, () => IsProjectFolderActionRunning);
         AnalyzeCommand.CanExecuteChanged += (_, _) => NotifyProjectFolderCommands();
-        OpenFolderCommand.CanExecuteChanged += (_, _) => ReviewProjectFolderPermanentCommand.NotifyCanExecuteChanged();
+        OpenFolderCommand.CanExecuteChanged += (_, _) => NotifyProjectFolderActionCommands();
     }
 
     private bool CanStartPreparing() => ActiveProjectFolder is null && cleanupRun is null && CanPrepareScope();

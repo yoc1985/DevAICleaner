@@ -1,4 +1,6 @@
+using System.Collections.Immutable;
 using DevAICleaner.Desktop.Cleanup;
+using DevAICleaner.Windows.Recycle;
 using DevAICleaner.Windows.RuleEditing;
 using DevAICleaner.Windows.Scanning;
 
@@ -8,7 +10,8 @@ namespace DevAICleaner.Desktop.Workflow;
 internal sealed record ProjectFolderReviewSelection(ManualScanPlan Plan, DotnetCleanupFolderEvidence Finding,
     CancellationToken Lifetime, CatalogSnapshot? Preferences = null, ProjectFolderSnapshot? Comparison = null);
 
-internal sealed record ProjectFolderConfirmation(string FullPath, string ActionText, string WholeFolderText, string GitNotice);
+internal sealed record ProjectFolderConfirmation(string FullPath, string ActionText, string WholeFolderText, string GitNotice,
+    CleanupAction Action);
 
 // Compared state only. It retains no handles and cannot replace a final checked native handoff.
 internal sealed record ValidatedProjectFolderRequest(CleanupAction Action, ManualScanPlan Plan, ProjectFolderSnapshot Snapshot,
@@ -19,6 +22,8 @@ internal sealed class InspectionProjectFolderCleanup
     private static readonly TimeSpan ReviewLifetime = TimeSpan.FromMinutes(2);
     private readonly object gate = new();
     private readonly Func<ManualScanPlan, DotnetCleanupFolderEvidence, CancellationToken, Task<ProjectFolderSnapshot?>> observe;
+    private readonly WindowsScanner? scanner;
+    private readonly Func<ProjectFolderRecycleTarget, Func<bool>, CancellationToken, Task<RecycleResult>>? testRecycleTransport;
     private readonly TimeProvider clock;
     private Offer? pending;
     private bool busy;
@@ -27,11 +32,36 @@ internal sealed class InspectionProjectFolderCleanup
     private sealed record Offer(ProjectFolderReviewSelection Selection, CleanupAction Action,
         ProjectFolderConfirmation Presentation, ProjectFolderSnapshot Snapshot, CancellationToken RequestToken, long Started);
 
-    internal InspectionProjectFolderCleanup(WindowsScanner scanner) : this(scanner.ObserveProjectFolderAsync, TimeProvider.System) { }
+    internal InspectionProjectFolderCleanup(WindowsScanner scanner,
+        Func<ProjectFolderRecycleTarget, Func<bool>, CancellationToken, Task<RecycleResult>>? testRecycleTransport = null)
+        : this(scanner.ObserveProjectFolderAsync, TimeProvider.System) =>
+        (this.scanner, this.testRecycleTransport) = (scanner, testRecycleTransport);
 
     internal InspectionProjectFolderCleanup(
         Func<ManualScanPlan, DotnetCleanupFolderEvidence, CancellationToken, Task<ProjectFolderSnapshot?>> observe,
         TimeProvider clock) => (this.observe, this.clock) = (observe, clock);
+
+    // The existing Desktop folder composition supplies the scanner that owns
+    // the plan. A read-only observation delegate cannot provide this authority.
+    internal bool CanRecycle => scanner is not null;
+
+    internal Task<ProjectFolderRecycleReview?> PrepareRecycleAsync(ManualScanPlan plan,
+        ImmutableArray<DotnetCleanupFolderEvidence> marked, CancellationToken token) =>
+        scanner?.PrepareProjectFolderRecycleAsync(plan, marked, token) ?? Task.FromResult<ProjectFolderRecycleReview?>(null);
+
+    // The scanner retains and consumes its own action-specific offer. The live owner
+    // presents exactly that offer; a Desktop permanent review cannot authorize it.
+    internal Task<ProjectFolderRecycleResult> ConfirmRecycleAsync(ProjectFolderRecycleReview review, string path,
+        Func<ProjectFolderConfirmation, bool> present)
+    {
+        if (scanner is null || review.FullPath != path)
+            return Task.FromResult(new ProjectFolderRecycleResult(ProjectFolderRecycleStatus.NotHandedOff));
+        return testRecycleTransport is null ? scanner.RecycleProjectFolderAsync(review, Confirm)
+            : scanner.RecycleProjectFolderAsync(review, Confirm, testRecycleTransport);
+
+        bool Confirm(ProjectFolderRecycleReview current) => ReferenceEquals(current, review) && current.FullPath == path &&
+            present(new(current.FullPath, current.ActionText, current.WholeFolderText, current.GitNotice, CleanupAction.Recycle));
+    }
 
     internal async Task<ProjectFolderConfirmation?> PrepareAsync(ProjectFolderReviewSelection selection, CleanupAction action,
         CancellationToken token = default) =>
@@ -76,7 +106,7 @@ internal sealed class InspectionProjectFolderCleanup
                     action == CleanupAction.Recycle ? "Se moverá la carpeta completa, incluidos todos sus archivos y subcarpetas."
                         : "Se eliminará la carpeta completa, incluidos todos sus archivos y subcarpetas. No se puede deshacer.",
                     "Se comprueban el índice y HEAD del repositorio local identificado. No se puede descartar que un " +
-                    "repositorio externo sin indicios locales incluya archivos de esta carpeta.");
+                    "repositorio externo sin indicios locales incluya archivos de esta carpeta.", action);
                 var offer = new Offer(selection, action, presentation, snapshot, token, started);
                 if (keepOffer)
                     pending = offer;

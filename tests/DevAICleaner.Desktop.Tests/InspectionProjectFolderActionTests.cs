@@ -2,13 +2,18 @@ using System.Collections.Immutable;
 using System.IO;
 using System.Windows;
 using System.Windows.Automation;
+using System.Windows.Automation.Peers;
+using System.Windows.Automation.Provider;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Media;
 using System.Windows.Threading;
 using CommunityToolkit.Mvvm.Input;
 using DevAICleaner.Core;
+using DevAICleaner.Desktop.Cleanup;
 using DevAICleaner.Desktop.RuleEditor;
 using DevAICleaner.Desktop.Workflow;
+using DevAICleaner.Windows.Recycle;
 using DevAICleaner.Windows.RuleEditing;
 using DevAICleaner.Windows.Scanning;
 
@@ -24,13 +29,236 @@ public sealed class InspectionProjectFolderActionTests
         var checklist = Find<ItemsControl>(view, "InspectionProjectFolderChecklist");
         var marks = Find<Button>(view, "InspectionReviewMarkedProjectFolders");
         var review = Find<Button>(view, "InspectionReviewProjectFolderPermanent");
+        var recycle = Find<Button>(view, "InspectionReviewProjectFolderRecycle");
         await Dispatcher.Yield(DispatcherPriority.Background);
         Assert.Empty(checklist.Items);
         Assert.False(marks.IsDefault);
         Assert.False(marks.IsEnabled);
         Assert.False(review.IsDefault);
         Assert.False(review.IsEnabled);
+        Assert.False(recycle.IsDefault);
+        Assert.False(recycle.IsEnabled);
     });
+
+    [Theory]
+    [InlineData("obj", "declined", "No se confirmó el traslado a la Papelera", 0)]
+    [InlineData("obj", "recycled", "Carpeta movida a la Papelera", 1)]
+    [InlineData("bin", "recycled", "Carpeta movida a la Papelera", 1)]
+    [InlineData("obj", "locked", "Se verificó que la carpeta original está intacta", 0)]
+    [InlineData("obj", "marks-changed", "Solicitud revocada o no validada", 0)]
+    [InlineData("obj", "identity-changed", "Solicitud revocada o no validada", 0)]
+    [InlineData("obj", "preferences-changed", "Solicitud revocada o no validada", 0)]
+    [InlineData("obj", "cancelled-in-transport", "Se verificó que la carpeta original está intacta", 1)]
+    [InlineData("obj", "indeterminate", "Resultado indeterminado", 1)]
+    public Task FolderRecycleReviewRequiresOneExactMarkAndReportsTheOwnedDialogOutcome(
+        string kind, string scenario, string expected, int expectedDispatches) => OnSta(async () =>
+    {
+        var (root, project, temp, neighbor) = await InspectionProjectFolderCleanupTests.CreateMarkedProject();
+        var target = Path.Combine(project, kind);
+        var otherEligible = Path.Combine(project, kind == "bin" ? "obj" : "bin");
+        var settings = Path.Combine(root, "settings.json");
+        File.WriteAllText(settings, """{"schemaVersion":1,"disabledRuleIds":[],"protectedPaths":[]}""");
+        var store = new DetectionCatalogStore(root);
+        var preferences = new InspectionPreferences(() => store);
+        var catalog = Assert.IsType<CatalogSnapshot>(store.Open().Snapshot);
+        preferences.Update(new(RuleEditorChange.Refreshed, CatalogStatus.Ready, null, catalog));
+        var scanner = WindowsScanner.CreateIsolatedPermanentScanner(
+            new ScanProtectionContext(temp, [], settings), TimeProvider.System);
+        var permanentCalls = 0;
+        var dispatches = 0;
+        var admissions = 0;
+        InspectionViewModel model = null!;
+        Exception? transportFailure = null;
+        var relocated = Path.Combine(root, "original-obj");
+        var owner = new Window { Width = 880, Height = 690, ShowInTaskbar = false, ShowActivated = false };
+        using var view = new InspectionView(scanner, null, null, null, projectFolders: new(
+            scanner.InspectDotnetCleanupFoldersAsync, new InspectionProjectFolderCleanup(scanner, Transport),
+            (_, _, _, _, _) => { permanentCalls++; throw new InvalidOperationException("Not a permanent request."); }));
+        owner.Content = view;
+        try
+        {
+            owner.Show();
+            await Dispatcher.Yield(DispatcherPriority.Loaded);
+            model = Assert.IsType<InspectionViewModel>(view.DataContext);
+            model.BindPreferences(preferences);
+            preferences.Changed += model.OnPreferencesChanged;
+            Assert.True(model.AddRoots([project]));
+            await model.PrepareScopeCommand.ExecuteAsync(null);
+            await model.AnalyzeCommand.ExecuteAsync(null);
+            owner.UpdateLayout();
+
+            var checklist = Find<ItemsControl>(view, "InspectionProjectFolderChecklist");
+            var marks = Find<Button>(view, "InspectionReviewMarkedProjectFolders");
+            var recycle = Find<Button>(view, "InspectionReviewProjectFolderRecycle");
+            var permanent = Find<Button>(view, "InspectionReviewProjectFolderPermanent");
+            var paths = Find<TextBox>(view, "InspectionMarkedProjectFolderPaths");
+            var guidance = Find<TextBlock>(view, "InspectionMarkedProjectFolderAvailability");
+            var recycleCommand = Assert.IsType<AsyncRelayCommand>(recycle.Command);
+            var checkedTarget = Box(target);
+            var uncheckedNeighbor = Box(neighbor);
+            var otherBox = Box(otherEligible);
+            Assert.True(checkedTarget.IsChecked);
+            Assert.True(uncheckedNeighbor.IsChecked);
+            Assert.True(otherBox.IsChecked);
+            Assert.False(recycle.IsEnabled);
+            Assert.Empty(paths.Text);
+
+            marks.Command.Execute(null);
+            Assert.Contains(neighbor, paths.Text);
+            Assert.False(recycle.IsEnabled);
+            Assert.False(permanent.IsEnabled);
+            Assert.Contains(neighbor, guidance.Text);
+            await recycleCommand.ExecuteAsync(null);
+            Toggle(uncheckedNeighbor);
+            marks.Command.Execute(null);
+            Assert.False(recycle.IsEnabled);
+            Assert.True(permanent.IsEnabled);
+            Assert.Contains("una sola carpeta", guidance.Text);
+            Toggle(otherBox);
+            Assert.False(recycle.IsEnabled); // Changing a mark retires the exact preview.
+            Assert.Empty(paths.Text);
+            marks.Command.Execute(null);
+            Assert.Equal(target, paths.Text);
+            Assert.True(recycle.IsEnabled);
+            Assert.True(permanent.IsEnabled);
+            Assert.False(recycle.IsDefault);
+
+            Assert.Empty(owner.OwnedWindows.Cast<Window>());
+            Assert.Equal(0, dispatches);
+            var before = SnapshotProject();
+            using var held = scenario == "locked" ? File.Open(Path.Combine(target, "project.assets.json"),
+                FileMode.Open, FileAccess.Read, FileShare.Read) : null;
+            Exception? dialogFailure = null;
+            ProjectFolderConfirmationDialog? seen = null;
+            var timeout = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
+            timeout.Tick += (_, _) =>
+            {
+                timeout.Stop();
+                dialogFailure = new TimeoutException("The owned Recycle dialog did not settle.");
+                model.StopProjectFolderCommand.Execute(null);
+                foreach (var dialog in owner.OwnedWindows.Cast<Window>().OfType<ProjectFolderConfirmationDialog>().ToArray())
+                    dialog.Close();
+            };
+            owner.Dispatcher.Hooks.OperationCompleted += RespondToOwnedDialog;
+            timeout.Start();
+            try { await recycleCommand.ExecuteAsync(null); }
+            finally
+            {
+                timeout.Stop();
+                owner.Dispatcher.Hooks.OperationCompleted -= RespondToOwnedDialog;
+            }
+            Assert.Null(dialogFailure);
+            Assert.Null(transportFailure);
+            Assert.NotNull(seen);
+            var report = Find<TextBox>(view, "InspectionProjectFolderOutcome").Text;
+            Assert.StartsWith(target + "\n", report);
+            Assert.Contains(expected, report);
+            if (scenario == "locked")
+                Assert.Contains("uso compartido", report);
+            Assert.DoesNotContain(neighbor, report);
+            Assert.DoesNotContain(otherEligible, report);
+            Assert.False(recycle.IsEnabled);
+            Assert.False(model.IsProjectFolderActionRunning);
+            await recycleCommand.ExecuteAsync(null); // The settled offer is not reusable.
+            Assert.Equal(expectedDispatches, dispatches);
+            Assert.Equal(scenario is "recycled" or "indeterminate" ? 1 : 0, admissions);
+            Assert.Equal(0, permanentCalls);
+            Assert.Equal(before, SnapshotProject());
+            if (scenario == "identity-changed")
+                Assert.Equal(before.Where(entry => entry.Path.StartsWith(target + Path.DirectorySeparatorChar, StringComparison.Ordinal))
+                    .Select(entry => (Path.Combine(relocated, Path.GetFileName(entry.Path)), entry.Base64)), Snapshot(relocated));
+
+            CheckBox Box(string path) => Assert.Single(VisualElements(checklist).OfType<CheckBox>(),
+                box => AutomationProperties.GetName(box) == path);
+
+            void RespondToOwnedDialog(object? sender, DispatcherHookEventArgs args)
+            {
+                if (seen is not null || owner.OwnedWindows.Cast<Window>().OfType<ProjectFolderConfirmationDialog>()
+                    .SingleOrDefault(window => window.IsLoaded && window.IsVisible) is not { } dialog)
+                    return;
+                seen = dialog;
+                try
+                {
+                    Assert.Same(owner, dialog.Owner);
+                    var exact = Find<TextBox>(dialog, "ProjectFolderConfirmationPath");
+                    var cancel = Find<Button>(dialog, "ProjectFolderCancel");
+                    var confirm = Find<Button>(dialog, "ProjectFolderConfirmRecycle");
+                    Assert.Equal(target, exact.Text);
+                    Assert.True(exact.IsReadOnly);
+                    Assert.Same(cancel, FocusManager.GetFocusedElement(dialog));
+                    Assert.False(confirm.IsDefault);
+                    Assert.Equal("Mover a la Papelera", confirm.Content);
+                    Assert.Contains(Descendants(dialog).OfType<TextBlock>(),
+                        text => text.Text.Contains("después de la última comprobación", StringComparison.Ordinal));
+                    Assert.DoesNotContain(Descendants(dialog).OfType<Button>(), button =>
+                        AutomationProperties.GetAutomationId(button) == "ProjectFolderConfirmPermanent");
+                    Assert.Equal(before, SnapshotProject());
+                    Assert.Equal(0, dispatches);
+                    if (scenario == "declined")
+                        return;
+                    if (scenario == "marks-changed")
+                        Assert.IsType<InspectionProjectFolderRow>(checkedTarget.DataContext).IsChecked = false;
+                    if (scenario == "preferences-changed")
+                        preferences.Update(new(RuleEditorChange.Refreshed, CatalogStatus.Ready, null, catalog));
+                    if (scenario == "identity-changed")
+                    {
+                        Directory.Move(target, relocated);
+                        Directory.CreateDirectory(target);
+                        foreach (var file in Directory.EnumerateFiles(relocated))
+                            File.Copy(file, Path.Combine(target, Path.GetFileName(file)));
+                    }
+                    confirm.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                }
+                catch (Exception error) { dialogFailure = error; }
+                finally { if (dialog.IsVisible) dialog.Close(); }
+            }
+        }
+        finally { owner.Close(); }
+
+        async Task<RecycleResult> Transport(ProjectFolderRecycleTarget request, Func<bool> approve, CancellationToken token)
+        {
+            dispatches++;
+            try
+            {
+                Assert.Equal(target, request.Path);
+                Assert.False(token.IsCancellationRequested);
+                if (scenario == "cancelled-in-transport")
+                {
+                    await owner.Dispatcher.InvokeAsync(() => model.StopProjectFolderCommand.Execute(null));
+                    Assert.True(token.IsCancellationRequested);
+                    Assert.False(approve());
+                    return new(RecycleStatus.Cancelled, "Synthetic cancellation");
+                }
+                Assert.Contains(scenario, new[] { "recycled", "indeterminate" });
+                Assert.True(approve()); // Exercise live scanner validation; no real Shell call in these tests.
+                admissions++;
+                Assert.False(approve()); // The live handoff cannot be used twice.
+                return new(scenario == "recycled" ? RecycleStatus.Recycled : RecycleStatus.Uncertain, "Synthetic result");
+            }
+            catch (Exception error)
+            {
+                transportFailure = error;
+                throw;
+            }
+        }
+
+        (string Path, string Base64)[] SnapshotProject() => Snapshot(project);
+
+        static (string Path, string Base64)[] Snapshot(string directory) =>
+            Directory.EnumerateFiles(directory, "*", SearchOption.AllDirectories)
+                .Order(StringComparer.Ordinal).Select(path => (path, Convert.ToBase64String(File.ReadAllBytes(path)))).ToArray();
+    });
+
+    private static void Toggle(CheckBox box)
+    {
+        var peer = Assert.IsType<CheckBoxAutomationPeer>(UIElementAutomationPeer.CreatePeerForElement(box));
+        Assert.IsAssignableFrom<IToggleProvider>(peer.GetPattern(PatternInterface.Toggle)).Toggle();
+    }
+
+    private static IEnumerable<DependencyObject> VisualElements(DependencyObject root) =>
+        Enumerable.Range(0, VisualTreeHelper.GetChildrenCount(root))
+            .Select(index => VisualTreeHelper.GetChild(root, index))
+            .SelectMany(child => VisualElements(child).Prepend(child));
 
     [Theory]
     [InlineData("complete")]
@@ -617,7 +845,7 @@ public sealed class InspectionProjectFolderActionTests
     {
         var path = @"D:\Synthetic\" + new string('a', 200) + @"\obj";
         var dialog = new ProjectFolderConfirmationDialog(new(path, "Eliminar permanentemente",
-            "Carpeta completa. No se puede deshacer.", "Repositorio externo."));
+            "Carpeta completa. No se puede deshacer.", "Repositorio externo.", CleanupAction.PermanentDelete));
         try
         {
             await Dispatcher.Yield(DispatcherPriority.Background);
