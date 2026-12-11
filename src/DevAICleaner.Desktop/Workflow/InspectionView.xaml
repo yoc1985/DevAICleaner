@@ -222,7 +222,7 @@
                     </Expander>
                 </StackPanel>
 
-                <GroupBox Header="Carpetas detectadas de proyectos .NET" Margin="0,6,0,4"
+                <GroupBox Header="Carpetas detectadas de proyectos" Margin="0,6,0,4"
                           Visibility="{Binding HasProjectFolderPanel, Converter={StaticResource BooleanToVisibility}, FallbackValue=Collapsed}"
                           AutomationProperties.AutomationId="InspectionProjectFolders">
                     <StackPanel Margin="6">
@@ -230,7 +230,7 @@
                                    Text="Desmarque las carpetas que no quiera revisar. Marcar no autoriza ninguna acción. Las carpetas completas incluyen sus subcarpetas." />
                         <ItemsControl ItemsSource="{Binding ProjectFolderGroups}" Margin="0,4,0,0"
                                       AutomationProperties.AutomationId="InspectionProjectFolderChecklist"
-                                      AutomationProperties.Name="Carpetas .NET agrupadas por ruta contenedora">
+                                      AutomationProperties.Name="Carpetas detectadas agrupadas por ruta contenedora">
                             <ItemsControl.ItemTemplate>
                                 <DataTemplate>
                                     <StackPanel Margin="0,0,0,4">
@@ -239,11 +239,17 @@
                                         <ItemsControl ItemsSource="{Binding Folders}" Margin="10,0,0,0">
                                             <ItemsControl.ItemTemplate>
                                                 <DataTemplate>
-                                                    <CheckBox IsChecked="{Binding IsChecked, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
-                                                              FocusVisualStyle="{StaticResource KeyboardFocus}"
-                                                              AutomationProperties.Name="{Binding FullPath}">
-                                                        <TextBlock Text="{Binding FullPath}" TextWrapping="Wrap" />
-                                                    </CheckBox>
+                                                     <StackPanel>
+                                                         <CheckBox IsChecked="{Binding IsChecked, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                                                   FocusVisualStyle="{StaticResource KeyboardFocus}"
+                                                                   AutomationProperties.Name="{Binding FullPath}"
+                                                                   AutomationProperties.HelpText="{Binding InspectionNotice}">
+                                                             <TextBlock Text="{Binding FullPath}" TextWrapping="Wrap" />
+                                                         </CheckBox>
+                                                         <TextBlock Text="{Binding InspectionNotice}" TextWrapping="Wrap" Margin="18,0,0,2"
+                                                                    Visibility="{Binding IsNpm, Converter={StaticResource BooleanToVisibility}}"
+                                                                    AutomationProperties.AutomationId="InspectionNpmFolderNotice" />
+                                                     </StackPanel>
                                                 </DataTemplate>
                                             </ItemsControl.ItemTemplate>
                                         </ItemsControl>
@@ -283,26 +289,6 @@
                                  IsReadOnly="True" MaxHeight="110" VerticalScrollBarVisibility="Auto"
                                  AutomationProperties.Name="Rutas exactas y resultados de las carpetas"
                                  AutomationProperties.AutomationId="InspectionProjectFolderOutcome" />
-                    </StackPanel>
-                </GroupBox>
-
-                <GroupBox Header="Dependencias npm del proyecto" Margin="0,6,0,4"
-                          AutomationProperties.AutomationId="InspectionNpmProject">
-                    <GroupBox.Style>
-                        <Style TargetType="GroupBox">
-                            <Style.Triggers>
-                                <DataTrigger Binding="{Binding NpmProjectPath, FallbackValue={x:Null}}" Value="{x:Null}">
-                                    <Setter Property="Visibility" Value="Collapsed" />
-                                </DataTrigger>
-                            </Style.Triggers>
-                        </Style>
-                    </GroupBox.Style>
-                    <StackPanel Margin="6">
-                        <TextBlock TextWrapping="Wrap" Text="Solo lectura. Se comprobó la estructura de npm durante el análisis. Este resultado no autoriza la limpieza." />
-                        <TextBox Text="{Binding NpmProjectPath, Mode=OneWay, TargetNullValue=''}" IsReadOnly="True"
-                                 TextWrapping="Wrap" MaxHeight="110" VerticalScrollBarVisibility="Auto"
-                                 AutomationProperties.Name="Ruta observada de node_modules"
-                                 AutomationProperties.AutomationId="InspectionNpmProjectPath" />
                     </StackPanel>
                 </GroupBox>
 

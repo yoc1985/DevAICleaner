@@ -454,7 +454,7 @@ public sealed class InspectionDiagnosticsTests
     [InlineData("partial")]
     [InlineData("cancel")]
     [InlineData("detach")]
-    public Task NpmProjectPathIsReadOnlyAndBoundToTheCurrentInspection(string scenario) => OnSta(async () =>
+    public Task NpmProjectChecklistIsBoundToTheCurrentInspection(string scenario) => OnSta(async () =>
     {
         using var fixture = new Fixture();
         using var npm = new NpmFixture(fixture.Temp, scenario == "edited");
@@ -467,9 +467,10 @@ public sealed class InspectionDiagnosticsTests
         {
             window.Show();
             var model = Assert.IsType<InspectionViewModel>(view.DataContext);
-            var panel = Find<GroupBox>(view, "InspectionNpmProject");
-            var path = Find<TextBox>(panel, "InspectionNpmProjectPath");
-            Assert.Equal(Visibility.Collapsed, panel.Visibility);
+            var panel = Find<GroupBox>(view, "InspectionProjectFolders");
+            var checklist = Find<ItemsControl>(panel, "InspectionProjectFolderChecklist");
+            var permanent = Find<Button>(panel, "InspectionReviewProjectFolderPermanent");
+            Assert.Empty(checklist.Items);
             bool retiredDuringPublication = false;
             model.PropertyChanged += (_, change) =>
             {
@@ -487,13 +488,31 @@ public sealed class InspectionDiagnosticsTests
             await PrepareProjectFolder(model, fixture, scenario == "partial");
             await model.AnalyzeCommand.ExecuteAsync(null);
             await Dispatcher.CurrentDispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
+            view.UpdateLayout();
 
-            Assert.Equal(scenario == "matched" ? Visibility.Visible : Visibility.Collapsed, panel.Visibility);
-            Assert.Equal(scenario == "matched" ? npm.Modules : "", path.Text);
-            Assert.True(path.IsReadOnly);
-            Assert.Empty(Descendants(panel).OfType<Button>());
+            if (scenario == "matched")
+            {
+                Assert.True(panel.IsVisible);
+                var labels = VisualDescendants(checklist).OfType<TextBlock>().ToArray();
+                Assert.Equal(fixture.Temp, Assert.Single(labels,
+                    item => AutomationProperties.GetAutomationId(item) == "InspectionProjectFolderParent").Text);
+                var box = Assert.Single(VisualDescendants(checklist).OfType<CheckBox>());
+                Assert.Equal(npm.Modules, AutomationProperties.GetName(box));
+                Assert.Equal(npm.Modules, Assert.IsType<TextBlock>(box.Content).Text);
+                Assert.True(box.IsChecked);
+                var notice = Assert.Single(labels,
+                    item => AutomationProperties.GetAutomationId(item) == "InspectionNpmFolderNotice");
+                Assert.True(notice.IsVisible);
+                Assert.Contains("Solo inspección", notice.Text);
+            }
+            else
+            {
+                Assert.Empty(checklist.Items);
+                Assert.Empty(model.ProjectFolderGroups);
+            }
+            Assert.False(permanent.IsEnabled);
+            Assert.False(model.SimulateCommand.CanExecute(null));
             Assert.Empty(model.ActionRows);
-            Assert.Empty(model.ProjectFolderGroups);
             Assert.Equal(scenario is "cancel" or "detach", retiredDuringPublication);
             Assert.Equal(before, npm.ReadFiles());
 
@@ -501,7 +520,8 @@ public sealed class InspectionDiagnosticsTests
             {
                 model.OnPreferencesChanged();
                 Assert.Equal(Visibility.Collapsed, panel.Visibility);
-                Assert.Empty(path.Text);
+                Assert.Empty(checklist.Items);
+                Assert.Null(model.NpmProjectPath);
             }
         }
         finally { window.Close(); }
@@ -646,7 +666,7 @@ public sealed class InspectionDiagnosticsTests
         finally { host.Close(); }
     });
 
-    private sealed class NpmFixture : IDisposable
+    internal sealed class NpmFixture : IDisposable
     {
         // Same immutable npm tarball and lock shape exercised by the Scan fixture.
         private const string Packed = "H4sIAAAAAAAC/+3TSwrCMBCA4VkL3iHMWuNEkwi9hicIbahVm4Q2Pop4d0GlG12WgiXfZmB2A/MHkx9NaVfhPfmh9Q4GRkRaSvZr/6KIwUZpEkJrkgxICCUFA4IRnNtoGiAa4EgiYv38E3d0praYYVGqpb86W+ACL7ZpK+8wQ8GJEz7mM0gmKfT9dydvCh5vEcbuf7396l+q1P8odp2LexurnLlQs88XpNyTJEkm7wlLSravAAwAAA==";
