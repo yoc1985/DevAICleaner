@@ -1,5 +1,7 @@
 using System.Collections.Immutable;
+using DevAICleaner.Core;
 using DevAICleaner.Windows.Recycle;
+using DevAICleaner.Windows.RuleEditing;
 
 namespace DevAICleaner.Windows.Scanning;
 
@@ -16,7 +18,8 @@ internal sealed class ProjectFolderRecycleReview(string fullPath)
 
 internal enum ProjectFolderRecycleStatus { NotHandedOff, RefusedOriginalVerified, Indeterminate, Recycled }
 
-internal readonly record struct ProjectFolderRecycleResult(ProjectFolderRecycleStatus Status, string? ShellDetail = null);
+internal readonly record struct ProjectFolderRecycleResult(ProjectFolderRecycleStatus Status, string? ShellDetail = null,
+    string? PreflightDetail = null);
 
 public sealed partial class WindowsScanner
 {
@@ -111,7 +114,12 @@ public sealed partial class WindowsScanner
     {
         var budget = request.Plan.Request.Limits.MaxElapsed;
         var wait = new ScanWait(budget, request.Lifetime, null);
-        if (!ValidateLiveSnapshot())
+        var sharingViolation = false;
+        var exactOriginal = ValidateLiveSnapshot(ProbeDeleteSharing);
+        if (sharingViolation)
+            return new(exactOriginal ? ProjectFolderRecycleStatus.RefusedOriginalVerified : ProjectFolderRecycleStatus.NotHandedOff,
+                PreflightDetail: "Windows rechazó la comprobación de uso compartido antes de enviar la carpeta a la Papelera.");
+        if (!exactOriginal)
             return new(ProjectFolderRecycleStatus.NotHandedOff);
 
         var invoked = 0;
@@ -143,19 +151,71 @@ public sealed partial class WindowsScanner
             }
         }
 
-        bool ValidateLiveSnapshot()
+        void ProbeDeleteSharing(WindowsNode project, ProjectFolderGitEvidence git, CatalogSnapshot? catalog, ScanOperation operation)
+        {
+            var entries = request.Snapshot.Tree.Entries;
+            if (git != request.Snapshot.Git || !SameCleanupRevision(request.Snapshot.Catalog, catalog))
+                throw new ScanIoException(SkipReason.SnapshotChanged);
+            // A successful directory probe is closed before pinning the directory with
+            // our ordinary read handle for the remaining parent-relative opens.
+            if (!operation.TryReserveDotnetFolderProbeEntries(entries.Length + entries.Count(entry => entry.Directory)))
+                throw new ScanIoException(SkipReason.EntryLimit);
+            sharingViolation = !HasProjectFolderDeleteSharing(project, ProjectFolderName(request.Snapshot.Tree.Kind)!,
+                entries, () => Checkpoint(wait));
+        }
+
+        bool ValidateLiveSnapshot(
+            Action<WindowsNode, ProjectFolderGitEvidence, CatalogSnapshot?, ScanOperation>? beforeManifestRead = null)
         {
             lock (ownerLock)
                 if (!IsLive(request))
                     return false;
-            if (!ReadMatches(wait))
+            if (!ReadMatches(wait, beforeManifestRead))
                 return false;
             lock (ownerLock)
                 return !wait.IsStopped() && IsLive(request);
         }
 
-        bool ReadMatches(ScanWait readWait) => request.Snapshot.Matches(ReadProjectFolderSnapshot(
-            request.Plan, request.Snapshot.Tree, readWait, requireRecycleRule: true)) && !readWait.IsStopped();
+        bool ReadMatches(ScanWait readWait,
+            Action<WindowsNode, ProjectFolderGitEvidence, CatalogSnapshot?, ScanOperation>? beforeManifestRead = null) =>
+            request.Snapshot.Matches(ReadProjectFolderSnapshot(request.Plan, request.Snapshot.Tree, readWait,
+                requireRecycleRule: true, beforeManifestRead: beforeManifestRead)) && !readWait.IsStopped();
+    }
+
+    // Only the reviewed entries, in parent-before-child order. Do not enumerate, probe
+    // prerequisites outside this tree, or keep any probe handle for the Shell to use.
+    private static bool HasProjectFolderDeleteSharing(WindowsNode project, string name,
+        ImmutableArray<DotnetCleanupEntry> entries, Action checkpoint)
+    {
+        var directories = new Dictionary<string, WindowsNode>(StringComparer.Ordinal);
+        var held = new Stack<WindowsNode>();
+        try
+        {
+            foreach (var entry in entries)
+            {
+                checkpoint();
+                var root = entry.RelativePath.Length == 0;
+                var parent = root ? project : directories[Path.GetDirectoryName(entry.RelativePath)!];
+                var component = root ? name : Path.GetFileName(entry.RelativePath);
+                if (!parent.ProbeProjectFolderDeleteSharing(component, entry))
+                    return false;
+                if (!entry.Directory)
+                    continue;
+
+                checkpoint();
+                var node = parent.Open(component, entry.Identity.FileId, exactName: true);
+                held.Push(node);
+                if (!node.Directory || node.Identity != entry.Identity || node.Initial != entry.Stamp)
+                    throw new ScanIoException(SkipReason.SnapshotChanged);
+                directories.Add(entry.RelativePath, node);
+            }
+            return true;
+        }
+        finally
+        {
+            foreach (var node in held)
+                node.Dispose();
+        }
     }
 
     // Called under ownerLock; the owner retires the captured lifetime on selection/scope changes.

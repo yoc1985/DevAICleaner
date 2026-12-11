@@ -24,7 +24,7 @@ internal readonly record struct FileStamp(long Created, long Written, long Chang
     internal DateTimeOffset LastWriteUtc => new(DateTime.FromFileTimeUtc(Written));
 }
 
-internal enum NodeAccess { Read, PermanentFile, ReviewedFolderFile, ReviewedFolderDirectory }
+internal enum NodeAccess { Read, PermanentFile, ReviewedFolderFile, ReviewedFolderDirectory, FolderDeleteSharingProbe }
 
 internal sealed class WindowsNode : IDisposable
 {
@@ -108,6 +108,23 @@ internal sealed class WindowsNode : IDisposable
     internal WindowsNode OpenForProjectFolderDisposition(string name, DotnetCleanupEntry entry) =>
         OpenChild(name, entry.Identity.FileId, exactName: true,
             entry.Directory ? NodeAccess.ReviewedFolderDirectory : NodeAccess.ReviewedFolderFile);
+
+    internal bool ProbeProjectFolderDeleteSharing(string name, DotnetCleanupEntry entry)
+    {
+        try
+        {
+            using var probe = OpenChild(name, entry.Identity.FileId, exactName: true, NodeAccess.FolderDeleteSharingProbe);
+            if (probe.Identity != entry.Identity || probe.Directory != entry.Directory || probe.Initial != entry.Stamp)
+                throw new ScanIoException(SkipReason.SnapshotChanged);
+            return true;
+        }
+        catch (Native.DeleteSharingViolation)
+        {
+            // A failed open has no handle with which to prove identity. The caller must
+            // recheck the complete original after this result.
+            return false;
+        }
+    }
 
     private WindowsNode OpenChild(string name, Guid? expectedId, bool exactName, NodeAccess access)
     {
@@ -316,6 +333,8 @@ internal sealed class WindowsNode : IDisposable
 
 internal static unsafe partial class Native
 {
+    internal sealed class DeleteSharingViolation : Exception;
+
     private const uint ReadAndSynchronize = 0x0010_0081; // data/list, attributes, synchronize
     private const uint AttributesAndSynchronize = 0x0010_0080;
     private const uint ShareReadOnly = 1;
@@ -403,16 +422,24 @@ internal static unsafe partial class Native
             };
             const uint FileOpen = 1, SynchronousIoNonalert = 0x20, CompleteIfOplocked = 0x100, OpenNoRecallNt = 0x0040_0000;
             const uint Delete = 0x0001_0000, NonDirectoryFile = 0x40;
+            const uint ShareReadWriteDelete = 7, StatusSharingViolation = 0xC0000043;
             var access = purpose switch
             {
-                NodeAccess.PermanentFile => Delete | AttributesAndSynchronize,
+                NodeAccess.PermanentFile or NodeAccess.FolderDeleteSharingProbe => Delete | AttributesAndSynchronize,
                 NodeAccess.ReviewedFolderFile or NodeAccess.ReviewedFolderDirectory => Delete | ReadAndSynchronize,
                 _ => metadataOnly ? AttributesAndSynchronize : ReadAndSynchronize
             };
-            // Share nothing on the target action handle; there is no delete-on-close intent.
+            // Action handles stay exclusive. A sharing probe offers all share modes
+            // and requests DELETE access only to test compatibility; no delete-on-close.
+            var share = purpose switch
+            {
+                NodeAccess.Read => ShareReadOnly,
+                NodeAccess.FolderDeleteSharingProbe => ShareReadWriteDelete,
+                _ => 0u
+            };
             var status = NtCreateFile(out var value, access,
                 &attributes, out _, 0,
-                0, purpose == NodeAccess.Read ? ShareReadOnly : 0u, FileOpen,
+                0, share, FileOpen,
                 SynchronousIoNonalert | OpenReparsePoint | OpenNoRecallNt | CompleteIfOplocked |
                 (purpose is NodeAccess.PermanentFile or NodeAccess.ReviewedFolderFile ? NonDirectoryFile : 0u), 0, 0);
             GC.KeepAlive(parent);
@@ -424,6 +451,8 @@ internal static unsafe partial class Native
             }
             if (status < 0)
             {
+                if (purpose == NodeAccess.FolderDeleteSharingProbe && unchecked((uint)status) == StatusSharingViolation)
+                    throw new DeleteSharingViolation();
                 if (unchecked((uint)status) == 0xC000050B) // STATUS_REPARSE_POINT_ENCOUNTERED
                     throw new ScanIoException(SkipReason.ReparsePoint);
                 if (unchecked((uint)status) == 0xC0000034) // STATUS_OBJECT_NAME_NOT_FOUND (single component)

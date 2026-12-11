@@ -56,9 +56,10 @@ public sealed partial class WindowsScanner
             && finding.FullPath == Path.Combine(anchor.Path.Value, relative.Replace('/', '\\')) ? prepared : null;
     }
 
-    // Both actions use this read-only proof; neither inherits the other's review or consent.
+    // Both actions use this nonmutating proof; neither inherits the other's review or consent.
     private ProjectFolderSnapshot? ReadProjectFolderSnapshot(PreparedManualScan prepared,
-        DotnetCleanupFolderEvidence finding, ScanWait wait, bool requireRecycleRule = false)
+        DotnetCleanupFolderEvidence finding, ScanWait wait, bool requireRecycleRule = false,
+        Action<WindowsNode, ProjectFolderGitEvidence, CatalogSnapshot?, ScanOperation>? beforeManifestRead = null)
     {
         var anchor = prepared.Roots[0].Target;
         var relative = ProjectFolderName(finding.Kind)!; // Already checked by ExactProjectFolderPlan.
@@ -78,8 +79,11 @@ public sealed partial class WindowsScanner
             if (git is null || git.Project != anchor.Identity || git.Candidate != target.Identity)
                 return null;
 
-            // Recheck Git and policy while the exact tree and payload handles are still open.
             var operation = RunDotnetFolderScan(prepared, wait);
+            // Probe before the manifest opens share-read handles on these objects, or
+            // our own handles would deny DELETE access.
+            beforeManifestRead?.Invoke(root.Leaf, git, catalog, operation);
+            // Recheck Git and policy while the exact tree and payload handles are still open.
             var tree = operation.ReadSelectedDotnetFolder(finding, (project, candidate) =>
             {
                 if (candidate.Identity != git.Candidate || ProjectFolderGitEvidence.Probe(project, relative, Check) != git)
