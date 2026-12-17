@@ -41,12 +41,26 @@ public sealed partial class WindowsScanner
             revision = ++folderRecycleRevision;
             pendingFolderRecycle = null;
         }
+        if (marked.IsDefaultOrEmpty || marked is not [var finding])
+            return null;
+        var request = await ReadRecycleRequestAsync(plan, finding, lifetime, clock.GetTimestamp(), revision)
+            .ConfigureAwait(false);
+        lock (ownerLock)
+        {
+            if (request is null || !IsLive(request))
+                return null;
+            pendingFolderRecycle = request;
+            return request.Review;
+        }
+    }
+
+    private async Task<PendingFolderRecycle?> ReadRecycleRequestAsync(ManualScanPlan plan,
+        DotnetCleanupFolderEvidence finding, CancellationToken lifetime, long started, long revision)
+    {
         if (context is not null && !isolatedPermanentFixture || !lifetime.CanBeCanceled || lifetime.IsCancellationRequested ||
-            marked.IsDefaultOrEmpty || marked is not [var finding] ||
             ExactProjectFolderPlan(plan, finding) is not { } prepared || !TryRecyclePath(finding.FullPath, out _))
             return null;
 
-        var started = clock.GetTimestamp();
         var wait = new ScanWait(prepared.Request.Limits.MaxElapsed, lifetime, null);
         var snapshot = await ReadAsync(wait, lifetime,
             () => ReadProjectFolderSnapshot(prepared, finding, wait, requireRecycleRule: true), _ => null).ConfigureAwait(false);
@@ -57,17 +71,91 @@ public sealed partial class WindowsScanner
         var review = new ProjectFolderRecycleReview(finding.FullPath);
         var target = new ProjectFolderRecycleTarget(review.FullPath, snapshot.Git.Candidate.VolumeId,
             entries.Where(entry => !entry.Directory).Sum(entry => entry.Stamp.Size));
-        lock (ownerLock)
-        {
-            if (revision != folderRecycleRevision || lifetime.IsCancellationRequested ||
-                clock.GetElapsedTime(started) >= ProjectFolderRecycleReviewLifetime)
-                return null;
-            pendingFolderRecycle = new(review, prepared, snapshot, target, lifetime, started, revision);
-            return review;
-        }
+        return new(review, prepared, snapshot, target, lifetime, started, revision);
     }
 
-    // Unrouted native entrypoint. A guest may present this exact Recycle review once;
+    // ExactProjectFolderPlan admits only direct bin and obj children of one selected project.
+    // Keep both snapshots private and the native slot held until the last receipt settles.
+    internal async Task<ProjectFolderRecycleResult?[]> RecycleProjectFolderPairAsync(ManualScanPlan plan,
+        ImmutableArray<DotnetCleanupFolderEvidence> marked, CancellationToken lifetime,
+        Func<ProjectFolderRecycleReview, ProjectFolderRecycleReview, Task<bool>> confirm,
+        Func<Task<bool>> stillCurrent,
+        Func<ProjectFolderRecycleTarget, Func<bool>, CancellationToken, Task<RecycleResult>>? testTransport)
+    {
+        var results = new ProjectFolderRecycleResult?[2];
+        if (marked.IsDefaultOrEmpty || marked is not [{ Kind: DotnetCleanupFolderKind.Bin }, { Kind: DotnetCleanupFolderKind.RestoreObj }] ||
+            Interlocked.CompareExchange(ref activeManualRecycle, 1, 0) != 0)
+            return results;
+
+        var index = 0;
+        var handingOff = false;
+        try
+        {
+            long revision;
+            lock (ownerLock)
+            {
+                revision = ++folderRecycleRevision;
+                pendingFolderRecycle = null;
+            }
+            var started = clock.GetTimestamp();
+            var requests = new PendingFolderRecycle[2];
+            for (index = 0; index < requests.Length; index++)
+            {
+                var request = await ReadRecycleRequestAsync(plan, marked[index], lifetime, started, revision);
+                if (request is null)
+                {
+                    results[index] = new(ProjectFolderRecycleStatus.NotHandedOff);
+                    return results;
+                }
+                requests[index] = request;
+            }
+            lock (ownerLock)
+                if (!IsLive(requests[0]))
+                    return results;
+            if (!await confirm(requests[0].Review, requests[1].Review))
+                return results;
+
+            for (index = 0; index < requests.Length; index++)
+            {
+                var request = requests[index];
+                var refusal = await Task.Run(() => CheckFolderSharing(request) ??
+                    (SafeRecycleBinService.CheckProjectFolder(request.Target, requests.Sum(item => item.Target.PayloadBytes)) is { } rejected
+                        ? new ProjectFolderRecycleResult(ProjectFolderRecycleStatus.NotHandedOff, PreflightDetail: rejected.Detail)
+                        : (ProjectFolderRecycleResult?)null));
+                if (refusal.HasValue)
+                {
+                    results[index] = refusal;
+                    return results;
+                }
+            }
+
+            var transport = testTransport ?? new SafeRecycleBinService().MoveProjectFolderToRecycleBinAsync;
+            for (index = 0; index < requests.Length; index++)
+            {
+                if (!await stillCurrent())
+                    break;
+                var request = requests[index];
+                handingOff = true;
+                var result = await Task.Run(() => RecycleConfirmedFolderAsync(request, transport));
+                handingOff = false;
+                results[index] = result;
+                if (result.Status != ProjectFolderRecycleStatus.Recycled)
+                    break;
+            }
+        }
+        catch (Exception)
+        {
+            if (handingOff)
+                results[index] = new(ProjectFolderRecycleStatus.Indeterminate);
+        }
+        finally
+        {
+            Volatile.Write(ref activeManualRecycle, 0);
+        }
+        return results;
+    }
+
+    // A caller may present this exact single-folder Recycle review once;
     // a permanent review or a marked row cannot be used to call it.
     internal Task<ProjectFolderRecycleResult> RecycleProjectFolderAsync(ProjectFolderRecycleReview? review,
         Func<ProjectFolderRecycleReview, bool> confirmRecycle) =>
@@ -114,13 +202,8 @@ public sealed partial class WindowsScanner
     {
         var budget = request.Plan.Request.Limits.MaxElapsed;
         var wait = new ScanWait(budget, request.Lifetime, null);
-        var sharingViolation = false;
-        var exactOriginal = ValidateLiveSnapshot(ProbeDeleteSharing);
-        if (sharingViolation)
-            return new(exactOriginal ? ProjectFolderRecycleStatus.RefusedOriginalVerified : ProjectFolderRecycleStatus.NotHandedOff,
-                PreflightDetail: "Windows rechazó la comprobación de uso compartido antes de enviar la carpeta a la Papelera.");
-        if (!exactOriginal)
-            return new(ProjectFolderRecycleStatus.NotHandedOff);
+        if (CheckFolderSharing(request, wait) is { } refusal)
+            return refusal;
 
         var invoked = 0;
         var open = true;
@@ -134,13 +217,13 @@ public sealed partial class WindowsScanner
             return new(ProjectFolderRecycleStatus.Recycled, native.Detail);
         if ((native.Status == RecycleStatus.Cancelled ||
             !approved && native.Status is RecycleStatus.Refused or RecycleStatus.AdmissionRefused) &&
-            ReadMatches(new ScanWait(budget, CancellationToken.None, null)))
+            ReadMatches(request, new ScanWait(budget, CancellationToken.None, null)))
             return new(ProjectFolderRecycleStatus.RefusedOriginalVerified, native.Detail);
         return new(ProjectFolderRecycleStatus.Indeterminate, native.Detail);
 
         bool ApproveAtPreDelete()
         {
-            if (Interlocked.Exchange(ref invoked, 1) != 0 || !ValidateLiveSnapshot())
+            if (Interlocked.Exchange(ref invoked, 1) != 0 || !ValidateLiveSnapshot(request, wait))
                 return false;
             lock (ownerLock)
             {
@@ -150,6 +233,20 @@ public sealed partial class WindowsScanner
                 return approved;
             }
         }
+    }
+
+    private ProjectFolderRecycleResult? CheckFolderSharing(PendingFolderRecycle request, ScanWait? existing = null)
+    {
+        var wait = existing ?? new ScanWait(request.Plan.Request.Limits.MaxElapsed, request.Lifetime, null);
+        var sharingViolation = false;
+        var exactOriginal = ValidateLiveSnapshot(request, wait, ProbeDeleteSharing);
+        if (sharingViolation)
+            return new(exactOriginal ? ProjectFolderRecycleStatus.RefusedOriginalVerified : ProjectFolderRecycleStatus.NotHandedOff,
+                PreflightDetail: "Windows rechazó la comprobación de uso compartido antes de enviar la carpeta a la Papelera.");
+        if (!exactOriginal)
+            return new(ProjectFolderRecycleStatus.NotHandedOff);
+
+        return null;
 
         void ProbeDeleteSharing(WindowsNode project, ProjectFolderGitEvidence git, CatalogSnapshot? catalog, ScanOperation operation)
         {
@@ -163,24 +260,24 @@ public sealed partial class WindowsScanner
             sharingViolation = !HasProjectFolderDeleteSharing(project, ProjectFolderName(request.Snapshot.Tree.Kind)!,
                 entries, () => Checkpoint(wait));
         }
-
-        bool ValidateLiveSnapshot(
-            Action<WindowsNode, ProjectFolderGitEvidence, CatalogSnapshot?, ScanOperation>? beforeManifestRead = null)
-        {
-            lock (ownerLock)
-                if (!IsLive(request))
-                    return false;
-            if (!ReadMatches(wait, beforeManifestRead))
-                return false;
-            lock (ownerLock)
-                return !wait.IsStopped() && IsLive(request);
-        }
-
-        bool ReadMatches(ScanWait readWait,
-            Action<WindowsNode, ProjectFolderGitEvidence, CatalogSnapshot?, ScanOperation>? beforeManifestRead = null) =>
-            request.Snapshot.Matches(ReadProjectFolderSnapshot(request.Plan, request.Snapshot.Tree, readWait,
-                requireRecycleRule: true, beforeManifestRead: beforeManifestRead)) && !readWait.IsStopped();
     }
+
+    private bool ValidateLiveSnapshot(PendingFolderRecycle request, ScanWait wait,
+        Action<WindowsNode, ProjectFolderGitEvidence, CatalogSnapshot?, ScanOperation>? beforeManifestRead = null)
+    {
+        lock (ownerLock)
+            if (!IsLive(request))
+                return false;
+        if (!ReadMatches(request, wait, beforeManifestRead))
+            return false;
+        lock (ownerLock)
+            return !wait.IsStopped() && IsLive(request);
+    }
+
+    private bool ReadMatches(PendingFolderRecycle request, ScanWait readWait,
+        Action<WindowsNode, ProjectFolderGitEvidence, CatalogSnapshot?, ScanOperation>? beforeManifestRead = null) =>
+        request.Snapshot.Matches(ReadProjectFolderSnapshot(request.Plan, request.Snapshot.Tree, readWait,
+            requireRecycleRule: true, beforeManifestRead: beforeManifestRead)) && !readWait.IsStopped();
 
     // Only the reviewed entries, in parent-before-child order. Do not enumerate, probe
     // prerequisites outside this tree, or keep any probe handle for the Shell to use.

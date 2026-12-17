@@ -251,6 +251,200 @@ public sealed partial class AccessTests
             await AcceptDetached(rig, await ObserveDetached(rig, [0]));
         });
 
+    [Theory]
+    [InlineData(CleanupAction.Recycle)]
+    [InlineData(CleanupAction.PermanentDelete)]
+    public Task IndependentDetachedCleanupRejectionSettlesExactOrder(CleanupAction action) =>
+        WithDetachedOwner(async (_, rig, scanner, _, _) =>
+        {
+            var page = await ObserveDetached(rig, [0, 1], action);
+            var call = page with { CandidateIds = [page.CandidateIds[1], page.CandidateIds[0]] };
+            var lifetime = TimeSpan.FromMinutes(40);
+            Assert.True(rig.Access.SetDetachedSubmitGrants(scanner.Binding!, [new(0, action, lifetime), new(1, action, lifetime)]));
+            var receipt = await AcceptDetached(rig, call);
+            var validations = scanner.Validations;
+            var decision = CaptureDetachedRejection(rig, call);
+            Assert.Null(rig.Access.ReadDetachedCleanupRejection(receipt.RequestId));
+
+            Assert.True(rig.Access.RejectDetachedCleanup(decision, rig.Token));
+
+            var result = Assert.IsType<DetachedCleanupRejection>(rig.Access.ReadDetachedCleanupRejection(receipt.RequestId));
+            Assert.Equal(receipt.RequestId, result.RequestId);
+            Assert.Equal(action, result.Action);
+            Assert.Equal(call.CandidateIds.ToArray(), result.Rows.Select(row => row.CandidateId).ToArray());
+            Assert.All(result.Rows, row =>
+            {
+                Assert.Equal(DetachedRejectionState.NotProcessed, row.State);
+                Assert.Equal(DetachedRejectionReason.OwnerRejected, row.Reason);
+            });
+            Assert.Null(rig.Access.ReadDetachedCleanupReceipt(receipt.RequestId));
+            Assert.Null(rig.Access.PrepareDetachedRejection());
+            Assert.Null(await rig.Access.SubmitDetachedCleanupAsync(call, rig.Token));
+            Assert.False(rig.Access.RejectDetachedCleanup(decision, rig.Token));
+            Assert.Null(rig.Access.ReadDetachedCleanupRejection(UnexpectedId));
+            Assert.Same(result, rig.Access.ReadDetachedCleanupRejection(receipt.RequestId));
+            Assert.Equal(validations, scanner.Validations);
+        });
+
+    [Theory]
+    [InlineData("method")]
+    [InlineData("missing")]
+    [InlineData("duplicate")]
+    [InlineData("substitution")]
+    [InlineData("short")]
+    [InlineData("reordered")]
+    [InlineData("receipt-as-identity")]
+    public Task IndependentDetachedCleanupRejectionRefusesInexactDecision(string change) =>
+        WithDetachedOwner(async (_, rig, scanner, _, _) =>
+        {
+            var page = await ObserveDetached(rig, [0, 1, 2]);
+            var (a, b, x) = (page.CandidateIds[0], page.CandidateIds[1], page.CandidateIds[2]);
+            var call = page with { CandidateIds = [a, b] };
+            var grant = new DetachedSubmitGrant(0, call.Action, TimeSpan.FromMinutes(40));
+            Assert.True(rig.Access.SetDetachedSubmitGrants(scanner.Binding!,
+                [grant, grant with { RootSlot = 1 }, grant with { RootSlot = 2 }]));
+            var receipt = await AcceptDetached(rig, call);
+            var validations = scanner.Validations;
+            var decision = CaptureDetachedRejection(rig, call);
+            var inexact = change switch
+            {
+                "method" => decision with { Action = CleanupAction.Recycle },
+                "missing" => decision with { CandidateIds = default },
+                "duplicate" => decision with { CandidateIds = [a, a] },
+                "substitution" => decision with { CandidateIds = [a, x] },
+                "short" => decision with { CandidateIds = [a] },
+                "reordered" => decision with { CandidateIds = [b, a] },
+                "receipt-as-identity" => decision with { Identity = receipt.RequestId },
+                _ => throw new InvalidOperationException(change)
+            };
+            Assert.False(rig.Access.RejectDetachedCleanup(inexact, rig.Token));
+            Assert.Same(receipt, rig.Access.ReadDetachedCleanupReceipt(receipt.RequestId));
+            Assert.Null(rig.Access.ReadDetachedCleanupRejection(receipt.RequestId));
+            Assert.True(rig.Access.RejectDetachedCleanup(decision, rig.Token));
+            Assert.NotNull(rig.Access.ReadDetachedCleanupRejection(receipt.RequestId));
+            Assert.Equal(validations, scanner.Validations);
+        }, includeThirdRoot: true);
+
+    [Theory]
+    [InlineData("replace", false)]
+    [InlineData("rescan", false)]
+    [InlineData("request-deadline", false)]
+    [InlineData("grant-deadline", false)]
+    [InlineData("policy", false)]
+    [InlineData("revoke", false)]
+    [InlineData("disconnect", false)]
+    [InlineData("replace", true)]
+    [InlineData("rescan", true)]
+    [InlineData("request-deadline", true)]
+    [InlineData("grant-deadline", true)]
+    [InlineData("policy", true)]
+    [InlineData("revoke", true)]
+    [InlineData("disconnect", true)]
+    public Task IndependentDetachedCleanupRejectionDoesNotSurviveInvalidation(string change, bool settled) =>
+        WithDetachedOwner(async (_, rig, scanner, _, _) =>
+        {
+            var call = await ObserveDetached(rig, [0]);
+            var duration = change == "grant-deadline" ? TimeSpan.FromMinutes(2) : TimeSpan.FromMinutes(40);
+            var grant = new DetachedSubmitGrant(0, call.Action, duration);
+            var binding = scanner.Binding!;
+            Assert.True(rig.Access.SetDetachedSubmitGrants(binding, [grant]));
+            var receipt = await AcceptDetached(rig, call);
+            var decision = CaptureDetachedRejection(rig, call);
+            if (settled)
+            {
+                Assert.True(rig.Access.RejectDetachedCleanup(decision, rig.Token));
+                Assert.NotNull(rig.Access.ReadDetachedCleanupRejection(receipt.RequestId));
+            }
+
+            CleanupSubmission? successor = null;
+            switch (change)
+            {
+                case "replace":
+                    Assert.True(rig.Access.SetDetachedSubmitGrants(binding, [grant]));
+                    successor = call;
+                    break;
+                case "rescan":
+                    successor = await ObserveDetached(rig, [0]);
+                    Assert.NotEqual(call.ScanId, successor.ScanId);
+                    break;
+                case "grant-deadline":
+                case "request-deadline":
+                    var deadline = change == "grant-deadline" ? duration : TimeSpan.FromMinutes(10);
+                    rig.Clock.Advance(deadline - TimeSpan.FromTicks(1));
+                    if (settled)
+                        Assert.NotNull(rig.Access.ReadDetachedCleanupRejection(receipt.RequestId));
+                    else
+                        CaptureDetachedRejection(rig, call);
+                    rig.Clock.Advance(TimeSpan.FromTicks(1));
+                    if (change == "request-deadline")
+                        successor = call;
+                    break;
+                case "policy":
+                    rig.Restrictions = () => ScanSettings.Parse(
+                        """{"schemaVersion":1,"disabledRuleIds":["user_temp_files"],"protectedPaths":[]}""");
+                    break;
+                case "revoke":
+                    rig.Access.Revoke();
+                    break;
+                case "disconnect":
+                    CloseBeforeOwnerRetires(rig);
+                    break;
+            }
+
+            if (settled)
+                Assert.Null(rig.Access.ReadDetachedCleanupRejection(receipt.RequestId));
+            else if (change == "request-deadline")
+                Assert.False(rig.Access.RejectDetachedCleanup(decision, rig.Token));
+
+            // Exercise the stale decision again with a successor in the slot where possible.
+            var nextReceipt = successor is not null ? await AcceptDetached(rig, successor) : null;
+            var validations = scanner.Validations;
+            Assert.False(rig.Access.RejectDetachedCleanup(decision, rig.Token));
+            Assert.Null(rig.Access.ReadDetachedCleanupReceipt(receipt.RequestId));
+            Assert.Null(rig.Access.ReadDetachedCleanupRejection(receipt.RequestId));
+            if (successor is not null && nextReceipt is not null)
+            {
+                Assert.NotEqual(receipt.RequestId, nextReceipt.RequestId);
+                Assert.Same(nextReceipt, rig.Access.ReadDetachedCleanupReceipt(nextReceipt.RequestId));
+                Assert.Null(rig.Access.ReadDetachedCleanupRejection(nextReceipt.RequestId));
+                Assert.True(rig.Access.RejectDetachedCleanup(CaptureDetachedRejection(rig, successor), rig.Token));
+                var result = Assert.IsType<DetachedCleanupRejection>(rig.Access.ReadDetachedCleanupRejection(nextReceipt.RequestId));
+                Assert.False(rig.Access.RejectDetachedCleanup(decision, rig.Token));
+                Assert.Same(result, rig.Access.ReadDetachedCleanupRejection(nextReceipt.RequestId));
+            }
+            Assert.Equal(validations, scanner.Validations);
+            if (change == "disconnect")
+                await rig.WaitForRetirementAsync();
+        });
+
+    [Fact]
+    public Task IndependentDetachedCleanupRejectionCancellationDuringFactsLeavesPending() =>
+        WithDetachedOwner(async (_, rig, scanner, _, _) =>
+        {
+            var call = await ObserveDetached(rig, [0]);
+            Assert.True(rig.Access.SetDetachedSubmitGrants(scanner.Binding!, [new(0, call.Action, TimeSpan.FromMinutes(40))]));
+            var receipt = await AcceptDetached(rig, call);
+            var decision = CaptureDetachedRejection(rig, call);
+            var validations = scanner.Validations;
+            using var stop = CancellationTokenSource.CreateLinkedTokenSource(rig.Token);
+            scanner.AfterLookup = stop.Cancel;
+            Assert.False(rig.Access.RejectDetachedCleanup(decision, stop.Token));
+            Assert.True(stop.IsCancellationRequested);
+            Assert.Same(receipt, rig.Access.ReadDetachedCleanupReceipt(receipt.RequestId));
+            Assert.Null(rig.Access.ReadDetachedCleanupRejection(receipt.RequestId));
+            Assert.True(rig.Access.RejectDetachedCleanup(decision, rig.Token));
+            Assert.NotNull(rig.Access.ReadDetachedCleanupRejection(receipt.RequestId));
+            Assert.Equal(validations, scanner.Validations);
+        });
+
+    private static DetachedCleanupRejectionDecision CaptureDetachedRejection(Rig rig, CleanupSubmission call)
+    {
+        var decision = Assert.IsType<DetachedCleanupRejectionDecision>(rig.Access.PrepareDetachedRejection());
+        Assert.Equal(call.Action, decision.Action);
+        Assert.Equal(call.CandidateIds.ToArray(), decision.CandidateIds.ToArray());
+        return decision;
+    }
+
     private static void CloseBeforeOwnerRetires(Rig rig)
     {
         rig.Client.Dispose();
@@ -299,13 +493,17 @@ public sealed partial class AccessTests
     }
 
     private static Task WithDetachedOwner(
-        Func<Dispatcher, Rig, DetachedVerifierScanner, Clock, string[], Task> body) => OnSta(async dispatcher =>
+        Func<Dispatcher, Rig, DetachedVerifierScanner, Clock, string[], Task> body,
+        bool includeThirdRoot = false) => OnSta(async dispatcher =>
     {
         var folder = NewBridgeScratch();
-        string[] roots = [.. new[] { "alpha", "beta" }.Select(dir => Directory.CreateDirectory(Path.Combine(folder, dir)).FullName)];
+        string[] names = includeThirdRoot ? ["alpha", "beta", "gamma"] : ["alpha", "beta"];
+        string[] roots = [.. names.Select(dir => Directory.CreateDirectory(Path.Combine(folder, dir)).FullName)];
         string[] files = [.. roots.Select(root => Path.Combine(root, "match.tmp"))];
         WriteBridgeFile(files[0], 13);
         WriteBridgeFile(files[1], 57);
+        if (includeThirdRoot)
+            WriteBridgeFile(files[2], 83);
         var before = files.Select(BridgeHash).ToArray();
         var native = new Clock();
         var spy = new DetachedVerifierScanner(new AgentScopeScanner(new WindowsScanner(new ScanProtectionContext(folder, []), native)));

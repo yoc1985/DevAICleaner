@@ -49,6 +49,14 @@ internal sealed class InspectionProjectFolderCleanup
         ImmutableArray<DotnetCleanupFolderEvidence> marked, CancellationToken token) =>
         scanner?.PrepareProjectFolderRecycleAsync(plan, marked, token) ?? Task.FromResult<ProjectFolderRecycleReview?>(null);
 
+    internal Task<ProjectFolderRecycleResult?[]> RecyclePairAsync(ManualScanPlan plan,
+        ImmutableArray<DotnetCleanupFolderEvidence> marked, CancellationToken token,
+        Func<ProjectFolderConfirmation, Task<bool>> present, Func<Task<bool>> stillCurrent) =>
+        scanner!.RecycleProjectFolderPairAsync(plan, marked, token, (bin, obj) =>
+            present(new(bin.FullPath + "\n" + obj.FullPath, "Mover ambas carpetas a la Papelera (sin eliminación definitiva).",
+                bin.WholeFolderText + " Si un traslado falla, se detendrá la solicitud sin revertir los anteriores.",
+                bin.GitNotice, CleanupAction.Recycle)), stillCurrent, testRecycleTransport);
+
     // The scanner retains and consumes its own action-specific offer. The live owner
     // presents exactly that offer; a Desktop permanent review cannot authorize it.
     internal Task<ProjectFolderRecycleResult> ConfirmRecycleAsync(ProjectFolderRecycleReview review, string path,

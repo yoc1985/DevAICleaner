@@ -12,16 +12,18 @@
     <Window.Resources>
         <BooleanToVisibilityConverter x:Key="BooleanToVisibility" />
     </Window.Resources>
-    <Grid Margin="16">
+    <Grid Margin="16,8,16,8">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
-            <RowDefinition Height="*" />
+            <!-- Keep a selectable row when the scope or invalidation notice is expanded. -->
+            <RowDefinition Height="2*" MinHeight="32" />
             <RowDefinition Height="Auto" />
-            <RowDefinition Height="105" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" MinHeight="42" MaxHeight="105" />
             <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
 
-        <StackPanel Margin="0,0,0,8">
+        <StackPanel Margin="0,0,0,4">
             <TextBlock x:Name="Summary" AutomationProperties.AutomationId="CleanupConfirmationSummary"
                        TextWrapping="Wrap" />
             <Expander Header="Carpetas verificadas">
@@ -62,15 +64,25 @@
             </ListBox.ItemTemplate>
         </ListBox>
 
-        <Label Grid.Row="2" Target="{Binding ElementName=Detail}" Padding="0,8,0,3"
+        <StackPanel Grid.Row="2">
+            <TextBlock Text="Ruta por componentes:" Margin="0,4,0,0" />
+            <ScrollViewer x:Name="OrderedPath" FlowDirection="LeftToRight" Focusable="True" IsTabStop="True"
+                          HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled"
+                          AutomationProperties.AutomationId="CleanupConfirmationOrderedPath"
+                          AutomationProperties.Name="Ruta por componentes">
+                <StackPanel x:Name="OrderedComponents" Orientation="Horizontal" />
+            </ScrollViewer>
+        </StackPanel>
+
+        <Label Grid.Row="3" Target="{Binding ElementName=Detail}" Padding="0,4,0,0"
                Content="Ruta completa, disponibilidad y motivo" />
-        <TextBox x:Name="Detail" Grid.Row="3" Padding="4" IsReadOnly="True" TextWrapping="Wrap"
+        <TextBox x:Name="Detail" Grid.Row="4" Padding="4" IsReadOnly="True" TextWrapping="Wrap"
                  VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
                  Text="{Binding SelectedItem.Detail, ElementName=Paths, Mode=OneWay}"
                  AutomationProperties.AutomationId="CleanupConfirmationDetail"
                  AutomationProperties.Name="Ruta completa, disponibilidad y motivo" />
 
-        <StackPanel Grid.Row="4" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,12,0,0">
+        <StackPanel Grid.Row="5" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,6,0,0">
             <Button x:Name="CancelButton" Content="Cancelar" IsDefault="True" IsCancel="True"
                     Padding="16,5" AutomationProperties.AutomationId="CleanupConfirmationCancel"
                     AutomationProperties.Name="Cancelar" />

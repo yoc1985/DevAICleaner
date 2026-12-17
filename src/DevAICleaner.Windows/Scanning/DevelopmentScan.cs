@@ -100,6 +100,10 @@ internal sealed partial class ScanOperation
                     catch (ScanIoException ex) { Record(ex.Reason); }
             }
 
+            if (manual?.InspectBuiltObj == true && factoryEnabled && objCount == 1 && markerCount == 1 &&
+                obj is { Name: "obj" } exactObj && marker is { } objMarker && activeManualRoot is { } objRoot)
+                StageBuiltObjProject(directory, objRoot.Target, exactObj, objMarker);
+
             if (bin is { } build && markerCount == 1 && marker is { } sdkProject && activeManualRoot is { } root)
                 buildProjects.Add(new(root.Target, directory.FullPath, BuildAncestry(directory, root.Target.Identity), build, sdkProject));
         }
@@ -257,7 +261,11 @@ internal sealed partial class ScanOperation
         }
     }
 
-    private string SnapshotOf(WindowsNode node, string? extra) => BuildDigest(writer =>
+    private string SnapshotOf(WindowsNode node, string? extra) =>
+        DevelopmentSnapshotOf(node, catalog, rule, extra);
+
+    internal static string DevelopmentSnapshotOf(WindowsNode node, ScanCatalog catalog, ScanRule rule,
+        string? extra) => BuildDigest(writer =>
     {
         writer.Write(catalog.Version);
         writer.Write(rule.Id);

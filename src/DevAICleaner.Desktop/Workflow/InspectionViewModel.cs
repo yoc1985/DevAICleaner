@@ -2,6 +2,12 @@ using System.Collections.Immutable;
 using System.IO;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
+using System.Windows;
+using System.Windows.Automation;
+using System.Windows.Automation.Peers;
+using System.Windows.Automation.Provider;
+using System.Windows.Controls;
+using System.Windows.Input;
 using System.Windows.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
@@ -50,6 +56,7 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
     private bool npmProjectViewAttached;
     private long npmProjectViewRevision;
     private ImmutableArray<InspectionRow> visibleRows = [];
+    private string resultsStatusText = "";
     private InspectionRow? focusedRow;
     private long focusRevision;
     private string search = "";
@@ -75,8 +82,11 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
         const AsyncRelayCommandOptions supersedable = AsyncRelayCommandOptions.AllowConcurrentExecutions;
         this.pickManualFile = pickManualFile;
         PickManualFileCommand = new(PickManualFileAsync, CanPickManualFile);
-        RemoveManualFileCommand = new(RemoveManualFile, CanRemoveManualFile);
+        ReviewManualProjectFileCommand = new(ReviewManualProjectFileAsync, CanReviewManualProjectFile);
+        RemoveManualFileCommand = new(RemoveManualFile, CanEditManualFile);
         ClearManualFilesCommand = new(ClearManualFiles, () => !manualPickActive && !ManualFiles.Rows.IsEmpty);
+        SimulateManualFilesCommand = new(SimulateManualFilesAsync, CanSimulateManualFiles, supersedable);
+        CancelManualSimulationCommand = new(CancelManualSimulation, () => ActiveManualSimulation is not null);
         AnalyzeCommand = new(AnalyzeAsync, CanAnalyze, supersedable);
         PrepareScopeCommand = new(token => CanStartPreparing() ? PrepareScopeAsync(token) : Task.CompletedTask,
             CanStartPreparing, supersedable);
@@ -86,6 +96,7 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
         CancelScanCommand = new(CancelScan, CanCancelScan);
         SelectVisibleCommand = new(SelectVisible, CanSelectVisible);
         ToggleFocusedCommand = new(ToggleFocused, CanToggleFocused);
+        ToggleResultMarkCommand = new(ToggleResultMark, CanToggleResultMark);
         ClearSelectionCommand = new(ClearSelection, () => marks.Count != 0);
         CopyFocusedCommand = new(CopyFocusedAsync, CanCopyFocused);
         CopyFocusedCommand.CanExecuteChanged += (_, _) => ReviewFolderCommand.NotifyCanExecuteChanged();
@@ -101,11 +112,27 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
         }
         StopCleanupCommand = new(StopCleanup, () => CanStopCleanup);
         ReviewMarkedProjectFoldersCommand = new(ReviewMarkedProjectFolders, CanReviewMarkedProjectFolders);
+        SimulateMarkedProjectFoldersCommand = new(SimulateMarkedProjectFoldersAsync, CanSimulateMarkedProjectFolders, supersedable);
+        CancelProjectFolderSimulationCommand = new(InvalidateProjectFolderSimulation, () => IsProjectFolderSimulationRunning);
         ReviewProjectFolderPermanentCommand = new(ReviewProjectFolderPermanentAsync, CanReviewProjectFolderPermanent);
         ReviewProjectFolderRecycleCommand = new(ReviewProjectFolderRecycleAsync, CanReviewProjectFolderRecycle);
         StopProjectFolderCommand = new(RevokeProjectFolderAction, () => IsProjectFolderActionRunning);
+        FocusProjectCommand = new(FocusProject, CanFocusProject);
         AnalyzeCommand.CanExecuteChanged += (_, _) => NotifyProjectFolderCommands();
-        OpenFolderCommand.CanExecuteChanged += (_, _) => NotifyProjectFolderActionCommands();
+        OpenFolderCommand.CanExecuteChanged += (_, _) =>
+        {
+            NotifyProjectFolderActionCommands();
+            NotifyProjectFolderSimulationCommands();
+        };
+        AnalyzeCommand.CanExecuteChanged += (_, _) => FocusProjectCommand.NotifyCanExecuteChanged();
+        PrepareScopeCommand.CanExecuteChanged += (_, _) => FocusProjectCommand.NotifyCanExecuteChanged();
+        OpenFolderCommand.CanExecuteChanged += (_, _) => FocusProjectCommand.NotifyCanExecuteChanged();
+        SimulateCommand.CanExecuteChanged += (_, _) => FocusProjectCommand.NotifyCanExecuteChanged();
+        SimulateCommand.CanExecuteChanged += (_, _) => SimulateManualFilesCommand.NotifyCanExecuteChanged();
+        OpenFolderCommand.CanExecuteChanged += (_, _) => SimulateManualFilesCommand.NotifyCanExecuteChanged();
+        PickManualFileCommand.CanExecuteChanged += (_, _) => FocusProjectCommand.NotifyCanExecuteChanged();
+        CopyFocusedCommand.CanExecuteChanged += (_, _) => FocusProjectCommand.NotifyCanExecuteChanged();
+        ReviewFolderCommand.CanExecuteChanged += (_, _) => FocusProjectCommand.NotifyCanExecuteChanged();
     }
 
     private bool CanStartPreparing() => ActiveProjectFolder is null && cleanupRun is null && CanPrepareScope();
@@ -115,10 +142,12 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
     public AsyncRelayCommand SimulateCommand { get; }
     public RelayCommand SelectVisibleCommand { get; }
     public RelayCommand ToggleFocusedCommand { get; }
+    public RelayCommand<InspectionRow> ToggleResultMarkCommand { get; }
     public RelayCommand ClearSelectionCommand { get; }
     public AsyncRelayCommand CopyFocusedCommand { get; }
     public AsyncRelayCommand OpenFolderCommand { get; }
     public RelayCommand ProtectFocusedCommand { get; }
+    public RelayCommand FocusProjectCommand { get; }
 
     public IReadOnlyList<InspectionOption<CleanMode>> ModeChoices { get; } =
         [new(CleanMode.AiDev, "IA y desarrollo"), new(CleanMode.General, "Limpieza general")];
@@ -248,8 +277,9 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
     public int SelectionCount => marks.Count;
     public int HiddenSelectionCount => marks.Count(row => !visible.Contains(row));
     public ImmutableArray<InspectionRow> ActionRows => [.. rows.Where(marks.Contains)];
-    public string SelectionText => $"Visibles: {VisibleRows.Length:N0} de {rows.Length:N0} · "
-        + $"Marcados: {SelectionCount:N0} ({HiddenSelectionCount:N0} fuera del filtro)";
+    public string ResultsStatusText => resultsStatusText;
+    public string MarkSummaryText => $"Marcados: {SelectionCount:N0} ({HiddenSelectionCount:N0} fuera del filtro)";
+    public string SelectionText => $"Visibles: {VisibleRows.Length:N0} de {rows.Length:N0} · {MarkSummaryText}";
     public bool IsScanning
     {
         get => isScanning;
@@ -419,17 +449,23 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
         try
         {
             var next = roots.ToBuilder();
+            var picked = new List<string>();
             foreach (var path in selected.Take(129))
             {
                 var canonical = ValidatePath(path, allowVolume: false);
                 if (!next.Contains(canonical, StringComparer.OrdinalIgnoreCase))
+                {
                     next.Add(canonical);
+                    picked.Add(canonical);
+                }
             }
             if (next.Count > 128)
                 throw new JsonException();
             if (next.Count == roots.Length)
                 return false;
             roots = next.ToImmutable();
+            foreach (var path in picked)
+                explicitlyPickedRoots.Add(path);
         }
         catch (JsonException)
         {
@@ -447,6 +483,7 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
         if (disposed || !IsFolderScope || !roots.Contains(path))
             return;
         roots = roots.Remove(path);
+        explicitlyPickedRoots.Remove(path);
         savedScope = null;
         ResetScope("Raíz retirada. Vuelva a analizar con las carpetas restantes.");
         OnPropertyChanged(nameof(Roots));
@@ -529,6 +566,17 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
         VisibleRows = view;
         if (current == generation)
             NotifySelection();
+        if (current == generation)
+            UpdateResultsStatus();
+    }
+
+    private void UpdateResultsStatus()
+    {
+        var status = InspectionText.ResultsStatus(VisibleRows.Length, rows.Length);
+        if (status == resultsStatusText)
+            return;
+        resultsStatusText = status;
+        OnPropertyChanged(nameof(ResultsStatusText));
     }
 
     private bool CanAnalyze() => !disposed && PreferencesReady && !IsScanning && cleanupRun is null && ActiveProjectFolder is null &&
@@ -883,14 +931,34 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
         NotifySelection();
     }
 
-    private bool CanToggleFocused() => !IsScanning && HasCompleteFolderObservation && FocusedRow?.CanMark == true;
+    private bool CanToggleMark(InspectionRow? row) => !disposed && !IsScanning && HasCompleteFolderObservation &&
+        row is { CanMark: true } && visible.Contains(row);
 
-    private void ToggleFocused()
+    private bool CanToggleFocused() => CanToggleMark(FocusedRow);
+
+    private bool CanToggleResultMark(InspectionRow? row) =>
+        Mode == CleanMode.General && IsFolderScope && CanToggleMark(row);
+
+    private void ToggleFocused() => ToggleMark(FocusedRow);
+
+    private void ToggleResultMark(InspectionRow? row)
     {
-        if (!CanToggleFocused() || FocusedRow is not { } row)
+        if (CanToggleResultMark(row))
+            ToggleMark(row);
+    }
+
+    private void ToggleMark(InspectionRow? row)
+    {
+        if (row is null || !CanToggleMark(row))
             return;
+        var current = generation;
         InvalidateCleanup();
+        // Invalidation notifies observers. Do not mark a row retired during those callbacks.
+        if (current != generation || !CanToggleMark(row))
+            return;
         InvalidateSimulation();
+        if (current != generation || !CanToggleMark(row))
+            return;
         if (!marks.Remove(row))
             marks.Add(row);
         row.IsMarked = marks.Contains(row);
@@ -929,9 +997,7 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
         var owner = simulationRun = new object();
         Preview = null;
         ShowSimulationText($"Revalidando {selected.Length:N0} elementos sin modificar archivos…");
-        SimulateCommand.NotifyCanExecuteChanged();
-        OpenFolderCommand.NotifyCanExecuteChanged();
-        NotifyCleanupCommands();
+        NotifySimulationSlotChanged();
 
         // U2 may read the entire request for each item. Limit the whole simulation as well,
         // and stop at systemic failures rather than queueing work behind a draining read.
@@ -999,9 +1065,7 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
             if (OwnsSimulation())
             {
                 simulationRun = null;
-                SimulateCommand.NotifyCanExecuteChanged();
-                OpenFolderCommand.NotifyCanExecuteChanged();
-                NotifyCleanupCommands();
+                NotifySimulationSlotChanged();
             }
         }
 
@@ -1117,15 +1181,23 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
 
     private void InvalidateSimulation()
     {
-        var hadSimulation = Preview is not null || simulationRun is not null;
-        if (simulationRun is not null)
+        var hasScanRun = simulationRun is not (null or ManualSimulationRun or ProjectFolderSimulationRun);
+        var hadSimulation = Preview is not null || hasScanRun;
+        if (hasScanRun)
         {
-        simulationRun = null;
+            simulationRun = null;
             SimulateCommand.Cancel();
         }
         Preview = null;
         if (hadSimulation)
             ShowSimulationText("Vista previa descartada. Pulse Simular para revalidar la selección.");
+    }
+
+    private void NotifySimulationSlotChanged()
+    {
+        SimulateCommand.NotifyCanExecuteChanged();
+        OpenFolderCommand.NotifyCanExecuteChanged();
+        NotifyCleanupCommands();
     }
 
     private void InvalidateFolder()
@@ -1150,8 +1222,10 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
         OnPropertyChanged(nameof(SelectionCount));
         OnPropertyChanged(nameof(HiddenSelectionCount));
         OnPropertyChanged(nameof(SelectionText));
+        OnPropertyChanged(nameof(MarkSummaryText));
         OnPropertyChanged(nameof(ActionRows));
         SelectVisibleCommand.NotifyCanExecuteChanged();
+        ToggleResultMarkCommand.NotifyCanExecuteChanged();
         ClearSelectionCommand.NotifyCanExecuteChanged();
         SimulateCommand.NotifyCanExecuteChanged();
         NotifyCleanupCommands();
@@ -1246,6 +1320,8 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
         OnPropertyChanged(nameof(ProgressText));
         RefreshFilters();
         ShowSimulationText("Marque elementos y pulse Simular para revalidar la selección.");
+        if (current == generation)
+            RetireProjectFolderReport();
     }
 
     private void ClearDiagnostics(long current)
@@ -1272,5 +1348,82 @@ internal sealed partial class InspectionViewModel : ObservableObject, IDisposabl
         disposed = true;
         savedScope = null;
         ResetScope("Área de inspección cerrada.");
+    }
+}
+
+// Keep the cell's explicit mark action separate from the grid's active row.
+internal sealed class InspectionResultMarkButton : Button
+{
+    private bool pointerPress;
+    private long ownershipVersion;
+
+    protected override void OnPropertyChanged(DependencyPropertyChangedEventArgs e)
+    {
+        // A recycled cell can leave and return to the same row before a request runs.
+        if ((e.Property == DataContextProperty || e.Property == CommandParameterProperty || e.Property == CommandProperty) &&
+            !ReferenceEquals(e.OldValue, e.NewValue))
+            ownershipVersion++;
+        base.OnPropertyChanged(e);
+    }
+
+    protected override void OnMouseLeftButtonDown(MouseButtonEventArgs e)
+    {
+        pointerPress = true;
+        try { base.OnMouseLeftButtonDown(e); }
+        finally { pointerPress = false; }
+    }
+
+    protected override void OnPreviewGotKeyboardFocus(KeyboardFocusChangedEventArgs e)
+    {
+        // Keep normal Button click/keyboard behavior, but decline the focus request made by a mouse press.
+        if (pointerPress && ReferenceEquals(e.NewFocus, this))
+            e.Handled = true;
+        else
+            base.OnPreviewGotKeyboardFocus(e);
+    }
+
+    protected override AutomationPeer OnCreateAutomationPeer() => new LiteralNamePeer(this);
+
+    private sealed class LiteralNamePeer(InspectionResultMarkButton owner) : ButtonAutomationPeer(owner), IInvokeProvider
+    {
+        public override object? GetPattern(PatternInterface patternInterface) =>
+            patternInterface == PatternInterface.Invoke ? this : base.GetPattern(patternInterface);
+
+        void IInvokeProvider.Invoke()
+        {
+            if (!IsEnabled())
+                throw new ElementNotEnabledException();
+            if (owner.CommandParameter is not InspectionRow row || !ReferenceEquals(row, owner.DataContext) ||
+                owner.Command is not RelayCommand<InspectionRow> command)
+                return;
+            var version = owner.ownershipVersion;
+
+            // Use the ordinary Button peer's asynchronous input priority, but bind
+            // delivery to this ownership rather than reading the next row at click time.
+            _ = owner.Dispatcher.BeginInvoke(DispatcherPriority.Input, new Action(() =>
+            {
+                if (!StillOwnsRow())
+                    return;
+                if (ListenerExists(AutomationEvents.InvokePatternOnInvoked))
+                    RaiseAutomationEvent(AutomationEvents.InvokePatternOnInvoked);
+                if (!StillOwnsRow())
+                    return;
+                owner.RaiseEvent(new RoutedEventArgs(ClickEvent, owner));
+                // Click handlers run before the command and may themselves recycle the cell.
+                if (StillOwnsRow() && command.CanExecute(row))
+                    command.Execute(row);
+            }));
+
+            bool StillOwnsRow() => version == owner.ownershipVersion && owner.IsEnabled &&
+                ReferenceEquals(owner.DataContext, row) && ReferenceEquals(owner.CommandParameter, row) &&
+                ReferenceEquals(owner.Command, command);
+        }
+
+        // An underscore in a file path is literal, not an access-key marker.
+        protected override string GetNameCore()
+        {
+            var name = AutomationProperties.GetName(owner);
+            return string.IsNullOrEmpty(name) ? base.GetNameCore() : name;
+        }
     }
 }

@@ -19,6 +19,21 @@ internal sealed record ClientReviewSnapshot(OpaqueId SessionId, CleanupSubmissio
     public ClientReviewDeadline Deadline { get; } = Deadline;
 }
 
+// The isolated host owns this slot. A replacement always mints a generation, even for the same snapshot.
+internal sealed class ClientReviewContext(ClientReviewSnapshot snapshot)
+{
+    internal sealed class Generation(ClientReviewSnapshot snapshot)
+    {
+        internal ClientReviewSnapshot Snapshot { get; } = snapshot;
+    }
+
+    private Generation? current = new(snapshot);
+
+    internal Generation? Current => Volatile.Read(ref current);
+    internal void Replace(ClientReviewSnapshot replacement) => Volatile.Write(ref current, new Generation(replacement));
+    internal void Retire() => Volatile.Write(ref current, null);
+}
+
 // Start stamps come from the same host clock, at the creation of the respective inputs.
 internal readonly record struct ClientReviewWindow(long Started, TimeSpan Lifetime);
 
@@ -65,11 +80,10 @@ internal enum ClientReviewStatus
     ReportedAffirmative, Declined, Cancelled, InvalidReply, Unavailable, ContextMismatch, Busy, Interrupted
 }
 
-internal sealed record ClientReportedReviewInput(ClientReviewStatus Status)
+// Opaque until checked by the round that produced it. Not approval, a grant or proof of a human gesture.
+internal abstract class ClientReportedReviewInput
 {
-    // Not an approval, grant or proof of a human gesture.
     internal const string Source = "client-reported-review-input";
-    internal bool IsAffirmative => Status == ClientReviewStatus.ReportedAffirmative;
 }
 
 // One instance per isolated review session. Unregistered; this does not change the V1 ingress.
@@ -89,32 +103,74 @@ internal sealed class ClientSelectionReview
             ? new() { ["elicitation"] = new JsonObject { ["form"] = new JsonObject() } }
             : new();
 
-    // lifetime belongs to the calling request and must also end on session/context loss.
-    internal async ValueTask<ClientReportedReviewInput> ReviewAsync(McpServer server, ClientReviewSnapshot snapshot,
+    internal ReviewRound BeginRound(ClientReviewContext context, OpaqueId sessionId, CleanupSubmission? request,
+        CancellationToken lifetime) => new(this, context, sessionId, request, lifetime);
+
+    // The host retains this round separately from the returned input until projection.
+    internal sealed class ReviewRound(ClientSelectionReview owner, ClientReviewContext context,
         OpaqueId sessionId, CleanupSubmission? request, CancellationToken lifetime)
     {
+        // The generation supplies the original deadline, marked method and host-ordered rows.
+        private readonly ClientReviewContext.Generation? generation = context.Current;
+        private readonly object identity = new();
+        private int started;
+
+        private sealed class Completed(object? roundIdentity, ClientReviewStatus status) : ClientReportedReviewInput
+        {
+            internal object? RoundIdentity { get; } = roundIdentity;
+            internal ClientReviewStatus Status { get; } = status;
+        }
+
+        internal async ValueTask<ClientReportedReviewInput> ReviewAsync(McpServer server)
+        {
+            if (Interlocked.Exchange(ref started, 1) != 0)
+                return new Completed(null, ClientReviewStatus.Interrupted);
+
+            var status = await owner.ClassifyAsync(server, context, generation, sessionId, request, lifetime)
+                .ConfigureAwait(false);
+            return new Completed(identity, status);
+        }
+
+        // Check at use, not at later wire delivery. The elicitation timer is already disposed.
+        internal ClientReviewStatus StatusAtProjection(ClientReportedReviewInput? input)
+        {
+            if (input is not Completed result || !ReferenceEquals(result.RoundIdentity, identity)
+                || generation is null || generation.Snapshot.Deadline.Remaining <= TimeSpan.Zero
+                || lifetime.IsCancellationRequested || !ReferenceEquals(context.Current, generation))
+                return ClientReviewStatus.Interrupted;
+
+            return result.Status;
+        }
+    }
+
+    // The host can cancel the wait on session/context loss; freshness does not depend on that signal arriving.
+    private async ValueTask<ClientReviewStatus> ClassifyAsync(McpServer server, ClientReviewContext context,
+        ClientReviewContext.Generation? generation, OpaqueId sessionId, CleanupSubmission? request,
+        CancellationToken lifetime)
+    {
+        if (generation is null)
+            return ClientReviewStatus.Interrupted;
+        var snapshot = generation.Snapshot;
         var reviewDeadline = snapshot.Deadline;
         if (reviewDeadline.Remaining <= TimeSpan.Zero || lifetime.IsCancellationRequested)
-            return new(ClientReviewStatus.Interrupted);
+            return ClientReviewStatus.Interrupted;
         if (server.ClientCapabilities?.Elicitation?.Form is null)
-            return new(ClientReviewStatus.Unavailable);
+            return StatusIfCurrent(ClientReviewStatus.Unavailable);
         if (Interlocked.CompareExchange(ref pending, 1, 0) != 0)
-            return new(ClientReviewStatus.Busy);
+            return StatusIfCurrent(ClientReviewStatus.Busy);
 
         try
         {
             if (BuildMessage(snapshot, sessionId, request) is not { } message)
-                return new(ClientReviewStatus.ContextMismatch);
+                return StatusIfCurrent(ClientReviewStatus.ContextMismatch);
 
             var remaining = reviewDeadline.Remaining;
             if (remaining <= TimeSpan.Zero)
-                return new(ClientReviewStatus.Interrupted);
+                return ClientReviewStatus.Interrupted;
             // This timer cancels the human wait, not the transport's independent per-write limit.
             using var timer = new CancellationTokenSource(remaining, reviewDeadline.Clock);
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(lifetime, timer.Token);
-            if (reviewDeadline.Remaining <= TimeSpan.Zero || deadline.IsCancellationRequested)
-                return new(ClientReviewStatus.Interrupted);
-            var reply = await server.ElicitAsync(new ElicitRequestParams
+            var form = new ElicitRequestParams
             {
                 Mode = "form",
                 Message = message,
@@ -126,26 +182,34 @@ internal sealed class ClientSelectionReview
                         [Reviewed] = new ElicitRequestParams.BooleanSchema { Title = "Revisé las rutas marcadas" }
                     }
                 }
-            }, deadline.Token).ConfigureAwait(false);
-
-            var status = reply.Action switch
-            {
-                "decline" => ClientReviewStatus.Declined,
-                "cancel" => ClientReviewStatus.Cancelled,
-                "accept" when reply.Content is { Count: 1 } content && content.TryGetValue(Reviewed, out var value)
-                    && value.ValueKind == JsonValueKind.True => ClientReviewStatus.ReportedAffirmative,
-                _ => ClientReviewStatus.InvalidReply
             };
+            if (reviewDeadline.Remaining <= TimeSpan.Zero || deadline.IsCancellationRequested || !IsCurrent())
+                return ClientReviewStatus.Interrupted;
+            var reply = await server.ElicitAsync(form, deadline.Token).ConfigureAwait(false);
+            var status = ClassifyReply(reply);
             // Timer delivery can lag behind expiry; the monotonic deadline governs the result.
-            return new(reviewDeadline.Remaining <= TimeSpan.Zero || deadline.IsCancellationRequested
+            return StatusIfCurrent(reviewDeadline.Remaining <= TimeSpan.Zero || deadline.IsCancellationRequested
                 ? ClientReviewStatus.Interrupted : status);
         }
-        catch (OperationCanceledException) { return new(ClientReviewStatus.Interrupted); }
-        catch (JsonException) { return new(ClientReviewStatus.InvalidReply); }
-        catch (McpException) { return new(ClientReviewStatus.Unavailable); }
-        catch (InvalidOperationException) { return new(ClientReviewStatus.Unavailable); }
+        catch (OperationCanceledException) { return ClientReviewStatus.Interrupted; }
+        catch (JsonException) { return StatusIfCurrent(ClientReviewStatus.InvalidReply); }
+        catch (McpException) { return StatusIfCurrent(ClientReviewStatus.Unavailable); }
+        catch (InvalidOperationException) { return StatusIfCurrent(ClientReviewStatus.Unavailable); }
         finally { Volatile.Write(ref pending, 0); }
+
+        bool IsCurrent() => ReferenceEquals(context.Current, generation);
+        ClientReviewStatus StatusIfCurrent(ClientReviewStatus status) =>
+            IsCurrent() ? status : ClientReviewStatus.Interrupted;
     }
+
+    private static ClientReviewStatus ClassifyReply(ElicitResult reply) => reply.Action switch
+    {
+        "decline" => ClientReviewStatus.Declined,
+        "cancel" => ClientReviewStatus.Cancelled,
+        "accept" when reply.Content is { Count: 1 } content && content.TryGetValue(Reviewed, out var value)
+            && value.ValueKind == JsonValueKind.True => ClientReviewStatus.ReportedAffirmative,
+        _ => ClientReviewStatus.InvalidReply
+    };
 
     private static string? BuildMessage(ClientReviewSnapshot snapshot, OpaqueId sessionId, CleanupSubmission? request)
     {

@@ -24,12 +24,18 @@ internal sealed partial class SafeRecycleBinService
     });
 
     // Not an alternative to the file adapter. Only the dedicated scanner review supplies this
-    // target and the final full-manifest admission callback. No application route calls it.
+    // target and the final full-manifest admission callback. Each handoff repeats the check.
     internal Task<RecycleResult> MoveProjectFolderToRecycleBinAsync(ProjectFolderRecycleTarget target,
         Func<bool> approveAtPreDelete, CancellationToken cancellationToken) => RunInStaAsync(() =>
     {
         if (cancellationToken.IsCancellationRequested)
             return new(RecycleStatus.Cancelled, "Cancelado antes de iniciar la operación del Shell.");
+        return CheckProjectFolder(target) ??
+            InvokeShell(target.Path, approveAtPreDelete, cancellationToken, projectFolder: true);
+    });
+
+    internal static RecycleResult? CheckProjectFolder(ProjectFolderRecycleTarget target, long batchBytes = 0)
+    {
         if (string.IsNullOrEmpty(target.Path) || Path.GetFileName(target.Path) is not ("bin" or "obj") ||
             target.PayloadBytes is <= 0 or > 6 * 2 * BytesPerMiB)
             return new(RecycleStatus.Refused, "La carpeta no tiene el nombre o tamaño de un destino de proyecto admitido.");
@@ -37,11 +43,8 @@ internal sealed partial class SafeRecycleBinService
             return new(RecycleStatus.Refused, refusal);
         if (volume != target.Volume)
             return new(RecycleStatus.Refused, "El volumen no coincide con el de la carpeta revisada.");
-        if (CheckRecycleQuota(root, volume, () => target.PayloadBytes, "la carpeta") is { } rejected)
-            return rejected;
-
-        return InvokeShell(target.Path, approveAtPreDelete, cancellationToken, projectFolder: true);
-    });
+        return CheckRecycleQuota(root, volume, () => Math.Max(batchBytes, target.PayloadBytes), "la carpeta");
+    }
 
     private static async Task<RecycleResult> RunInStaAsync(Func<RecycleResult> operation)
     {

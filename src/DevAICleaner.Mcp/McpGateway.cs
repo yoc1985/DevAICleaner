@@ -155,7 +155,14 @@ internal sealed class Tools(IAppGateway app, TextWriter diagnostics)
             && ContractValidation.MatchesRequest(args, data)
             ? new()
             {
-                IsError = false, Content = [new TextContentBlock { Text = "Consulta los datos estructurados." }],
+                IsError = false,
+                Content = [new TextContentBlock
+                {
+                    Text = data is ListCandidatesResult
+                        ? "estimatedBytes indica el tamaño lógico de cada hallazgo en bytes, no el espacio que se puede recuperar. " +
+                          "Si nextCursor no es nulo, hay más resultados."
+                        : "Consulta los datos estructurados."
+                }],
                 StructuredContent = StrictJson.Element(new { version = Limits.Version, recyclingAvailable = false, data })
             }
             : Error(ErrorCode.APP_UNAVAILABLE);

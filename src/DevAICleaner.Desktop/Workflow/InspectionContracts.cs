@@ -126,4 +126,13 @@ internal sealed record SimulationEntry(string Name, string FullPath, long Estima
         : "Coincide con la observación";
     public string RecyclingText => "No disponible: no se ha verificado un traslado seguro.";
     public string PermanentDeleteText => "No disponible: no se ha verificado un borrado seguro.";
+    public string CheckedLogicalBytes => WasChecked && Exclusion is null ? $"{EstimatedBytes:N0}" : "—";
+}
+
+internal sealed record ManualSimulationPreview(bool FullyChecked, ImmutableArray<SimulationEntry> Entries)
+{
+    public string Summary => $"{Entries.Count(entry => entry.Exclusion is null):N0} coinciden · "
+        + $"{Entries.Count(entry => entry.WasChecked && entry.Exclusion is not null):N0} excluidos · "
+        + $"{Entries.Count(entry => !entry.WasChecked):N0} sin comprobar."
+        + (FullyChecked ? "" : " Revalidación incompleta. No se reintentó automáticamente.");
 }

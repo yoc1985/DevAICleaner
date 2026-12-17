@@ -13,9 +13,32 @@ public sealed class ProjectFolderGitEnvironmentCollection;
 [Collection(nameof(ProjectFolderGitEvidenceTests))]
 public sealed class ProjectFolderGitEvidenceTests : Fixture
 {
+    internal string FixtureRoot => Root;
+    internal string FixtureTemp => Temp;
+
+    [Fact]
+    public void DirectoryEvidenceRejectsOrdinaryFilesAndNonAllowlistedChildren()
+    {
+        Initialize("obj");
+        Write(Path.Combine(Root, "novel.data"), "synthetic");
+        Assert.NotNull(Probe("obj"));
+        Assert.Null(Probe("novel.data"));
+        Assert.Null(Probe("obj/other"));
+    }
+
     private const string DefaultConfig = "[core]\n\trepositoryformatversion = 0\n\tfilemode = false\n\tbare = false\n\tlogallrefupdates = true\n\tsymlinks = false\n\tignorecase = true\n";
-    private string Git => Path.Combine(Root, ".git");
+    internal string? GitRoot { get; set; }
+    private string Git => Path.Combine(GitRoot ?? Root, ".git");
     private string MainRef => Path.Combine(Git, "refs", "heads", "main");
+
+    [Fact]
+    public void FolderEntryPointRejectsAnOrdinaryDirectFile()
+    {
+        Initialize("obj");
+        Write(Path.Combine(Root, "leaf.data"), "synthetic");
+        Assert.Null(Probe("leaf.data"));
+        Assert.NotNull(Probe("obj"));
+    }
 
     [Theory]
     [InlineData("obj", "obj-other")]
@@ -264,7 +287,7 @@ public sealed class ProjectFolderGitEvidenceTests : Fixture
         return ProjectFolderGitEvidence.Probe(chain.Leaf, relative, checkpoint ?? (() => { }));
     }
 
-    private string Initialize(string candidate)
+    internal string Initialize(string candidate)
     {
         Directory.CreateDirectory(Path.Combine(Root, candidate));
         foreach (var name in new[] { "objects/info", "objects/pack", "refs/heads", "info" })
@@ -277,7 +300,7 @@ public sealed class ProjectFolderGitEvidenceTests : Fixture
         return oid;
     }
 
-    private string WriteHead(params Entry[] entries)
+    internal string WriteHead(params Entry[] entries)
     {
         var tree = Tree(entries);
         var commit = StoreObject("commit", Encoding.ASCII.GetBytes(
@@ -317,7 +340,7 @@ public sealed class ProjectFolderGitEvidenceTests : Fixture
 
     private string ObjectPath(string id) => Path.Combine(Git, "objects", id[..2], id[2..]);
 
-    private void WriteIndex(params Entry[] entries)
+    internal void WriteIndex(params Entry[] entries)
     {
         using var buffer = new MemoryStream();
         var header = new byte[12];
@@ -343,5 +366,5 @@ public sealed class ProjectFolderGitEvidenceTests : Fixture
 
     private void WriteIndexBytes(byte[] data) => File.WriteAllBytes(Path.Combine(Git, "index"), [.. data, .. SHA1.HashData(data)]);
 
-    private sealed record Entry(string Name, string Oid, string Mode = "100644", int Stage = 0);
+    internal sealed record Entry(string Name, string Oid, string Mode = "100644", int Stage = 0);
 }

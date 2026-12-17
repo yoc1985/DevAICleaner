@@ -3,3 +3,7 @@
 *.csproj.user
 [Bb]in/
 [Oo]bj/
+.atl/
+.codegraph/
+ingenium/
+odd/

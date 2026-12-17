@@ -135,6 +135,37 @@ internal sealed partial class AgentAccessService
                 ? receipt : null);
     }
 
+    internal DetachedCleanupRejectionDecision? PrepareDetachedRejection()
+    {
+        dispatcher.VerifyAccess();
+        if (active is not { DetachedCleanup: { } local } a)
+            return null;
+        return CommitLive<DetachedCleanupRejectionDecision?>(a, null, () =>
+            local.Requests.ReadRejectionDecision(ReadDetachedFacts(a, local)));
+    }
+
+    internal bool RejectDetachedCleanup(DetachedCleanupRejectionDecision? decision, CancellationToken token)
+    {
+        dispatcher.VerifyAccess();
+        if (active is not { DetachedCleanup: { } local } a || token.IsCancellationRequested)
+            return false;
+        return CommitLive(a, false, () =>
+        {
+            var facts = ReadDetachedFacts(a, local);
+            return ReferenceEquals(active, a) && ReferenceEquals(a.DetachedCleanup, local)
+                && a.Lifetime.Terminal is null && local.Requests.TryReject(facts, decision, token);
+        });
+    }
+
+    internal DetachedCleanupRejection? ReadDetachedCleanupRejection(OpaqueId requestId)
+    {
+        dispatcher.VerifyAccess();
+        if (active is not { DetachedCleanup: { } local } a)
+            return null;
+        return CommitLive<DetachedCleanupRejection?>(a, null, () =>
+            local.Requests.ReadRejection(ReadDetachedFacts(a, local), requestId));
+    }
+
     private CleanupRequestFacts? ReadDetachedFacts(Attempt a, DetachedCleanup local)
     {
         if (!ReferenceEquals(a.DetachedCleanup, local) || !ReferenceEquals(a.Scope, local.Scope)

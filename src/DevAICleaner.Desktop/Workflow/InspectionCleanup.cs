@@ -151,8 +151,13 @@ internal sealed partial class InspectionViewModel
             if (!invoked && reported.State == CleanupFileState.Completed)
                 return new(CleanupFileState.Uncertain, UncertainOutcome);
 
-            return Enum.IsDefined(reported.State) && !string.IsNullOrWhiteSpace(reported.Reason)
-                ? reported : new(CleanupFileState.Uncertain, UncertainOutcome);
+            if (!Enum.IsDefined(reported.State) || string.IsNullOrWhiteSpace(reported.Reason))
+                return new(CleanupFileState.Uncertain, UncertainOutcome);
+
+            // Unlike a per-file skip, NotProcessed means the batch cannot advance.
+            return reported.State == CleanupFileState.NotProcessed
+                ? reported with { StopBatch = true }
+                : reported;
 
             bool TryCommit(Action disposition)
             {

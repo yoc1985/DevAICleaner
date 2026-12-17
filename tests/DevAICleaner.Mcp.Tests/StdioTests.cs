@@ -114,13 +114,21 @@ public sealed class StdioTests
             Assert.False(structured.GetProperty("recyclingAvailable").GetBoolean());
             var data = structured.GetProperty("data");
             Assert.True(data.TryGetProperty(shape.ResultKey, out var value));
+            var message = Assert.Single(response.GetProperty("content").EnumerateArray());
+            Assert.Equal("text", message.GetProperty("type").GetString());
             if (shape.ResultKey == "candidates")
             {
                 var candidate = Assert.Single(value.EnumerateArray());
+                Assert.Equal(100L, candidate.GetProperty("estimatedBytes").GetInt64());
+                Assert.Equal(JsonValueKind.Null, data.GetProperty("nextCursor").ValueKind);
                 Assert.False(candidate.GetProperty("recyclingAvailable").GetBoolean());
                 Assert.Equal(new[] { "estimatedBytes", "id", "reason", "recyclingAvailable", "risk", "rule" },
                     candidate.EnumerateObject().Select(p => p.Name).Order());
+                Assert.Equal("estimatedBytes indica el tamaño lógico de cada hallazgo en bytes, no el espacio que se puede recuperar. " +
+                    "Si nextCursor no es nulo, hay más resultados.", message.GetProperty("text").GetString());
             }
+            else
+                Assert.Equal("Consulta los datos estructurados.", message.GetProperty("text").GetString());
         }
         Assert.Collection(fake.Requests,
             a => Assert.IsType<ListRootsArgs>(a),

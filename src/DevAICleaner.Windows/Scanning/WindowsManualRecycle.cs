@@ -30,8 +30,10 @@ public sealed partial class WindowsScanner
 
     internal Task<ManualRecycleResult> RecycleManualAsync(ManualScanPlan plan, CleanItem item,
         ManualPermanentCommitGate commitGate, CancellationToken token) =>
-        RecycleManualAsync(plan, item, commitGate, token, static (path, approve, cancellation) =>
-            new SafeRecycleBinService().MoveToRecycleBinAsync(path, approve, cancellation));
+        RecycleManualAsync(plan, item, commitGate, token, MoveManualFileToRecycleBinAsync);
+
+    private static Task<RecycleResult> MoveManualFileToRecycleBinAsync(string path, Func<bool> approve,
+        CancellationToken token) => new SafeRecycleBinService().MoveToRecycleBinAsync(path, approve, token);
 
     // Only the single-file transport is substitutable; observation, preflight and admission are real.
     internal Task<ManualRecycleResult> RecycleManualAsync(ManualScanPlan plan, CleanItem item,
@@ -64,19 +66,27 @@ public sealed partial class WindowsScanner
         if (refusal is not null || observation.Plan.Request.Mode != CleanMode.General)
             return Task.FromResult(new ManualRecycleResult(item.FullPath, ManualRecycleStatus.Rejected,
                 ManualPermanentReason.Ineligible, refusal));
+        return RunSerializedManualRecycleAsync(item.FullPath,
+            () => RecycleObservedAsync(observation, item, commitGate, token, transport));
+    }
+
+    private static Task<ManualRecycleResult> RunSerializedManualRecycleAsync(string path,
+        Func<Task<ManualRecycleResult>> operation)
+    {
         if (Interlocked.CompareExchange(ref activeManualRecycle, 1, 0) != 0)
-            return Task.FromResult(Stop(ManualPermanentReason.Busy));
+            return Task.FromResult(new ManualRecycleResult(path, ManualRecycleStatus.NotProcessed,
+                ManualPermanentReason.Busy, StopsBatch: true));
 
         // Never start Shell work on the WPF dispatcher. No cancellation/timeout can detach
         // this worker: the transport owns the STA and must report a settled native operation.
         return Task.Run(async () =>
         {
-            try { return await RecycleObservedAsync(observation, item, commitGate, token, transport).ConfigureAwait(false); }
+            try { return await operation().ConfigureAwait(false); }
             finally { Volatile.Write(ref activeManualRecycle, 0); }
         });
     }
 
-    private async Task<ManualRecycleResult> RecycleObservedAsync(ManualObservation observation, CleanItem item,
+    private Task<ManualRecycleResult> RecycleObservedAsync(ManualObservation observation, CleanItem item,
         ManualPermanentCommitGate commitGate, CancellationToken token,
         Func<string, Func<bool>, CancellationToken, Task<RecycleResult>> transport)
     {
@@ -86,58 +96,28 @@ public sealed partial class WindowsScanner
             new(item.FullPath, ManualRecycleStatus.NotProcessed, reason, StopsBatch: true);
         ManualRecycleResult Reject(ManualPermanentReason reason, SkipReason? detail = null, bool stop = false) =>
             new(item.FullPath, ManualRecycleStatus.Rejected, reason, detail, StopsBatch: stop);
-        ManualRecycleResult Unknown(string? detail = null) =>
-            new(item.FullPath, ManualRecycleStatus.Indeterminate, ShellDetail: detail, StopsBatch: true);
-
         if (!TryRecyclePath(item.FullPath, out var file))
-            return Reject(ManualPermanentReason.Ineligible, SkipReason.AmbiguousPath);
+            return Task.FromResult(Reject(ManualPermanentReason.Ineligible, SkipReason.AmbiguousPath));
         var target = new PhysicalPath(item.Identity.VolumeId, file.Parts);
         var root = plan.Roots.SingleOrDefault(r => r.Target.Physical.Contains(target));
         if (root is null || root.Target.Physical.Parts.Length >= file.Parts.Length)
-            return Stop(ManualPermanentReason.InvalidObservation);
+            return Task.FromResult(Stop(ManualPermanentReason.InvalidObservation));
         var parentPath = new ScanPath(Path.GetDirectoryName(file.Value)!, file.Parts[..^1]);
         var name = file.Parts[^1];
 
         if (ValidateForHandoff() is { } preflight)
-            return preflight;
+            return Task.FromResult(preflight);
         lock (ownerLock)
             if (!ReferenceEquals(observation, manualObservation))
-                return Stop(ManualPermanentReason.InvalidObservation);
+                return Task.FromResult(Stop(ManualPermanentReason.InvalidObservation));
         if (token.IsCancellationRequested)
-            return Stop(ManualPermanentReason.Cancelled);
+            return Task.FromResult(Stop(ManualPermanentReason.Cancelled));
+        return SettleManualFileRecycleAsync(file.Value, token, AdmitAtPreDelete, OriginalStillVerified, transport);
 
-        var invoked = 0;
-        var approved = false;
-        ManualRecycleResult? admissionRefusal = null;
-        RecycleResult native;
-        try { native = await transport(file.Value, ApproveAtPreDelete, token).ConfigureAwait(false); }
-        catch (Exception) { return Unknown(); } // A transport failure is not proof of no mutation.
-
-        return native.Status switch
+        ManualRecycleResult? AdmitAtPreDelete()
         {
-            // A late stop never discards a valid receipt for the item already committed.
-            RecycleStatus.Recycled when approved => new(item.FullPath, ManualRecycleStatus.Recycled,
-                StopsBatch: token.IsCancellationRequested),
-            // Refused without a callback is a pre-admission refusal. Once admitted, a
-            // generic refusal (with no receipt or terminal cancellation) is ambiguous.
-            RecycleStatus.Refused when invoked == 0 => OriginalStillVerified()
-                ? new(item.FullPath, ManualRecycleStatus.RefusedOriginalVerified, ShellDetail: native.Detail,
-                    StopsBatch: token.IsCancellationRequested)
-                : Unknown(native.Detail),
-            RecycleStatus.Cancelled => CancelledAfterSettlement(native.Detail),
-            RecycleStatus.AdmissionRefused when !approved => admissionRefusal is
-                { Reason: not ManualPermanentReason.Cancelled } refusal ? refusal :
-                token.IsCancellationRequested || admissionRefusal is not null ? CancelledAfterSettlement(native.Detail) :
-                Unknown(native.Detail),
-            _ => Unknown(native.Detail)
-        };
-
-        bool ApproveAtPreDelete()
-        {
-            if (Interlocked.Exchange(ref invoked, 1) != 0)
-                return false;
-            if ((admissionRefusal = ValidateForHandoff()) is not null)
-                return false;
+            if (ValidateForHandoff() is { } rejection)
+                return rejection;
 
             // Only here, in the immediate native PreDeleteItem callback, can this
             // no-op authorize returning S_OK. It is not approval to queue Shell work.
@@ -145,13 +125,7 @@ public sealed partial class WindowsScanner
             // ownerLock *inside* that turn for the observation/token check only.
             var decision = PermanentCommit.Run(ownerLock, () => ReferenceEquals(observation, manualObservation),
                 token, commitGate, static () => { });
-            if (decision != ManualPermanentReason.None)
-            {
-                admissionRefusal = Stop(decision);
-                return false;
-            }
-            approved = true;
-            return true;
+            return decision == ManualPermanentReason.None ? null : Stop(decision);
         }
 
         ManualRecycleResult? ValidateForHandoff()
@@ -190,11 +164,6 @@ public sealed partial class WindowsScanner
             }
         }
 
-        ManualRecycleResult CancelledAfterSettlement(string? detail) => OriginalStillVerified()
-            ? new(item.FullPath, ManualRecycleStatus.CancelledOriginalVerified, ManualPermanentReason.Cancelled,
-                ShellDetail: detail, StopsBatch: true)
-            : Unknown(detail);
-
         bool OriginalStillVerified()
         {
             // Cancellation/invalidation stops admission, not this read-only check.
@@ -228,6 +197,58 @@ public sealed partial class WindowsScanner
             RequireSameTemporary(read, policy.Catalog, item);
             Native.RequireManualDrive(file.Drive, item.Identity.VolumeId);
         }
+    }
+
+    // Transport and receipt handling are common; neither validator can grant authority to the other.
+    private static async Task<ManualRecycleResult> SettleManualFileRecycleAsync(string path, CancellationToken token,
+        Func<ManualRecycleResult?> admitAtPreDelete, Func<bool> originalStillVerified,
+        Func<string, Func<bool>, CancellationToken, Task<RecycleResult>> transport)
+    {
+        const int unused = 0, checking = 1, admitted = 2, refused = 3, closed = 4;
+        var state = unused;
+        ManualRecycleResult? admissionRefusal = null;
+        int settled;
+        RecycleResult native;
+        try { native = await transport(path, Approve, token).ConfigureAwait(false); }
+        catch (Exception) { return Unknown(); } // Failure is not proof of no mutation.
+        finally { settled = Interlocked.Exchange(ref state, closed); }
+
+        return native.Status switch
+        {
+            // A late stop never discards a valid receipt for the item already committed.
+            RecycleStatus.Recycled when settled == admitted => new(path, ManualRecycleStatus.Recycled,
+                StopsBatch: token.IsCancellationRequested),
+            RecycleStatus.Refused when settled == unused => originalStillVerified()
+                ? new(path, ManualRecycleStatus.RefusedOriginalVerified, ShellDetail: native.Detail,
+                    StopsBatch: token.IsCancellationRequested)
+                : Unknown(native.Detail),
+            RecycleStatus.Cancelled => CancelledAfterSettlement(native.Detail),
+            RecycleStatus.AdmissionRefused when settled == refused => admissionRefusal is
+                { Reason: not ManualPermanentReason.Cancelled } refusal ? refusal : CancelledAfterSettlement(native.Detail),
+            RecycleStatus.AdmissionRefused when settled == unused && token.IsCancellationRequested =>
+                CancelledAfterSettlement(native.Detail),
+            _ => Unknown(native.Detail)
+        };
+
+        bool Approve()
+        {
+            if (Interlocked.CompareExchange(ref state, checking, unused) != unused)
+                return false;
+            if ((admissionRefusal = admitAtPreDelete()) is not null)
+            {
+                Interlocked.CompareExchange(ref state, refused, checking);
+                return false;
+            }
+            return Interlocked.CompareExchange(ref state, admitted, checking) == checking;
+        }
+
+        ManualRecycleResult CancelledAfterSettlement(string? detail) => originalStillVerified()
+            ? new(path, ManualRecycleStatus.CancelledOriginalVerified, ManualPermanentReason.Cancelled,
+                ShellDetail: detail, StopsBatch: true)
+            : Unknown(detail);
+
+        ManualRecycleResult Unknown(string? detail = null) =>
+            new(path, ManualRecycleStatus.Indeterminate, ShellDetail: detail, StopsBatch: true);
     }
 
     private static bool IsReadFailure(Exception error) =>

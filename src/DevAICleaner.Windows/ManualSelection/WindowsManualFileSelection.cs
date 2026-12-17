@@ -82,6 +82,23 @@ public sealed partial class WindowsScanner
     private ManualFileCheck ReadManualFile(ManualObservation owned, ScanResult observation, SavedManualSource saved,
         string fullPath, ScanSettings session, ScanWait wait, CancellationToken token)
     {
+        return ReadManualFileCore(owned, observation, saved, fullPath, session, wait, token, GitCheck);
+
+        void GitCheck(NodeChain chain, WindowsNode leaf, Action check, bool final)
+        {
+            if (final)
+                for (var index = 0; index < chain.Nodes.Count; index++)
+                    CheckLocalGit(chain, index, true, owned.Plan, check);
+            else
+                for (var index = chain.Nodes.Count - 1; index >= 0; index--)
+                    CheckLocalGit(chain, index, false, owned.Plan, check);
+        }
+    }
+
+    private ManualFileCheck ReadManualFileCore(ManualObservation owned, ScanResult observation, SavedManualSource saved,
+        string fullPath, ScanSettings session, ScanWait wait, CancellationToken token,
+        Action<NodeChain, WindowsNode, Action, bool> gitCheck)
+    {
         const CleanMode mode = CleanMode.AiDev;
         var plan = owned.Plan;
         var anchor = plan.Roots[0].Target;
@@ -122,8 +139,7 @@ public sealed partial class WindowsScanner
                 throw new ScanIoException(rejected);
             leaf.RequireUnnamedStream();
 
-            for (var index = chain.Nodes.Count - 1; index >= 0; index--)
-                CheckLocalGit(chain, index, final: false);
+            gitCheck(chain, leaf, Check, false);
 
             BeforeManualFileFinalChecks?.Invoke();
             var (current, latest, currentSettings) = ReadPolicy(catalog);
@@ -132,10 +148,8 @@ public sealed partial class WindowsScanner
                 throw new ScanPolicyException(SkipReason.ProtectionUnavailable);
             VerifySaved();
 
-            // Recheck the marker names on the same held directories, unconditionally.
-            // An unrelated sibling can change a directory stamp between the two passes.
-            for (var index = 0; index < chain.Nodes.Count; index++)
-                CheckLocalGit(chain, index, final: true);
+            // Repeat the specific Git observation on the same held chain after policy rechecks.
+            gitCheck(chain, leaf, Check, true);
             Check();
             leaf.GuardChain();
             leaf.RequireLiveFileIdentity();
@@ -153,27 +167,6 @@ public sealed partial class WindowsScanner
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or SecurityException)
         {
             return new(null, SkipReason.ObjectUnavailable);
-        }
-
-        void CheckLocalGit(NodeChain chain, int index, bool final)
-        {
-            Check();
-            var directory = chain.Nodes[index];
-            if (final)
-                directory.RequireLiveFileIdentity();
-            var before = directory.ReadStamp();
-            if (before.Created != plan.ExplicitFileAncestors[index].CreationFileTime)
-                throw new ScanIoException(SkipReason.ObjectChanged);
-            try { ManualFileGit.RequireNoLocalEvidence(directory, Check); }
-            catch (ScanIoException ex) when (final && ex.Reason == SkipReason.GitMetadata)
-            {
-                // A marker observed after a clean first pass invalidates that observation.
-                throw new ScanIoException(SkipReason.GitUnverified);
-            }
-            Check();
-            // A change during the probes themselves still makes their result inconclusive.
-            if (directory.ReadStamp() != before)
-                throw new ScanIoException(SkipReason.GitUnverified);
         }
 
         void Check()
@@ -213,6 +206,25 @@ public sealed partial class WindowsScanner
             Check();
             return (current, snapshot, settingsPath);
         }
+    }
+
+    private static void CheckLocalGit(NodeChain chain, int index, bool final, PreparedManualScan plan, Action check)
+    {
+        check();
+        var directory = chain.Nodes[index];
+        if (final)
+            directory.RequireLiveFileIdentity();
+        var before = directory.ReadStamp();
+        if (before.Created != plan.ExplicitFileAncestors[index].CreationFileTime)
+            throw new ScanIoException(SkipReason.ObjectChanged);
+        try { ManualFileGit.RequireNoLocalEvidence(directory, check); }
+        catch (ScanIoException ex) when (final && ex.Reason == SkipReason.GitMetadata)
+        {
+            throw new ScanIoException(SkipReason.GitUnverified);
+        }
+        check();
+        if (directory.ReadStamp() != before)
+            throw new ScanIoException(SkipReason.GitUnverified);
     }
 
     private static ManualPathComponent ManualFileComponent(WindowsNode node) =>

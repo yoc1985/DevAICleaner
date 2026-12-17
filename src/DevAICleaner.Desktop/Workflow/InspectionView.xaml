@@ -1,6 +1,8 @@
 <UserControl x:Class="DevAICleaner.Desktop.Workflow.InspectionView"
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:core="clr-namespace:DevAICleaner.Core;assembly=DevAICleaner.Core"
+             xmlns:workflow="clr-namespace:DevAICleaner.Desktop.Workflow"
              AutomationProperties.AutomationId="InspectionWorkspace"
              AutomationProperties.Name="Inspección y simulación"
              Background="{DynamicResource {x:Static SystemColors.WindowBrushKey}}"
@@ -23,6 +25,26 @@
             <Setter Property="Margin" Value="0,0,8,4" />
             <Setter Property="Padding" Value="8,3" />
             <Setter Property="FocusVisualStyle" Value="{StaticResource KeyboardFocus}" />
+        </Style>
+        <Style x:Key="PathNavigationButton" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+            <Setter Property="Margin" Value="4,0,0,0" />
+            <Setter Property="Padding" Value="6,1" />
+            <Setter Property="VerticalAlignment" Value="Center" />
+            <Style.Triggers>
+                <DataTrigger Binding="{Binding CommandParameter.Text, RelativeSource={RelativeSource Self}, FallbackValue=''}" Value="">
+                    <Setter Property="IsEnabled" Value="False" />
+                </DataTrigger>
+            </Style.Triggers>
+        </Style>
+        <Style x:Key="PathStartButton" TargetType="Button" BasedOn="{StaticResource PathNavigationButton}">
+            <Setter Property="Content" Value="Inicio" />
+            <Setter Property="ToolTip" Value="Desplazar el campo hasta el inicio de la ruta." />
+            <EventSetter Event="Click" Handler="PathStart_Click" />
+        </Style>
+        <Style x:Key="PathEndButton" TargetType="Button" BasedOn="{StaticResource PathNavigationButton}">
+            <Setter Property="Content" Value="Final" />
+            <Setter Property="ToolTip" Value="Desplazar el campo hasta el final de la ruta." />
+            <EventSetter Event="Click" Handler="PathEnd_Click" />
         </Style>
         <Style TargetType="DataGrid">
             <Setter Property="AutoGenerateColumns" Value="False" />
@@ -83,7 +105,8 @@
                                 <ListBox x:Name="RootList" Height="56" Margin="0,4"
                                          AutomationProperties.AutomationId="InspectionRoots"
                                          AutomationProperties.Name="Carpetas elegidas"
-                                         ScrollViewer.HorizontalScrollBarVisibility="Auto" ItemsSource="{Binding Roots}" />
+                                         ScrollViewer.HorizontalScrollBarVisibility="Auto" ItemsSource="{Binding Roots}"
+                                         SelectedItem="{Binding SelectedProjectRoot, Mode=TwoWay}" />
                                 <WrapPanel>
                                     <Button Content="Agregar _carpetas…" Click="AddRoots_Click"
                                             AutomationProperties.AutomationId="InspectionAddRoots" />
@@ -99,7 +122,12 @@
                                             </Style>
                                         </Button.Style>
                                     </Button>
+                                    <Button Content="Revisar solo la carpeta seleccionada"
+                                            Command="{Binding FocusProjectCommand}" IsDefault="False"
+                                            AutomationProperties.AutomationId="InspectionFocusProject"
+                                            AutomationProperties.HelpText="Descarta los resultados y retira las demás carpetas del alcance, sin eliminarlas. Cambia a IA y desarrollo; revise el alcance y vuelva a analizar." />
                                 </WrapPanel>
+                                <TextBlock TextWrapping="Wrap" Text="Revisar solo la carpeta seleccionada descarta los resultados y retira las demás carpetas del alcance, sin eliminarlas; deberá revisar el alcance y analizar de nuevo en IA y desarrollo." />
                             </StackPanel>
                             <StackPanel Visibility="{Binding IsVolumeScope, Converter={StaticResource BooleanToVisibility}}">
                                 <Label Content="_Unidades (por ejemplo: C:\; D:\)" Target="{Binding ElementName=VolumeInput}" />
@@ -287,10 +315,63 @@
                             <TextBlock Text="{Binding ProjectFolderPreview.Guidance}" TextWrapping="Wrap" Margin="0,2,0,4"
                                        AutomationProperties.AutomationId="InspectionMarkedProjectFolderAvailability" />
                         </StackPanel>
-                        <TextBox Text="{Binding ProjectFolderActionReport, Mode=OneWay, TargetNullValue=''}" TextWrapping="Wrap"
+                        <Label x:Name="ProjectFolderOutcomeHeading" Target="{Binding ElementName=ProjectFolderOutcome}"
+                               AutomationProperties.HeadingLevel="Level2"
+                               Visibility="{Binding Visibility, ElementName=ProjectFolderOutcome, FallbackValue=Collapsed}">
+                            <Label.Style>
+                                <Style TargetType="Label">
+                                    <Setter Property="Content" Value="Resultado de carpetas de pro_yecto:" />
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding ProjectFolderOutcome.IsFromPriorScope}" Value="True">
+                                            <Setter Property="Content" Value="Resultado de carpetas de pro_yecto de un alcance anterior:" />
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </Label.Style>
+                        </Label>
+                        <TextBox x:Name="ProjectFolderOutcome"
+                                 Text="{Binding ProjectFolderOutcome.Text, Mode=OneWay, TargetNullValue='', FallbackValue=''}" TextWrapping="Wrap"
                                  IsReadOnly="True" MaxHeight="110" VerticalScrollBarVisibility="Auto"
                                  AutomationProperties.Name="Rutas exactas y resultados de las carpetas"
-                                 AutomationProperties.AutomationId="InspectionProjectFolderOutcome" />
+                                 AutomationProperties.LabeledBy="{Binding ElementName=ProjectFolderOutcomeHeading}"
+                                 AutomationProperties.AutomationId="InspectionProjectFolderOutcome">
+                            <TextBox.Style>
+                                <Style TargetType="TextBox">
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding Text, RelativeSource={RelativeSource Self}}" Value="">
+                                            <Setter Property="Visibility" Value="Collapsed" />
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </TextBox.Style>
+                        </TextBox>
+                        <WrapPanel Margin="0,6,0,0">
+                            <Button Content="Simular carpetas marcadas" Command="{Binding SimulateMarkedProjectFoldersCommand}"
+                                    IsDefault="False" AutomationProperties.AutomationId="InspectionSimulateMarkedProjectFolders"
+                                    AutomationProperties.Name="Simular carpetas marcadas"
+                                    AutomationProperties.HelpText="{Binding ProjectFolderSimulationGuidance}" />
+                            <Button Content="Cancelar simulación" Command="{Binding CancelProjectFolderSimulationCommand}"
+                                    IsDefault="False" AutomationProperties.AutomationId="InspectionCancelProjectFolderSimulation"
+                                    Visibility="{Binding IsProjectFolderSimulationRunning, Converter={StaticResource BooleanToVisibility}, FallbackValue=Collapsed}" />
+                        </WrapPanel>
+                        <TextBlock Text="{Binding ProjectFolderSimulationGuidance}" TextWrapping="Wrap" Margin="0,2,0,4"
+                                   AutomationProperties.AutomationId="InspectionProjectFolderSimulationGuidance" />
+                        <StackPanel>
+                            <StackPanel.Style>
+                                <Style TargetType="StackPanel">
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding ProjectFolderSimulationResults, FallbackValue={x:Null}}" Value="{x:Null}">
+                                            <Setter Property="Visibility" Value="Collapsed" />
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </StackPanel.Style>
+                            <Label Content="Resultado de la simulación de carpetas:" Target="{Binding ElementName=FolderSimulationResults}" />
+                            <TextBox x:Name="FolderSimulationResults" Text="{Binding ProjectFolderSimulationResults, Mode=OneWay, TargetNullValue=''}"
+                                     IsReadOnly="True" TextWrapping="Wrap" MaxHeight="110" VerticalScrollBarVisibility="Auto"
+                                     AutomationProperties.AutomationId="InspectionProjectFolderSimulationResults"
+                                     AutomationProperties.Name="Rutas completas y resultados de la simulación de carpetas" />
+                        </StackPanel>
                     </StackPanel>
                 </GroupBox>
 
@@ -331,7 +412,22 @@
                                 AutomationProperties.AutomationId="InspectionOpenFolder"
                                 AutomationProperties.HelpText="Requiere que el escáner pueda volver a comprobar el elemento." />
                     </WrapPanel>
-                    <TextBlock Text="{Binding SelectionText}" AutomationProperties.AutomationId="InspectionSelection" />
+                    <WrapPanel>
+                        <TextBlock x:Name="ResultsStatusLine" Text="{Binding ResultsStatusText, FallbackValue=''}"
+                                   Focusable="False" TextWrapping="Wrap" Margin="0,0,10,0"
+                                   AutomationProperties.LiveSetting="Polite" AutomationProperties.AutomationId="InspectionResultsStatus">
+                            <TextBlock.Style>
+                                <Style TargetType="TextBlock">
+                                    <Style.Triggers>
+                                        <Trigger Property="Text" Value="">
+                                            <Setter Property="Visibility" Value="Collapsed" />
+                                        </Trigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </TextBlock.Style>
+                        </TextBlock>
+                        <TextBlock Text="{Binding MarkSummaryText}" AutomationProperties.AutomationId="InspectionSelection" />
+                    </WrapPanel>
                     <TextBlock TextWrapping="Wrap"
                                Text="Riesgo medio: marque individualmente. La fecha indica modificación, no uso. Los bytes lógicos no estiman el espacio que se liberaría." />
                     <DockPanel Margin="0,3,0,0">
@@ -346,7 +442,7 @@
                           AutomationProperties.AutomationId="InspectionManualFiles">
                     <StackPanel Margin="6" KeyboardNavigation.TabNavigation="Continue">
                         <TextBlock TextWrapping="Wrap" Margin="0,0,0,4"
-                                   Text="Solo lectura. Esta lista no contiene recomendaciones ni autoriza acciones sobre los archivos." />
+                                   Text="Solo lectura. Elija un archivo por vez y marque los que quiera comprobar. La Papelera y la eliminación permanente no están disponibles en esta lista." />
                         <WrapPanel>
                             <Button x:Name="PickManualFile" Content="_Elegir un archivo" Command="{Binding PickManualFileCommand}"
                                     AutomationProperties.AutomationId="InspectionPickManualFile" />
@@ -355,11 +451,15 @@
                                     AutomationProperties.AutomationId="InspectionRemoveManualFile" />
                             <Button Content="_Vaciar lista manual" Command="{Binding ClearManualFilesCommand}"
                                     AutomationProperties.AutomationId="InspectionClearManualFiles" />
+                            <Button x:Name="SimulateManualFiles" Content="_Simular selección manual" Command="{Binding SimulateManualFilesCommand}"
+                                    AutomationProperties.AutomationId="InspectionSimulateManualFiles" />
+                            <Button Content="Cancelar simulación _manual" Command="{Binding CancelManualSimulationCommand}"
+                                    AutomationProperties.AutomationId="InspectionCancelManualSimulation" />
                         </WrapPanel>
                         <TextBlock x:Name="ManualFileStatus" TextWrapping="Wrap" Text="{Binding ManualFiles.Status}"
                                    AutomationProperties.AutomationId="InspectionManualFileStatus"
                                    AutomationProperties.Name="{Binding ManualFiles.Status}" />
-                        <ListBox x:Name="ManualFilesList" MaxHeight="110" Margin="0,4" ItemsSource="{Binding ManualFiles.Rows}"
+                        <ListBox x:Name="ManualFilesList" MaxHeight="110" Margin="0,4" ItemsSource="{Binding ManualFiles.RowsForBinding}"
                                  IsSynchronizedWithCurrentItem="False" ScrollViewer.HorizontalScrollBarVisibility="Auto"
                                  AutomationProperties.AutomationId="InspectionManualFilesList"
                                  AutomationProperties.Name="Archivos de selección manual, solo lectura">
@@ -371,31 +471,172 @@
                             </ListBox.ItemContainerStyle>
                             <ListBox.ItemTemplate>
                                 <DataTemplate>
-                                    <StackPanel Orientation="Horizontal">
-                                        <TextBlock Text="{Binding FullPath}" />
-                                        <TextBlock Text="{Binding State}" Margin="12,0,0,0" />
-                                    </StackPanel>
+                                    <workflow:ManualFileMarkCheckBox
+                                        Content="{Binding FullPath}" IsChecked="{Binding IsMarked, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                        IsEnabled="{Binding DataContext.CanEditManualFiles, RelativeSource={RelativeSource AncestorType=ListBox}}"
+                                        FocusVisualStyle="{StaticResource KeyboardFocus}"
+                                        AutomationProperties.AutomationId="InspectionManualFileMark"
+                                        AutomationProperties.Name="{Binding FullPath, StringFormat='Incluir en la simulación manual: {0}'}">
+                                        <CheckBox.ContentTemplate>
+                                            <DataTemplate>
+                                                <TextBlock Text="{Binding}" />
+                                            </DataTemplate>
+                                        </CheckBox.ContentTemplate>
+                                    </workflow:ManualFileMarkCheckBox>
                                 </DataTemplate>
                             </ListBox.ItemTemplate>
                         </ListBox>
-                        <DockPanel>
-                            <Label DockPanel.Dock="Left" Content="Ruta _exacta:" Target="{Binding ElementName=ManualFilePath}" />
-                            <TextBox x:Name="ManualFilePath" IsReadOnly="True"
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <Label Content="Ruta _exacta:" Target="{Binding ElementName=ManualFilePath}" />
+                            <TextBox x:Name="ManualFilePath" Grid.Column="1" IsReadOnly="True" TextChanged="Path_TextChanged"
                                      Text="{Binding SelectedItem.FullPath, ElementName=ManualFilesList, Mode=OneWay, FallbackValue=''}"
                                      AutomationProperties.AutomationId="InspectionManualFilePath"
                                      AutomationProperties.Name="Ruta exacta del archivo de selección manual" />
-                        </DockPanel>
+                            <StackPanel Grid.Column="2" Orientation="Horizontal">
+                                <Button x:Name="ManualFilePathStart" Style="{StaticResource PathStartButton}"
+                                        CommandParameter="{Binding ElementName=ManualFilePath}"
+                                        AutomationProperties.Name="Ir al inicio de la ruta del archivo manual" />
+                                <Button x:Name="ManualFilePathEnd" Style="{StaticResource PathEndButton}"
+                                        CommandParameter="{Binding ElementName=ManualFilePath}"
+                                        AutomationProperties.Name="Ir al final de la ruta del archivo manual" />
+                            </StackPanel>
+                        </Grid>
+                        <GroupBox Header="Vista previa de la selección manual" Margin="0,6,0,0"
+                                  Visibility="{Binding ManualFiles.HasPreview, Converter={StaticResource BooleanToVisibility}}"
+                                  AutomationProperties.AutomationId="InspectionManualSimulationPreview">
+                            <StackPanel Margin="4">
+                                <TextBlock Text="{Binding ManualFiles.Preview.Summary}" TextWrapping="Wrap" />
+                                <TextBlock Text="Una coincidencia indica que no se detectaron indicios locales de Git. No demuestra que el archivo no esté versionado."
+                                           TextWrapping="Wrap" Margin="0,2,0,0" />
+                                <DataGrid x:Name="ManualSimulationResults" ItemsSource="{Binding ManualFiles.Preview.Entries}"
+                                          MaxHeight="132" Margin="0,4"
+                                          AutomationProperties.AutomationId="InspectionManualSimulationResults"
+                                          AutomationProperties.Name="Resultados por archivo de la simulación manual">
+                                    <DataGrid.Columns>
+                                        <DataGridTextColumn Header="Ruta exacta" Binding="{Binding FullPath}" Width="2*" MinWidth="155" />
+                                        <DataGridTextColumn Header="Resultado" Binding="{Binding Outcome}" Width="2*" MinWidth="190">
+                                            <DataGridTextColumn.ElementStyle>
+                                                <Style TargetType="TextBlock">
+                                                    <Setter Property="TextWrapping" Value="Wrap" />
+                                                </Style>
+                                            </DataGridTextColumn.ElementStyle>
+                                        </DataGridTextColumn>
+                                        <DataGridTextColumn Header="Bytes lógicos" Binding="{Binding CheckedLogicalBytes}" Width="105" />
+                                    </DataGrid.Columns>
+                                </DataGrid>
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <Label Content="Ruta del resultado:" Target="{Binding ElementName=ManualSimulationPath}" />
+                                    <TextBox x:Name="ManualSimulationPath" Grid.Column="1" IsReadOnly="True" TextChanged="Path_TextChanged"
+                                             Text="{Binding SelectedItem.FullPath, ElementName=ManualSimulationResults, Mode=OneWay, FallbackValue=''}"
+                                             AutomationProperties.AutomationId="InspectionManualSimulationPath"
+                                             AutomationProperties.Name="Ruta exacta del resultado manual" />
+                                    <StackPanel Grid.Column="2" Orientation="Horizontal">
+                                        <Button x:Name="ManualSimulationPathStart" Style="{StaticResource PathStartButton}"
+                                                CommandParameter="{Binding ElementName=ManualSimulationPath}"
+                                                AutomationProperties.Name="Ir al inicio de la ruta del resultado manual" />
+                                        <Button x:Name="ManualSimulationPathEnd" Style="{StaticResource PathEndButton}"
+                                                CommandParameter="{Binding ElementName=ManualSimulationPath}"
+                                                AutomationProperties.Name="Ir al final de la ruta del resultado manual" />
+                                    </StackPanel>
+                                </Grid>
+                            </StackPanel>
+                        </GroupBox>
+                    </StackPanel>
+                </GroupBox>
+
+                <GroupBox Header="Revisión Git de un archivo del proyecto" Margin="0,6,0,4"
+                          Visibility="{Binding ManualFiles.Available, Converter={StaticResource BooleanToVisibility}}"
+                          AutomationProperties.AutomationId="InspectionManualProjectFileReview">
+                    <StackPanel Margin="6">
+                        <TextBlock TextWrapping="Wrap" Margin="0,0,0,4"
+                                   Text="Elija un archivo directo de la carpeta aprobada. La revisión es de solo lectura y no verifica otros repositorios." />
+                        <Button x:Name="ReviewManualProjectFile" Content="Revisar un arc_hivo del proyecto"
+                                Command="{Binding ReviewManualProjectFileCommand}" HorizontalAlignment="Left"
+                                AutomationProperties.AutomationId="InspectionReviewManualProjectFile" />
+                        <TextBlock x:Name="ManualProjectFileReviewStatus" TextWrapping="Wrap"
+                                   Text="{Binding ManualProjectFileReview.Status, FallbackValue=''}"
+                                   AutomationProperties.AutomationId="InspectionManualProjectFileReviewStatus" />
+                        <Grid Margin="0,4,0,0">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <Label Content="Ruta exacta:" Target="{Binding ElementName=ManualProjectFileReviewPath}" />
+                            <TextBox x:Name="ManualProjectFileReviewPath" Grid.Column="1" IsReadOnly="True"
+                                     IsReadOnlyCaretVisible="True" TextChanged="Path_TextChanged"
+                                     Text="{Binding ManualProjectFileReview.FullPath, Mode=OneWay, FallbackValue=''}"
+                                     AutomationProperties.AutomationId="InspectionManualProjectFileReviewPath"
+                                     AutomationProperties.Name="Ruta exacta del archivo revisado" />
+                            <StackPanel Grid.Column="2" Orientation="Horizontal">
+                                <Button Style="{StaticResource PathStartButton}"
+                                        CommandParameter="{Binding ElementName=ManualProjectFileReviewPath}"
+                                        AutomationProperties.Name="Ir al inicio de la ruta del archivo revisado" />
+                                <Button Style="{StaticResource PathEndButton}"
+                                        CommandParameter="{Binding ElementName=ManualProjectFileReviewPath}"
+                                        AutomationProperties.Name="Ir al final de la ruta del archivo revisado" />
+                            </StackPanel>
+                        </Grid>
                     </StackPanel>
                 </GroupBox>
             </StackPanel>
         </ScrollViewer>
 
-        <DataGrid x:Name="ResultsGrid" Grid.Row="1" ItemsSource="{Binding VisibleRows}"
+        <DataGrid x:Name="ResultsGrid" Grid.Row="1" ItemsSource="{Binding VisibleRows, NotifyOnTargetUpdated=True}"
                   SelectedItem="{Binding FocusedRow, Mode=TwoWay}" Sorting="ResultsGrid_Sorting"
+                  TargetUpdated="ResultsGrid_TargetUpdated"
                   AutomationProperties.AutomationId="InspectionResults"
                   AutomationProperties.Name="Resultados del análisis">
             <DataGrid.Columns>
-                <DataGridTextColumn Header="Marca" Binding="{Binding MarkText}" Width="85" CanUserSort="False" />
+                <DataGridTemplateColumn Header="Marca" Width="Auto" MinWidth="85" CanUserSort="False">
+                    <DataGridTemplateColumn.CellTemplate>
+                        <DataTemplate>
+                            <Grid>
+                                <TextBlock x:Name="ResultMarkText" Text="{Binding MarkText}" />
+                                <workflow:InspectionResultMarkButton x:Name="ResultMarkButton" Visibility="Collapsed"
+                                        Command="{Binding DataContext.ToggleResultMarkCommand, RelativeSource={RelativeSource AncestorType=DataGrid}}"
+                                        CommandParameter="{Binding}" AutomationProperties.AutomationId="InspectionResultMark"
+                                        AutomationProperties.ItemStatus="{Binding MarkText}">
+                                    <workflow:InspectionResultMarkButton.Style>
+                                        <Style TargetType="workflow:InspectionResultMarkButton" BasedOn="{StaticResource {x:Type Button}}">
+                                            <Setter Property="Margin" Value="2,1" />
+                                            <Setter Property="Padding" Value="6,1" />
+                                            <Setter Property="Content" Value="Marcar" />
+                                            <Setter Property="AutomationProperties.Name" Value="{Binding FullPath, StringFormat='Marcar para revisión: {0}'}" />
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding IsMarked}" Value="True">
+                                                    <Setter Property="Content" Value="Quitar marca" />
+                                                    <Setter Property="AutomationProperties.Name" Value="{Binding FullPath, StringFormat='Quitar marca de revisión: {0}'}" />
+                                                </DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </workflow:InspectionResultMarkButton.Style>
+                                </workflow:InspectionResultMarkButton>
+                            </Grid>
+                            <DataTemplate.Triggers>
+                                <MultiDataTrigger>
+                                    <MultiDataTrigger.Conditions>
+                                        <Condition Binding="{Binding DataContext.Mode, RelativeSource={RelativeSource AncestorType=DataGrid}}"
+                                                   Value="{x:Static core:CleanMode.General}" />
+                                        <Condition Binding="{Binding DataContext.IsFolderScope, RelativeSource={RelativeSource AncestorType=DataGrid}}" Value="True" />
+                                    </MultiDataTrigger.Conditions>
+                                    <Setter TargetName="ResultMarkText" Property="Visibility" Value="Collapsed" />
+                                    <Setter TargetName="ResultMarkButton" Property="Visibility" Value="Visible" />
+                                </MultiDataTrigger>
+                            </DataTemplate.Triggers>
+                        </DataTemplate>
+                    </DataGridTemplateColumn.CellTemplate>
+                </DataGridTemplateColumn>
                 <DataGridTextColumn Header="Nombre" Binding="{Binding Name}" Width="150" CanUserSort="False" />
                 <DataGridTextColumn Header="Tipo" Binding="{Binding ItemType}" Width="155" CanUserSort="False" />
                 <DataGridTextColumn Header="Ruta completa" Binding="{Binding FullPath}" Width="300" CanUserSort="False" />
@@ -480,76 +721,134 @@
                            AutomationProperties.AutomationId="InspectionCleanupProgress" />
             </DockPanel>
         </StackPanel>
-        <TabControl x:Name="DetailsTabs" Grid.Row="3">
-            <TabItem Header="Selección marcada">
-                <DataGrid ItemsSource="{Binding ActionRows}" CanUserSortColumns="False"
-                          AutomationProperties.Name="Disponibilidad de acciones para toda la selección marcada, incluidas las filas ocultas">
-                    <DataGrid.Columns>
-                        <DataGridTextColumn Header="Ruta completa" Binding="{Binding FullPath}" Width="260" />
-                        <DataGridTextColumn Header="Simular" Binding="{Binding EligibilityText}" Width="165" />
-                        <DataGridTextColumn x:Name="MarkedRecycleColumn" Header="Mover a Papelera" Binding="{Binding RecyclingText}" Width="240" />
-                        <DataGridTextColumn x:Name="MarkedDeleteColumn" Header="Eliminar permanentemente" Binding="{Binding PermanentDeleteText}" Width="240" />
-                    </DataGrid.Columns>
-                </DataGrid>
-            </TabItem>
-            <TabItem Header="Detalle de simulación">
-                <DataGrid ItemsSource="{Binding Preview.Entries}" CanUserSortColumns="False"
-                          AutomationProperties.AutomationId="InspectionPreview"
-                          AutomationProperties.Name="Detalle completo de la simulación">
-                    <DataGrid.Columns>
-                        <DataGridTextColumn Header="Nombre" Binding="{Binding Name}" Width="150" />
-                        <DataGridTextColumn Header="Ruta completa" Binding="{Binding FullPath}" Width="300" />
-                        <DataGridTextColumn Header="Resultado" Binding="{Binding Outcome}" Width="300" />
-                        <DataGridTextColumn Header="Bytes lógicos" Binding="{Binding EstimatedBytes, StringFormat=N0}" Width="112" />
-                        <DataGridTextColumn x:Name="SimulatedRecycleColumn" Header="Mover a Papelera" Binding="{Binding RecyclingText}" Width="240" />
-                        <DataGridTextColumn x:Name="SimulatedDeleteColumn" Header="Eliminar permanentemente" Binding="{Binding PermanentDeleteText}" Width="240" />
-                    </DataGrid.Columns>
-                </DataGrid>
-            </TabItem>
-            <TabItem x:Name="CleanupResultsTab" Header="Resultado de limpieza"
-                     Visibility="{Binding HasCleanupReport, Converter={StaticResource BooleanToVisibility}, FallbackValue=Collapsed}"
-                     AutomationProperties.AutomationId="InspectionCleanupReport">
-                <Grid>
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="3*" />
-                        <ColumnDefinition Width="2*" />
-                    </Grid.ColumnDefinitions>
-                    <ListBox x:Name="CleanupOutcomes" ItemsSource="{Binding LastCleanup.Entries}" SelectedIndex="0"
-                             ScrollViewer.HorizontalScrollBarVisibility="Disabled" ScrollViewer.CanContentScroll="True"
-                             VirtualizingPanel.VirtualizationMode="Recycling"
-                             AutomationProperties.Name="Resultados por archivo"
-                             AutomationProperties.AutomationId="InspectionCleanupOutcomes">
-                        <ListBox.ItemContainerStyle>
-                            <Style TargetType="ListBoxItem">
-                                <Setter Property="HorizontalContentAlignment" Value="Stretch" />
-                                <Setter Property="AutomationProperties.Name" Value="{Binding Detail}" />
-                            </Style>
-                        </ListBox.ItemContainerStyle>
-                        <ListBox.ItemTemplate>
-                            <DataTemplate>
-                                <StackPanel Margin="0,1">
-                                    <TextBlock Text="{Binding Status}" FontWeight="SemiBold" />
-                                    <TextBlock Text="{Binding FullPath}" TextTrimming="CharacterEllipsis" />
-                                </StackPanel>
-                            </DataTemplate>
-                        </ListBox.ItemTemplate>
-                    </ListBox>
-                    <ScrollViewer Grid.Column="1" Focusable="True" IsTabStop="True"
-                                  FocusVisualStyle="{StaticResource KeyboardFocus}"
-                                  VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
-                                  AutomationProperties.Name="Resumen y detalle completo del resultado">
-                        <StackPanel Margin="4,0">
-                            <TextBlock Text="{Binding LastCleanup.Summary}" TextWrapping="Wrap" FontWeight="SemiBold" />
-                            <TextBox Margin="0,3" IsReadOnly="True" TextWrapping="Wrap"
-                                     Text="{Binding SelectedItem.Detail, ElementName=CleanupOutcomes, Mode=OneWay,
-                                                    FallbackValue='Seleccione un archivo para ver su resultado completo.'}"
-                                     AutomationProperties.Name="Ruta completa, estado y motivo"
-                                     AutomationProperties.AutomationId="InspectionCleanupOutcomeDetail" />
-                            <TextBlock Text="{Binding LastCleanup.Guidance}" TextWrapping="Wrap" />
-                        </StackPanel>
-                    </ScrollViewer>
-                </Grid>
-            </TabItem>
-        </TabControl>
+        <Grid Grid.Row="3">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="3*" />
+                <ColumnDefinition Width="2*" />
+            </Grid.ColumnDefinitions>
+            <TabControl x:Name="DetailsTabs" SelectionChanged="DetailsTabs_SelectionChanged">
+                <TabControl.Style>
+                    <Style TargetType="TabControl">
+                        <Style.Triggers>
+                            <DataTrigger Binding="{Binding IsSelected, ElementName=CleanupResultsTab}" Value="True">
+                                <Setter Property="Grid.ColumnSpan" Value="2" />
+                            </DataTrigger>
+                        </Style.Triggers>
+                    </Style>
+                </TabControl.Style>
+                <TabItem x:Name="MarkedSelectionTab" Header="Selección marcada">
+                    <DataGrid x:Name="MarkedSelectionGrid" ItemsSource="{Binding ActionRows}" CanUserSortColumns="False"
+                              AutomationProperties.Name="Disponibilidad de acciones para toda la selección marcada, incluidas las filas ocultas">
+                        <DataGrid.Columns>
+                            <DataGridTextColumn Header="Ruta completa" Binding="{Binding FullPath}" Width="260" />
+                            <DataGridTextColumn Header="Simular" Binding="{Binding EligibilityText}" Width="165" />
+                            <DataGridTextColumn x:Name="MarkedRecycleColumn" Header="Mover a Papelera" Binding="{Binding RecyclingText}" Width="240" />
+                            <DataGridTextColumn x:Name="MarkedDeleteColumn" Header="Eliminar permanentemente" Binding="{Binding PermanentDeleteText}" Width="240" />
+                        </DataGrid.Columns>
+                    </DataGrid>
+                </TabItem>
+                <TabItem x:Name="SimulationDetailTab" Header="Detalle de simulación">
+                    <DataGrid x:Name="SimulationGrid" ItemsSource="{Binding Preview.Entries}" CanUserSortColumns="False"
+                              AutomationProperties.AutomationId="InspectionPreview"
+                              AutomationProperties.Name="Detalle completo de la simulación">
+                        <DataGrid.Columns>
+                            <DataGridTextColumn Header="Nombre" Binding="{Binding Name}" Width="150" />
+                            <DataGridTextColumn Header="Ruta completa" Binding="{Binding FullPath}" Width="300" />
+                            <DataGridTextColumn Header="Resultado" Binding="{Binding Outcome}" Width="300" />
+                            <DataGridTextColumn Header="Bytes lógicos" Binding="{Binding EstimatedBytes, StringFormat=N0}" Width="112" />
+                            <DataGridTextColumn x:Name="SimulatedRecycleColumn" Header="Mover a Papelera" Binding="{Binding RecyclingText}" Width="240" />
+                            <DataGridTextColumn x:Name="SimulatedDeleteColumn" Header="Eliminar permanentemente" Binding="{Binding PermanentDeleteText}" Width="240" />
+                        </DataGrid.Columns>
+                    </DataGrid>
+                </TabItem>
+                <TabItem x:Name="CleanupResultsTab" Header="Resultado de limpieza"
+                         Visibility="{Binding HasCleanupReport, Converter={StaticResource BooleanToVisibility}, FallbackValue=Collapsed}"
+                         AutomationProperties.AutomationId="InspectionCleanupReport">
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="3*" />
+                            <ColumnDefinition Width="2*" />
+                        </Grid.ColumnDefinitions>
+                        <ListBox x:Name="CleanupOutcomes" ItemsSource="{Binding LastCleanup.Entries}" SelectedIndex="0"
+                                 ScrollViewer.HorizontalScrollBarVisibility="Disabled" ScrollViewer.CanContentScroll="True"
+                                 VirtualizingPanel.VirtualizationMode="Recycling"
+                                 AutomationProperties.Name="Resultados por archivo"
+                                 AutomationProperties.AutomationId="InspectionCleanupOutcomes">
+                            <ListBox.ItemContainerStyle>
+                                <Style TargetType="ListBoxItem">
+                                    <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                                    <Setter Property="AutomationProperties.Name" Value="{Binding Detail}" />
+                                </Style>
+                            </ListBox.ItemContainerStyle>
+                            <ListBox.ItemTemplate>
+                                <DataTemplate>
+                                    <StackPanel Margin="0,1">
+                                        <TextBlock Text="{Binding Status}" FontWeight="SemiBold" />
+                                        <TextBlock Text="{Binding FullPath}" TextTrimming="CharacterEllipsis" />
+                                    </StackPanel>
+                                </DataTemplate>
+                            </ListBox.ItemTemplate>
+                        </ListBox>
+                        <ScrollViewer Grid.Column="1" Focusable="True" IsTabStop="True"
+                                      FocusVisualStyle="{StaticResource KeyboardFocus}"
+                                      VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+                                      AutomationProperties.Name="Resumen y detalle completo del resultado">
+                            <StackPanel Margin="4,0">
+                                <TextBlock Text="{Binding LastCleanup.Summary}" TextWrapping="Wrap" FontWeight="SemiBold" />
+                                <TextBox Margin="0,3" IsReadOnly="True" TextWrapping="Wrap"
+                                         Text="{Binding SelectedItem.Detail, ElementName=CleanupOutcomes, Mode=OneWay,
+                                                        FallbackValue='Seleccione un archivo para ver su resultado completo.'}"
+                                         AutomationProperties.Name="Ruta completa, estado y motivo"
+                                         AutomationProperties.AutomationId="InspectionCleanupOutcomeDetail" />
+                                <TextBlock Text="{Binding LastCleanup.Guidance}" TextWrapping="Wrap" />
+                            </StackPanel>
+                        </ScrollViewer>
+                    </Grid>
+                </TabItem>
+            </TabControl>
+            <!-- A separate path viewport leaves the grids' own scrolling and virtualization intact. -->
+            <Grid Grid.Column="1" Margin="8,0,0,0">
+                <Grid.Style>
+                    <Style TargetType="Grid">
+                        <Setter Property="Visibility" Value="Collapsed" />
+                        <Setter Property="DataContext" Value="{x:Null}" />
+                        <Style.Triggers>
+                            <DataTrigger Binding="{Binding IsSelected, ElementName=MarkedSelectionTab}" Value="True">
+                                <Setter Property="Visibility" Value="Visible" />
+                                <Setter Property="DataContext" Value="{Binding SelectedItem, ElementName=MarkedSelectionGrid}" />
+                            </DataTrigger>
+                            <DataTrigger Binding="{Binding IsSelected, ElementName=SimulationDetailTab}" Value="True">
+                                <Setter Property="Visibility" Value="Visible" />
+                                <Setter Property="DataContext" Value="{Binding SelectedItem, ElementName=SimulationGrid}" />
+                            </DataTrigger>
+                        </Style.Triggers>
+                    </Style>
+                </Grid.Style>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                </Grid.RowDefinitions>
+                <Label Content="Ruta completa de la _fila activa:" Target="{Binding ElementName=SelectedRowPath}" />
+                <TextBox x:Name="SelectedRowPath" Grid.Row="1" Grid.ColumnSpan="2" MaxHeight="110" VerticalAlignment="Top"
+                         IsReadOnly="True" IsReadOnlyCaretVisible="True" Focusable="True" IsTabStop="True"
+                         FocusVisualStyle="{StaticResource KeyboardFocus}" TextChanged="Path_TextChanged"
+                         TextWrapping="Wrap" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+                         Text="{Binding FullPath, Mode=OneWay, FallbackValue=''}"
+                         AutomationProperties.AutomationId="InspectionSelectedRowPath"
+                         AutomationProperties.Name="Ruta completa de la fila activa" />
+                <StackPanel Grid.Column="1" Orientation="Horizontal">
+                    <Button x:Name="SelectedRowPathStart" Style="{StaticResource PathStartButton}"
+                            CommandParameter="{Binding ElementName=SelectedRowPath}"
+                            AutomationProperties.Name="Ir al inicio de la ruta de la fila activa" />
+                    <Button x:Name="SelectedRowPathEnd" Style="{StaticResource PathEndButton}"
+                            CommandParameter="{Binding ElementName=SelectedRowPath}"
+                            AutomationProperties.Name="Ir al final de la ruta de la fila activa" />
+                </StackPanel>
+            </Grid>
+        </Grid>
     </Grid>
 </UserControl>

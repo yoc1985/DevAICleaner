@@ -9,47 +9,167 @@ using DevAICleaner.Core;
 
 namespace DevAICleaner.Windows.Scanning;
 
+internal enum DeferredBuildDisposition { Settled, Interrupted, CooperativeElapsed }
+
 internal sealed partial class ScanOperation
 {
     private const string BuildTarget = "net10.0";
     private const string RuntimeTarget = ".NETCoreApp,Version=v10.0";
     private readonly List<BuildProject> buildProjects = [];
+    private readonly List<BuildProject> compilerBuildProjects = [];
+    private readonly List<BuildProject> defaultBuildProjects = [];
+    private readonly List<BuildProject> nullableBuildProjects = [];
+    private readonly List<BuildProject> implicitBuildProjects = [];
     private Dictionary<SkipReason, int>? buildOmissions;
     private int buildEntries;
+    private int firstBuildEvidence;
 
     internal bool HasPendingBuildInspection => buildProjects.Count != 0 && status is ScanStatus.Complete or ScanStatus.Partial;
+    internal bool HasPendingDefaultBuildInspection => defaultBuildProjects.Count != 0;
+    internal bool HasPendingNullableBuildInspection => nullableBuildProjects.Count != 0;
+    internal bool HasPendingImplicitBuildInspection => implicitBuildProjects.Count != 0;
 
     internal ManualProjectScanResult CompleteBuildInspection(ManualProjectScanResult primary)
     {
-        buildOmissions = [];
-        var firstBuild = projectFolders.Count;
+        var supplemental = InspectBuildEvidence(deferReportProfiles: true);
+        return primary with { ProjectFolders = ProjectFolders, BuildOmissions = supplemental.ToImmutableDictionary() };
+    }
+
+    internal ManualProjectScanResult CompleteDefaultBuildInspection(ManualProjectScanResult report)
+    {
+        var firstInPhase = projectFolders.Count;
+        // Earlier build rows are already counted by firstBuildEvidence; charge the other report rows too.
+        var otherReportCandidates = (report.Npm?.Folders.Length ?? 0) + report.BuiltObjImports.Length;
         try
         {
-            foreach (var project in buildProjects)
-            {
-                Checkpoint();
-                if (visited + buildEntries >= request.Limits.MaxEntries)
-                    throw new StopScan(SkipReason.EntryLimit);
-                try { InspectBuildProject(project, firstBuild); }
-                catch (ScanIoException ex) { Record(ex.Reason); }
-            }
-            for (var index = projectFolders.Count - 1; index >= firstBuild; index--)
-            {
-                try { RecheckProjectFolder(projectFolders[index]); }
-                catch (ScanIoException ex)
-                {
-                    Record(ex.Reason);
-                    projectFolders.RemoveAt(index);
-                }
-            }
-            Checkpoint();
+            InspectOptionalBuildProjects(defaultBuildProjects, LibraryMarker.DefaultProfile,
+                otherReportCandidates: otherReportCandidates);
         }
         catch (StopScan ex)
         {
-            projectFolders.RemoveRange(firstBuild, projectFolders.Count - firstBuild);
+            projectFolders.RemoveRange(firstInPhase, projectFolders.Count - firstInPhase);
             Record(ex.Reason);
         }
-        return primary with { ProjectFolders = ProjectFolders, BuildOmissions = buildOmissions.ToImmutableDictionary() };
+        return report with { ProjectFolders = ProjectFolders, BuildOmissions = buildOmissions!.ToImmutableDictionary() };
+    }
+
+    internal ManualProjectScanResult CompleteNullableBuildInspection(ManualProjectScanResult report,
+        out DeferredBuildDisposition disposition) =>
+        CompleteDeferredBuildInspection(report, nullableBuildProjects, LibraryMarker.NullableProfile, out disposition);
+
+    internal ManualProjectScanResult CompleteImplicitBuildInspection(ManualProjectScanResult report,
+        out DeferredBuildDisposition disposition) =>
+        CompleteDeferredBuildInspection(report, implicitBuildProjects, LibraryMarker.ImplicitProfile, out disposition);
+
+    private ManualProjectScanResult CompleteDeferredBuildInspection(ManualProjectScanResult report,
+        List<BuildProject> projects, LibraryMarker phase, out DeferredBuildDisposition disposition)
+    {
+        disposition = DeferredBuildDisposition.Settled;
+        var firstInPhase = projectFolders.Count;
+        var otherReportCandidates = (report.Npm?.Folders.Length ?? 0) + report.BuiltObjImports.Length;
+        try
+        {
+            // Report the earlier completed cohort unchanged if the new one cannot finish
+            // within either shared count cap. This rollback settles the report without refunding entries.
+            if (!InspectOptionalBuildProjects(projects, phase, otherReportCandidates: otherReportCandidates,
+                omissionsBeforeDeferredPhase: report.BuildOmissions))
+                return report;
+        }
+        catch (StopScan ex)
+        {
+            projectFolders.RemoveRange(firstInPhase, projectFolders.Count - firstInPhase);
+            Record(ex.Reason);
+            disposition = ex.Reason == SkipReason.ElapsedLimit
+                ? DeferredBuildDisposition.CooperativeElapsed
+                : DeferredBuildDisposition.Interrupted;
+        }
+        return report with { ProjectFolders = ProjectFolders, BuildOmissions = buildOmissions!.ToImmutableDictionary() };
+    }
+
+    internal Dictionary<SkipReason, int> InspectBuildEvidence(bool deferOptionalProfiles = false, string? selectedProject = null,
+        bool deferReportProfiles = false)
+    {
+        var supplemental = buildOmissions = [];
+        firstBuildEvidence = projectFolders.Count;
+        try
+        {
+            // Match and recheck the legacy collection before spending budget on optional profiles.
+            InspectBuildProjects(buildProjects, LibraryMarker.Minimal);
+            if (!deferOptionalProfiles)
+            {
+                InspectOptionalBuildProjects(compilerBuildProjects, LibraryMarker.CompilerProfile, selectedProject);
+                if (!deferReportProfiles)
+                {
+                    InspectOptionalBuildProjects(defaultBuildProjects, LibraryMarker.DefaultProfile, selectedProject);
+                    InspectOptionalBuildProjects(nullableBuildProjects, LibraryMarker.NullableProfile, selectedProject);
+                    InspectOptionalBuildProjects(implicitBuildProjects, LibraryMarker.ImplicitProfile, selectedProject);
+                }
+            }
+        }
+        catch (StopScan ex)
+        {
+            projectFolders.RemoveRange(firstBuildEvidence, projectFolders.Count - firstBuildEvidence);
+            compilerBuildProjects.Clear();
+            defaultBuildProjects.Clear();
+            nullableBuildProjects.Clear();
+            implicitBuildProjects.Clear();
+            Record(ex.Reason);
+        }
+        return supplemental;
+    }
+
+    private bool InspectOptionalBuildProjects(List<BuildProject> projects, LibraryMarker phase, string? selectedProject = null,
+        int otherReportCandidates = 0, ImmutableDictionary<SkipReason, int>? omissionsBeforeDeferredPhase = null)
+    {
+        if (projects.Count == 0)
+            return true;
+
+        var firstInPhase = projectFolders.Count;
+        try
+        {
+            InspectBuildProjects(projects.Where(project => selectedProject is null || project.ParentPath == selectedProject),
+                phase, otherReportCandidates);
+            return true;
+        }
+        catch (StopScan ex) when (IsBuildBudgetLimit(ex))
+        {
+            // Do not publish incomplete optional evidence or refund its budget.
+            projectFolders.RemoveRange(firstInPhase, projectFolders.Count - firstInPhase);
+            // Later report cohorts must start with the same omissions the caller kept.
+            if (omissionsBeforeDeferredPhase is not null)
+                buildOmissions = new(omissionsBeforeDeferredPhase);
+            else
+                Record(ex.Reason);
+            Checkpoint();
+            return false;
+        }
+    }
+
+    private static bool IsBuildBudgetLimit(StopScan stop) =>
+        stop.Reason is SkipReason.EntryLimit or SkipReason.CandidateLimit;
+
+    private void InspectBuildProjects(IEnumerable<BuildProject> projects, LibraryMarker phase, int otherReportCandidates = 0)
+    {
+        var firstInPhase = projectFolders.Count;
+        foreach (var project in projects)
+        {
+            Checkpoint();
+            if (visited + buildEntries >= request.Limits.MaxEntries)
+                throw new StopScan(SkipReason.EntryLimit);
+            try { InspectBuildProject(project, phase, otherReportCandidates); }
+            catch (ScanIoException ex) { Record(ex.Reason); }
+        }
+
+        for (var index = projectFolders.Count - 1; index >= firstInPhase; index--)
+        {
+            try { RecheckProjectFolder(projectFolders[index]); }
+            catch (ScanIoException ex)
+            {
+                Record(ex.Reason);
+                projectFolders.RemoveAt(index);
+            }
+        }
+        Checkpoint();
     }
 
     private void AdvanceBuildEntry()
@@ -60,7 +180,7 @@ internal sealed partial class ScanOperation
         buildEntries++;
     }
 
-    private void InspectBuildProject(BuildProject project, int firstBuild)
+    private void InspectBuildProject(BuildProject project, LibraryMarker phase, int otherReportCandidates)
     {
         using var root = OpenManualAnchor(project.Root, request.Mode);
         if (!CheckGitAncestors(root))
@@ -74,7 +194,25 @@ internal sealed partial class ScanOperation
         using var git = OpenRootGit(root.Leaf);
         if (Excluded(parent.Leaf, project.Bin) || Excluded(parent.Leaf, project.Marker))
             return;
-        InspectBuildOutputs(parent.Leaf, project.Bin, project.Marker, project.Root, git, firstBuild);
+        if (Path.GetExtension(project.Marker.Name) != ".csproj")
+            return;
+        using var marker = OpenObserved(parent.Leaf, project.Marker);
+        var markerBytes = marker.ReadStableBytes(128 * 1024, Checkpoint);
+        var profile = ReadLibraryMarker(markerBytes);
+        if (phase == LibraryMarker.Minimal)
+        {
+            // Routing only; reopen and prove the marker in its optional pass.
+            if (profile == LibraryMarker.CompilerProfile)
+                compilerBuildProjects.Add(project);
+            else if (profile == LibraryMarker.DefaultProfile)
+                defaultBuildProjects.Add(project);
+            else if (profile == LibraryMarker.NullableProfile)
+                nullableBuildProjects.Add(project);
+            else if (profile == LibraryMarker.ImplicitProfile)
+                implicitBuildProjects.Add(project);
+        }
+        if (profile == phase)
+            InspectBuildOutputs(parent.Leaf, project, git, marker, markerBytes, otherReportCandidates);
     }
 
     // Collect only stamps from the ordinary walk; supplemental I/O must not delay the primary walk.
@@ -93,15 +231,11 @@ internal sealed partial class ScanOperation
     private sealed record BuildProject(ManualRootAnchor Root, string ParentPath,
         (FileIdentity Identity, FileStamp Stamp)[] Ancestors, DirectoryEntry Bin, DirectoryEntry Marker);
 
-    private void InspectBuildOutputs(WindowsNode parent, DirectoryEntry binEntry, DirectoryEntry project,
-        ManualRootAnchor root, LocalGitIndex? git, int firstBuild)
+    private void InspectBuildOutputs(WindowsNode parent, BuildProject project, LocalGitIndex? git,
+        WindowsNode marker, byte[] markerBytes, int otherReportCandidates)
     {
-        if (Path.GetExtension(project.Name) != ".csproj")
-            return;
-        using var marker = OpenObserved(parent, project);
-        var markerBytes = marker.ReadStableBytes(128 * 1024, Checkpoint);
-        if (!IsDefaultLibrary(markerBytes))
-            return;
+        var root = project.Root;
+        var binEntry = project.Bin;
         var ancestors = BuildAncestors(parent, root.Identity, git);
         using var bin = OpenObserved(parent, binEntry);
         RequireBuildDirectory(bin, git);
@@ -130,11 +264,12 @@ internal sealed partial class ScanOperation
                     VerifyObservation(target);
                     VerifyObservation(config);
                     VerifyObservation(bin);
-                    if (projectFolders.Count - firstBuild >= request.Limits.MaxCandidates - candidatesAccepted)
+                    if (projectFolders.Count - firstBuildEvidence >=
+                        request.Limits.MaxCandidates - candidatesAccepted - otherReportCandidates)
                         throw new StopScan(SkipReason.CandidateLimit);
                     projectFolders.Add(new(new DotnetBuildFolderObservation(target.FullPath, root.Path.Value), root,
                         parent.FullPath, parent.Identity, [new(binEntry, bin.Initial), new(configEntry, config.Initial),
-                            new(targetEntry, target.Initial)], project, marker.Initial, SHA256.HashData(markerBytes), artifacts, ancestors));
+                            new(targetEntry, target.Initial)], project.Marker, marker.Initial, SHA256.HashData(markerBytes), artifacts, ancestors));
                 }
             }
             catch (ScanIoException ex) { Record(ex.Reason); }
@@ -199,19 +334,56 @@ internal sealed partial class ScanOperation
         return artifacts;
     }
 
-    private static bool IsDefaultLibrary(byte[] bytes)
+    private enum LibraryMarker { Unsupported, Minimal, CompilerProfile, DefaultProfile, NullableProfile, ImplicitProfile }
+
+    // Closed, read-only grammars. Never evaluate MSBuild or infer properties from defaults.
+    private static LibraryMarker ReadLibraryMarker(byte[] bytes)
     {
         try
         {
             using var stream = new MemoryStream(bytes, writable: false);
             using var reader = XmlReader.Create(stream, new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit });
-            var project = XDocument.Load(reader).Root;
-            return project?.Name == "Project" && project.FirstAttribute is { Value: "Microsoft.NET.Sdk", NextAttribute: null } sdk
-                && sdk.Name == "Sdk" && OnlyElement(project) is { } group && group.Name == "PropertyGroup" && !group.HasAttributes
-                && OnlyElement(group) is { } framework && framework.Name == "TargetFramework" && !framework.HasAttributes
-                && framework.FirstNode is XText { NodeType: XmlNodeType.Text, Value: BuildTarget, NextNode: null };
+            var document = XDocument.Load(reader);
+            var project = document.Root;
+            if (project?.Name != "Project" ||
+                project.FirstAttribute is not { Value: "Microsoft.NET.Sdk", NextAttribute: null } sdk || sdk.Name != "Sdk" ||
+                OnlyElement(project) is not { } group || group.Name != "PropertyGroup" || group.HasAttributes)
+                return LibraryMarker.Unsupported;
+
+            if (OnlyElement(group) is { } framework && framework.Name == "TargetFramework" && Literal(framework, BuildTarget))
+                return LibraryMarker.Minimal;
+
+            if (Content(document).Take(2).Count() != 1 || Content(project).Take(2).Count() != 1 ||
+                !Literal(group.Element("TargetFramework"), BuildTarget))
+                return LibraryMarker.Unsupported;
+
+            // Exact node counts exclude duplicates and extras. Neither two-property profile
+            // can be mistaken for the other or for the explicit MR35 obj profile.
+            var propertyCount = Content(group).Take(5).Count();
+            if (!Literal(group.Element("Nullable"), "enable"))
+                return propertyCount == 2 && Literal(group.Element("ImplicitUsings"), "enable")
+                    ? LibraryMarker.ImplicitProfile : LibraryMarker.Unsupported;
+            if (propertyCount == 2)
+                return LibraryMarker.NullableProfile;
+            if (!Literal(group.Element("ImplicitUsings"), "enable"))
+                return LibraryMarker.Unsupported;
+
+            return propertyCount switch
+            {
+                3 => LibraryMarker.DefaultProfile,
+                4 when Literal(group.Element("LangVersion"), "14.0") => LibraryMarker.CompilerProfile,
+                _ => LibraryMarker.Unsupported
+            };
         }
-        catch (XmlException) { return false; }
+        catch (XmlException) { return LibraryMarker.Unsupported; }
+
+        static bool Literal(XElement? property, string value) =>
+            property is { HasAttributes: false, FirstNode: XText { NodeType: XmlNodeType.Text, NextNode: null } text }
+            && text.Value == value;
+
+        static IEnumerable<XNode> Content(XContainer container) => container.Nodes().Where(node =>
+            node is not XText { NodeType: XmlNodeType.Text } text ||
+            text.Value.Any(ch => ch is not (' ' or '\t' or '\r' or '\n')));
 
         static XElement? OnlyElement(XElement element) => element.Nodes()
             .Where(node => node is not XComment && (node is not XText text || !string.IsNullOrWhiteSpace(text.Value)))

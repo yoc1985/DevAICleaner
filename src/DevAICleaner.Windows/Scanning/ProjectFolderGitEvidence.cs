@@ -35,6 +35,24 @@ internal sealed record ProjectFolderGitEvidence
         relativeCandidate is "obj" or "bin" && held.Count is >= 2 and <= 11
             ? Probe(project, relativeCandidate, checkpoint, held) : null;
 
+    // Separate direct-file entrypoint; folder admission continues to accept only its exact allowlist.
+    internal static ManualFileGitEvidence? ProbeFile(WindowsNode project, WindowsNode leaf, Action checkpoint)
+    {
+        if (project.Parent is null || !project.Directory || leaf.Directory ||
+            !ReferenceEquals(leaf.Parent, project) || !ConventionalName(leaf.Name))
+            return null;
+        try
+        {
+            using var observation = new Observation(checkpoint, null);
+            var proof = observation.Observe(project, leaf.Name, leaf);
+            return new(proof.Project, proof.Worktree, proof.Candidate, proof.RepositoryRelativePath, proof.MetadataDigest);
+        }
+        catch (Exception ex) when (ex is ScanIoException or IOException or InvalidDataException or DecoderFallbackException)
+        {
+            return null;
+        }
+    }
+
     private static ProjectFolderGitEvidence? Probe(WindowsNode project, string relativeCandidate, Action checkpoint,
         IReadOnlyCollection<WindowsNode>? held)
     {
@@ -81,7 +99,7 @@ internal sealed record ProjectFolderGitEvidence
         private int compressedRemaining = 2 * 1024 * 1024;
         private int expandedRemaining = 4 * 1024 * 1024;
 
-        internal ProjectFolderGitEvidence Observe(WindowsNode project, string relative)
+        internal ProjectFolderGitEvidence Observe(WindowsNode project, string relative, WindowsNode? leaf = null)
         {
             RequireConventionalEnvironment();
             project.GuardChain();
@@ -98,9 +116,10 @@ internal sealed record ProjectFolderGitEvidence
             {
                 if (candidate != project)
                     ForbidBareRepository(candidate);
-                candidate = unvisited is null ? Directory(candidate, part, exactName: false)
+                candidate = leaf is not null ? leaf : unvisited is null ? Directory(candidate, part, exactName: false)
                     : Borrow(candidate, part, expected: null);
-                Forbid(candidate, ".git");
+                if (leaf is null)
+                    Forbid(candidate, ".git");
             }
             var chain = new Stack<WindowsNode>();
             for (var node = candidate; node != worktree; node = node.Parent!)
@@ -124,7 +143,8 @@ internal sealed record ProjectFolderGitEvidence
             var head = ResolveHead(git, refs);
             var tree = CommitTree(ReadObject(objects, head, "commit"));
             CheckTree(objects, tree, "", path, candidateChain, 0);
-            CheckNested(candidate);
+            if (leaf is null)
+                CheckNested(candidate);
             if (unvisited is { Count: not 0 })
                 throw Unknown();
 
@@ -148,6 +168,11 @@ internal sealed record ProjectFolderGitEvidence
             {
                 checkpoint();
                 RequireUnchanged(node);
+            }
+            if (leaf is not null)
+            {
+                leaf.RequireLiveFileIdentity();
+                RequireUnchanged(leaf);
             }
             RequireConventionalEnvironment();
             checkpoint();

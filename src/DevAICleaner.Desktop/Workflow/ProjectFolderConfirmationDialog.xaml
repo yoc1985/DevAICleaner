@@ -17,7 +17,14 @@
         </WrapPanel>
         <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
             <StackPanel>
-                <TextBlock Text="{Binding ActionText}" FontWeight="SemiBold" />
+                <TextBlock Text="{Binding ActionText}" TextWrapping="Wrap" FontWeight="SemiBold" />
+                <TextBlock Text="Ruta por componentes:" Margin="0,4,0,4" />
+                <ScrollViewer FlowDirection="LeftToRight" Focusable="True" IsTabStop="True"
+                              HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled"
+                              AutomationProperties.Name="Ruta por componentes"
+                              AutomationProperties.AutomationId="ProjectFolderOrderedPath">
+                    <StackPanel x:Name="OrderedPaths" />
+                </ScrollViewer>
                 <Label Content="Ruta _exacta:" Target="{Binding ElementName=ExactPath}" />
                 <TextBox x:Name="ExactPath" Text="{Binding FullPath, Mode=OneWay}" IsReadOnly="True" TextWrapping="Wrap"
                          MaxHeight="96" VerticalScrollBarVisibility="Auto" Margin="0,0,0,8"

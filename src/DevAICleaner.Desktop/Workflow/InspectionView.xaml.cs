@@ -2,7 +2,11 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Windows;
+using System.Windows.Automation;
+using System.Windows.Automation.Peers;
 using System.Windows.Controls;
+using System.Windows.Data;
+using System.Windows.Threading;
 using DevAICleaner.Core;
 using DevAICleaner.Desktop.Cleanup;
 using DevAICleaner.Windows.Scanning;
@@ -16,6 +20,8 @@ public partial class InspectionView : UserControl, IDisposable
     private bool? bytesAscending;
     private Window? cleanupOwner;
     private long attachmentRevision;
+    private DispatcherOperation? pendingResultsStatus;
+    private string settledResultsStatus = "";
 
     public InspectionView(IReadOnlyScanner scanner) : this(scanner, null, null) { }
 
@@ -42,6 +48,8 @@ public partial class InspectionView : UserControl, IDisposable
         Unloaded += (_, _) => SetInspectionViewAttached(false);
         IsVisibleChanged += (_, _) => UpdateManualFileView();
         DataContextChanged += (_, _) => UpdateManualFileView();
+        PresentationSource.AddSourceChangedHandler(this, ResultsStatusSourceChanged);
+        model.PropertyChanged += ReportResultsStatus;
         if (model.CanReviewRecycle || model.CanReviewPermanentDelete)
         {
             Unloaded += (_, _) => model.InvalidateCleanup();
@@ -63,6 +71,7 @@ public partial class InspectionView : UserControl, IDisposable
 
     private void SetInspectionViewAttached(bool attached)
     {
+        ResetResultsStatus();
         var revision = ++attachmentRevision;
         model.SetProjectFolderViewAttached(attached);
         if (revision != attachmentRevision)
@@ -70,6 +79,41 @@ public partial class InspectionView : UserControl, IDisposable
         model.SetManualFileViewAttached(attached);
         if (revision == attachmentRevision)
             model.SetNpmProjectViewAttached(attached);
+    }
+
+    private void ResultsStatusSourceChanged(object? sender, SourceChangedEventArgs args) => ResetResultsStatus();
+
+    private void ResetResultsStatus()
+    {
+        pendingResultsStatus?.Abort();
+        pendingResultsStatus = null;
+        // A newly attached view exposes its current text without replaying it.
+        settledResultsStatus = model.ResultsStatusText;
+    }
+
+    private bool OwnsResultsStatus() => IsLoaded && IsVisible && ReferenceEquals(DataContext, model) &&
+        PresentationSource.FromVisual(this) is not null;
+
+    private void ReportResultsStatus(object? sender, PropertyChangedEventArgs args)
+    {
+        if (args.PropertyName == nameof(InspectionViewModel.ResultsStatusText) && pendingResultsStatus is null &&
+            OwnsResultsStatus() && model.ResultsStatusText != settledResultsStatus)
+        {
+            // Read only the final projection once binding has caught up.
+            pendingResultsStatus = Dispatcher.BeginInvoke(DispatcherPriority.Background, () => PublishResultsStatus());
+        }
+    }
+
+    private void PublishResultsStatus()
+    {
+        pendingResultsStatus = null;
+        var status = model.ResultsStatusText;
+        if (!OwnsResultsStatus() || status == settledResultsStatus || ResultsStatusLine.Text != status)
+            return;
+
+        settledResultsStatus = status;
+        if (status.Length > 0 && ResultsStatusLine.IsVisible && AutomationPeer.ListenerExists(AutomationEvents.LiveRegionChanged))
+            UIElementAutomationPeer.CreatePeerForElement(ResultsStatusLine)?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
     }
 
     private bool PresentProjectFolder(ProjectFolderConfirmation confirmation)
@@ -200,6 +244,52 @@ public partial class InspectionView : UserControl, IDisposable
             model.RemoveRoot(root);
     }
 
+    private void PathStart_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button { CommandParameter: TextBox { Text.Length: > 0 } path })
+            ScrollPath(path, toEnd: false);
+    }
+
+    private void PathEnd_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button { CommandParameter: TextBox { Text.Length: > 0 } path })
+            ScrollPath(path, toEnd: true);
+    }
+
+    private void Path_TextChanged(object sender, TextChangedEventArgs e) => ResetPathViewport((TextBox)sender);
+
+    private void DetailsTabs_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        // Grid selection events bubble through the tab control. Only a tab switch
+        // needs a separate reset when both grids select the same path.
+        if (ReferenceEquals(sender, e.Source) && SelectedRowPath is { } path)
+            ResetPathViewport(path);
+    }
+
+    private static void ResetPathViewport(TextBox path)
+    {
+        // Enqueue on the text viewport now, without forcing layout. WPF's Scroll
+        // provider uses this same queue, so newer requests can follow this reset.
+        // A text box whose template has not been applied has no viewport to reset.
+        if (path.Template?.FindName("PART_ContentHost", path) is not ScrollViewer viewport)
+            return;
+        if (path.TextWrapping == TextWrapping.NoWrap)
+            viewport.ScrollToHorizontalOffset(0);
+        else
+            viewport.ScrollToHome();
+    }
+
+    private static void ScrollPath(TextBox path, bool toEnd)
+    {
+        // Move only the viewport, not the caret, selection or focus.
+        if (path.TextWrapping == TextWrapping.NoWrap)
+            path.ScrollToHorizontalOffset(toEnd ? path.ExtentWidth : 0);
+        else if (toEnd)
+            path.ScrollToEnd();
+        else
+            path.ScrollToHome();
+    }
+
     private void SortBytes_Click(object sender, RoutedEventArgs e) => ToggleBytesSort();
 
     private void ResultsGrid_Sorting(object sender, DataGridSortingEventArgs e)
@@ -209,18 +299,30 @@ public partial class InspectionView : UserControl, IDisposable
             ToggleBytesSort();
     }
 
+    private void ResultsGrid_TargetUpdated(object sender, DataTransferEventArgs e)
+    {
+        // WPF clears the column indicator on an ItemsSource replacement, even when rows are still sorted.
+        if (e.TargetObject == ResultsGrid && e.Property == ItemsControl.ItemsSourceProperty && bytesAscending is { } ascending)
+            UpdateBytesSortIndicator(ascending);
+    }
+
     private void ToggleBytesSort()
     {
         var ascending = bytesAscending != true;
         bytesAscending = ascending;
         model.SortBytes(ascending);
-        ByteColumn.SortDirection = ascending ? ListSortDirection.Ascending : ListSortDirection.Descending;
+        UpdateBytesSortIndicator(ascending);
         SortSize.Content = ascending ? "_Bytes: menor a mayor" : "_Bytes: mayor a menor";
     }
+
+    private void UpdateBytesSortIndicator(bool ascending) =>
+        ByteColumn.SortDirection = ascending ? ListSortDirection.Ascending : ListSortDirection.Descending;
 
     public void Dispose()
     {
         Dispatcher.VerifyAccess();
+        model.PropertyChanged -= ReportResultsStatus;
+        PresentationSource.RemoveSourceChangedHandler(this, ResultsStatusSourceChanged);
         SetInspectionViewAttached(false);
         DetachCleanupOwner();
         model.PropertyChanged -= Model_PropertyChanged;
@@ -243,6 +345,21 @@ public partial class InspectionView : UserControl, IDisposable
             using var process = Process.Start(start);
             if (process is null)
                 throw new InvalidOperationException("Explorer did not start.");
+        }
+    }
+}
+
+internal sealed class ManualFileMarkCheckBox : CheckBox
+{
+    protected override AutomationPeer OnCreateAutomationPeer() => new LiteralNamePeer(this);
+
+    private sealed class LiteralNamePeer(ManualFileMarkCheckBox owner) : CheckBoxAutomationPeer(owner)
+    {
+        protected override string GetNameCore()
+        {
+            // WPF's button peer interprets '_' as an access-key marker even in an explicit name.
+            var name = AutomationProperties.GetName(owner);
+            return string.IsNullOrEmpty(name) ? base.GetNameCore() : name;
         }
     }
 }

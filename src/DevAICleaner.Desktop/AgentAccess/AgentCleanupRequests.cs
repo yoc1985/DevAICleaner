@@ -36,7 +36,16 @@ internal sealed record CleanupRequestFacts(object Owner, object Scan, object Sco
     CleanupWindow ScopeWindow, ImmutableDictionary<OpaqueId, CleanupSourceCandidate> Candidates,
     ImmutableDictionary<(CleanupRootBinding, CleanupAction), CleanupSourceGrant> Grants);
 
-/// <summary>Local receipt state only. The future host must serialize calls under the owning attempt.</summary>
+internal sealed record DetachedCleanupRejectionDecision(object Identity, CleanupAction Action,
+    ImmutableArray<OpaqueId> CandidateIds);
+internal enum DetachedRejectionState { NotProcessed }
+internal enum DetachedRejectionReason { OwnerRejected }
+internal readonly record struct DetachedCleanupRejectionRow(OpaqueId CandidateId, DetachedRejectionState State,
+    DetachedRejectionReason Reason);
+internal sealed record DetachedCleanupRejection(OpaqueId RequestId, CleanupAction Action,
+    ImmutableArray<DetachedCleanupRejectionRow> Rows);
+
+/// <summary>Detached receipt and rejection state. Calls must be serialized under the owning attempt.</summary>
 internal sealed class AgentCleanupRequests(TimeProvider clock)
 {
     private static readonly TimeSpan RequestLifetime = TimeSpan.FromMinutes(10);
@@ -45,15 +54,20 @@ internal sealed class AgentCleanupRequests(TimeProvider clock)
     private readonly record struct Proof(CleanupSourceCandidate Candidate, CleanupSourceGrant Grant);
     private sealed record Captured(Preparation Ticket, CleanupRequestFacts Facts, CleanupSubmission Call,
         CleanupWindow RequestWindow, ImmutableArray<Proof> Proofs);
-    private sealed record Recorded(Captured Capture, CleanupReceipt Receipt);
+    private sealed record Recorded(Captured Capture, CleanupReceipt Receipt)
+    {
+        // Local reference identity only. It carries none of the receipt or captured authority.
+        internal object RejectionIdentity { get; } = new();
+        internal DetachedCleanupRejection? Rejection { get; set; }
+    }
     private Captured? preparing;
-    private Recorded? pending;
+    private Recorded? recorded;
 
     internal Preparation? Prepare(CleanupRequestFacts? facts, CleanupSubmission call)
     {
         var now = clock.GetTimestamp();
         Prune(facts, now);
-        if (preparing is not null || pending is not null || !CleanupRequestContract.IsValid(call)
+        if (preparing is not null || recorded is not null || !CleanupRequestContract.IsValid(call)
             || facts is null || !IsEligible(facts, call.ScanId, now))
             return null;
 
@@ -86,28 +100,78 @@ internal sealed class AgentCleanupRequests(TimeProvider clock)
         // after reconstructing and checking the proof, with no callbacks before the write.
         if (callerCancellation.IsCancellationRequested)
             return null;
-        pending = accepted;
+        recorded = accepted;
         return accepted.Receipt;
     }
 
     internal CleanupReceipt? ReadPending(CleanupRequestFacts? facts)
     {
         Prune(facts, clock.GetTimestamp());
-        return pending?.Receipt;
+        return recorded is { Rejection: null } pending ? pending.Receipt : null;
+    }
+
+    internal DetachedCleanupRejectionDecision? ReadRejectionDecision(CleanupRequestFacts? facts)
+    {
+        if (recorded is null)
+            return null;
+
+        Prune(facts, clock.GetTimestamp());
+        return recorded is { Rejection: null } current
+            ? new(current.RejectionIdentity, current.Capture.Call.Action,
+                [.. current.Capture.Proofs.Select(proof => proof.Candidate.Id)])
+            : null;
+    }
+
+    internal bool TryReject(CleanupRequestFacts? facts, DetachedCleanupRejectionDecision? decision,
+        CancellationToken callerCancellation)
+    {
+        if (recorded is not { Rejection: null } current || decision is null
+            || !ReferenceEquals(current.RejectionIdentity, decision.Identity))
+            return false;
+
+        var capture = current.Capture;
+        if (decision.Action != capture.Call.Action || decision.CandidateIds.IsDefault
+            || decision.CandidateIds.Length != capture.Proofs.Length)
+            return false;
+        for (var i = 0; i < capture.Proofs.Length; i++)
+            if (decision.CandidateIds[i] != capture.Proofs[i].Candidate.Id)
+                return false;
+
+        var rejection = new DetachedCleanupRejection(current.Receipt.RequestId, capture.Call.Action,
+            [.. capture.Proofs.Select(proof => new DetachedCleanupRejectionRow(proof.Candidate.Id,
+                DetachedRejectionState.NotProcessed, DetachedRejectionReason.OwnerRejected))]);
+        var stillCurrent = IsCurrent(capture, facts, clock.GetTimestamp());
+        // Only this record may be invalidated or settled, with no callbacks after the final checks.
+        if (!ReferenceEquals(recorded, current) || current.Rejection is not null || callerCancellation.IsCancellationRequested)
+            return false;
+        if (!stillCurrent)
+        {
+            recorded = null;
+            return false;
+        }
+
+        current.Rejection = rejection;
+        return true;
+    }
+
+    internal DetachedCleanupRejection? ReadRejection(CleanupRequestFacts? facts, OpaqueId requestId)
+    {
+        Prune(facts, clock.GetTimestamp());
+        return recorded?.Rejection is { } rejection && rejection.RequestId == requestId ? rejection : null;
     }
 
     internal void Invalidate()
     {
         preparing = null;
-        pending = null;
+        recorded = null;
     }
 
     private void Prune(CleanupRequestFacts? facts, long now)
     {
         if (preparing is { } capture && !IsCurrent(capture, facts, now))
             preparing = null;
-        if (pending is { } current && !IsCurrent(current.Capture, facts, now))
-            pending = null;
+        if (recorded is { } current && !IsCurrent(current.Capture, facts, now))
+            recorded = null;
     }
 
     private bool IsCurrent(Captured captured, CleanupRequestFacts? facts, long now)

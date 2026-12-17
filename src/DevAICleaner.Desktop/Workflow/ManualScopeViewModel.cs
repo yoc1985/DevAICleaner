@@ -13,6 +13,44 @@ internal sealed partial class InspectionViewModel
     private ManualScanPreparation? prepared;
     private bool preparing;
     private string? volumeProgress;
+    private string? selectedProjectRoot;
+    private readonly HashSet<string> explicitlyPickedRoots = new(StringComparer.Ordinal);
+
+    public string? SelectedProjectRoot
+    {
+        get => selectedProjectRoot;
+        set
+        {
+            if (SetProperty(ref selectedProjectRoot, value))
+                FocusProjectCommand.NotifyCanExecuteChanged();
+        }
+    }
+
+    private bool CanFocusProject() => !disposed && PreferencesReady && manualScanner is not null &&
+        savedScope is null && IsFolderScope && Roots.Length > 1 &&
+        Roots.All(explicitlyPickedRoots.Contains) &&
+        SelectedProjectRoot is { } selected && Roots.Contains(selected, StringComparer.Ordinal) &&
+        !IsScanning && !preparing && !manualPickActive && !checkingDiagnosticFolder &&
+        !CopyFocusedCommand.IsRunning && folderRun is null &&
+        simulationRun is null && cleanupRun is null && ActiveProjectFolder is null;
+
+    private void FocusProject()
+    {
+        if (!CanFocusProject() || SelectedProjectRoot is not { } selected)
+            return;
+        SetScopeSelection(ManualScopeKind.Folders, [selected]);
+        explicitlyPickedRoots.Add(selected);
+        mode = CleanMode.AiDev;
+        if (!ResetScope("Solo se conservará la carpeta elegida. Revise el alcance y vuelva a analizar."))
+        {
+            OnPropertyChanged(nameof(Mode));
+            OnPropertyChanged(nameof(ModeGuide));
+            return;
+        }
+        SelectedProjectRoot = null;
+        OnPropertyChanged(nameof(Mode));
+        NotifyScopeSelection();
+    }
 
     public AsyncRelayCommand PrepareScopeCommand { get; }
     public bool CanChooseScope => manualScanner is not null;
@@ -39,6 +77,7 @@ internal sealed partial class InspectionViewModel
     private void SetScopeSelection(ManualScopeKind kind, ImmutableArray<string> folders)
     {
         savedScope = null;
+        explicitlyPickedRoots.Clear();
         scopeKind = kind;
         roots = folders;
         volumeInput = "";

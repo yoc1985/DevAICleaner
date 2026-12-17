@@ -94,6 +94,7 @@ internal sealed partial class InspectionViewModel
             .Select(group => new InspectionProjectFolderGroup(group.Key, [.. group]))];
         var hadPreview = projectFolderPreview is not null;
         projectFolderPreview = null;
+        InvalidateProjectFolderSimulation();
         OnPropertyChanged(nameof(ProjectFolderGroups));
         OnPropertyChanged(nameof(HasProjectFolderPanel));
         if (hadPreview)
@@ -131,13 +132,15 @@ internal sealed partial class InspectionViewModel
                     ? "La eliminación permanente no está disponible para esta selección."
                     : findings.Length == 1
                         ? "Puede solicitar la revisión para eliminar esta carpeta completa de forma permanente."
-                        : "Se verificarán todas las rutas antes de actuar. Cada carpeta requiere su propia confirmación. " +
+                        : "Se verificarán todas las rutas antes de actuar. Para eliminar permanentemente, cada carpeta requiere su propia confirmación. " +
                             "Si una no se confirma o no se completa, se detendrá la solicitud.";
         var recycleGuidance = projectFolderServices?.Review.CanRecycle != true || findings.IsEmpty
             ? "Mover a la Papelera no está disponible para esta selección."
             : findings.Length == 1
                 ? "También puede solicitar una revisión para mover esta carpeta completa a la Papelera."
-                : "Para mover a la Papelera, deje marcada una sola carpeta y vuelva a revisar.";
+                : Roots.Length == 1
+                    ? "Se verifican todas las carpetas antes del primer traslado a la Papelera."
+                    : "Para mover varias carpetas a la Papelera, analice un solo proyecto.";
         projectFolderPreview = new([.. marked.Select(row => row.FullPath)],
             guidance + "\n" + recycleGuidance) { Findings = findings };
         OnPropertyChanged(nameof(ProjectFolderPreview));
@@ -170,6 +173,7 @@ internal sealed partial class InspectionViewModel
     {
         var hadPreview = projectFolderPreview is not null;
         projectFolderPreview = null;
+        InvalidateProjectFolderSimulation();
         RevokeProjectFolderAction();
         if (hadPreview)
             OnPropertyChanged(nameof(ProjectFolderPreview));
@@ -180,6 +184,7 @@ internal sealed partial class InspectionViewModel
     {
         ReviewMarkedProjectFoldersCommand.NotifyCanExecuteChanged();
         NotifyProjectFolderActionCommands();
+        NotifyProjectFolderSimulationCommands();
     }
 
     private void NotifyProjectFolderActionCommands()

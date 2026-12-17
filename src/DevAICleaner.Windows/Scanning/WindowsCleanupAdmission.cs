@@ -1,3 +1,5 @@
+using System.Collections.Immutable;
+using System.Text.Json;
 using DevAICleaner.Core;
 using DevAICleaner.Core.RuleEditing;
 using DevAICleaner.Windows.RuleEditing;
@@ -23,6 +25,44 @@ public sealed partial class WindowsScanner
     {
         try { return new(ReadCleanupCatalog(environment.ResolveHost(), checkpoint)); }
         catch (ScanPolicyException) { return null; } // Inspection still works; cleanup must refuse.
+    }
+
+    // Separate from General cleanup admission. A null snapshot here means a host with no settings store.
+    private sealed record CpythonScanEvidence(EffectiveScanPolicy Policy, DetectionCatalog Catalog, CatalogSnapshot? Snapshot);
+
+    private static CpythonScanEvidence? BindCpythonScanPolicy(ScanEnvironment environment, EffectiveScanPolicy ordinary,
+        DetectionCatalog preview, ScanSettings session, Action checkpoint)
+    {
+        try
+        {
+            var host = environment.ResolveHost();
+            if (host.SettingsFile is not { } settingsFile)
+                return new(ordinary, preview, null);
+            if (settingsFile.Parts[^1] != "settings.json")
+                return null; // The catalog store must read the same legacy file as the manual scan.
+            if (ReadCleanupCatalog(host, checkpoint) is not { } snapshot || !SameDetectionPolicy(preview, snapshot.Catalog))
+                return null;
+
+            // Use this snapshot's restrictions and catalog in the frozen plan, not just its revision
+            // as a label on a policy obtained by a different read. Keep ordinary inspection on mismatch.
+            var restrictions = IntersectManualRestrictions(session, snapshot.Catalog);
+            var volumes = new Dictionary<string, Guid>(StringComparer.OrdinalIgnoreCase);
+            Guid ResolveVolume(string drive)
+            {
+                checkpoint();
+                if (!volumes.TryGetValue(drive, out var volume))
+                    volumes.Add(drive, volume = Native.ResolveVolume(drive));
+                return volume;
+            }
+            var policy = new EffectiveScanPolicy(ordinary.Catalog,
+                restrictions.DisabledRuleIds.ToImmutableHashSet(StringComparer.Ordinal),
+                new ProtectionPolicy(host, restrictions.ProtectedPaths, ResolveVolume, checkpoint));
+            return ordinary.SameAs(policy) ? new(policy, snapshot.Catalog, snapshot) : null;
+        }
+        catch (Exception ex) when (ex is ScanPolicyException or ScanIoException or JsonException)
+        {
+            return null;
+        }
     }
 
     private ManualObservation BeginManualObservation(PreparedManualScan plan, SavedManualSource? savedSource)

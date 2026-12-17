@@ -22,6 +22,8 @@ internal sealed record DotnetCleanupEntry(string RelativePath, bool Directory, F
 
 public sealed partial class WindowsScanner
 {
+    private sealed record CompletedDotnetDiscovery(ImmutableArray<DotnetCleanupFolderEvidence> Findings);
+
     // Opt in separately so extra reads cannot suppress legacy file or exact-leaf reports.
     internal Task<ImmutableArray<DotnetCleanupFolderEvidence>> InspectDotnetCleanupFoldersAsync(ManualScanPlan plan,
         CancellationToken cancellationToken = default)
@@ -31,18 +33,28 @@ public sealed partial class WindowsScanner
             return Task.FromResult(ImmutableArray<DotnetCleanupFolderEvidence>.Empty);
 
         var wait = new ScanWait(prepared.Request.Limits.MaxElapsed, cancellationToken, null);
-        return ReadAsync(wait, cancellationToken, () => RunDotnetFolderScan(prepared, wait).InspectWholeDotnetFolders(), _ => []);
+        CompletedDotnetDiscovery? beforeDeferred = null;
+        return ReadAsync(wait, cancellationToken,
+            () => RunDotnetFolderScan(prepared, wait, deferOptionalProfiles: true).InspectWholeDotnetFolders(
+                findings => Volatile.Write(ref beforeDeferred, new CompletedDotnetDiscovery(findings))),
+            stop => stop == ReadStop.Elapsed && !cancellationToken.IsCancellationRequested
+                ? Volatile.Read(ref beforeDeferred)?.Findings ?? []
+                : []);
     }
 
-    private ScanOperation RunDotnetFolderScan(PreparedManualScan prepared, ScanWait wait)
+    private ScanOperation RunDotnetFolderScan(PreparedManualScan prepared, ScanWait wait, bool deferOptionalProfiles = false)
     {
         var request = new ScanRequest(prepared.Request.Mode, prepared.Roots.Select(root => root.Target.Path.Value),
             prepared.Request.Settings, prepared.Request.Limits);
         var operation = new ScanOperation(request, context, clock, wait.IsStopped, wait,
             manual: new(prepared.Policy, prepared.Roots, prepared.Preview, _ => { }, prepared.Catalog, InspectProjectFolders: true));
-        var primary = new ManualProjectScanResult(operation.Run(), operation.ProjectFolders);
+        operation.Run();
         if (operation.HasPendingBuildInspection)
-            operation.CompleteBuildInspection(primary);
+        {
+            // Action rereads need optional-profile sources only for the exact selected project.
+            var selectedProject = deferOptionalProfiles ? null : prepared.Roots[0].Target.Path.Value;
+            operation.InspectBuildEvidence(deferOptionalProfiles, selectedProject);
+        }
         return operation;
     }
 }
@@ -60,7 +72,8 @@ internal sealed partial class ScanOperation
         return true;
     }
 
-    internal ImmutableArray<DotnetCleanupFolderEvidence> InspectWholeDotnetFolders()
+    internal ImmutableArray<DotnetCleanupFolderEvidence> InspectWholeDotnetFolders(
+        Action<ImmutableArray<DotnetCleanupFolderEvidence>> publishBeforeDeferred)
     {
         if (status is not (ScanStatus.Complete or ScanStatus.Partial))
             return [];
@@ -98,44 +111,93 @@ internal sealed partial class ScanOperation
             }
             Checkpoint();
 
-            // Finish legacy evidence before spending the remaining budget on whole bin.
-            // A whole bin still accounts for every on-disk child, not just the findings above.
-            var legacy = result.ToImmutable();
+            // Whole bins still account for every on-disk child, not just the findings above.
+            // Finish each earlier whole-bin pass before spending budget on the next profile.
+            var completed = result.ToImmutable();
             try
             {
-                var bins = new List<(ProjectFolderEvidence[] Sources, DotnetCleanupFolderEvidence Manifest)>();
-                foreach (var project in buildSources.GroupBy(source => (source.Root, source.ParentPath)))
+                InspectWholeBins(buildSources, result);
+                completed = result.ToImmutable();
+                InspectOptionalWholeBins(compilerBuildProjects, LibraryMarker.CompilerProfile);
+                InspectOptionalWholeBins(defaultBuildProjects, LibraryMarker.DefaultProfile);
+                if (CanInspectOptionalWholeBins(nullableBuildProjects))
                 {
                     Checkpoint();
-                    if (legacy.Length + bins.Count >= request.Limits.MaxCandidates - candidatesAccepted)
-                        break;
-                    var sources = project.ToArray();
-                    try { bins.Add((sources, ReadWholeBinFolder(sources))); }
-                    catch (ScanIoException ex) { Record(ex.Reason); }
+                    if (!TryInspectDeferredWholeBins(nullableBuildProjects, LibraryMarker.NullableProfile))
+                        return completed;
                 }
-
-                foreach (var (sources, manifest) in bins)
-                {
-                    Checkpoint();
-                    try
-                    {
-                        var refreshed = ReadWholeBinFolder(sources);
-                        if (!refreshed.Matches(manifest))
-                            throw new ScanIoException(SkipReason.ObjectChanged);
-                        result.Add(refreshed);
-                    }
-                    catch (ScanIoException ex) { Record(ex.Reason); }
-                }
-                Checkpoint();
-                return result.ToImmutable();
+                if (CanInspectOptionalWholeBins(implicitBuildProjects))
+                    TryInspectDeferredWholeBins(implicitBuildProjects, LibraryMarker.ImplicitProfile);
+                return completed;
             }
-            catch (StopScan ex) when (ex.Reason is SkipReason.EntryLimit or SkipReason.CandidateLimit)
+            catch (StopScan ex) when (IsBuildBudgetLimit(ex))
             {
                 Checkpoint();
-                return legacy;
+                return completed;
+            }
+
+            bool CanInspectOptionalWholeBins(List<BuildProject> projects) =>
+                projects.Count != 0 && result.Count < request.Limits.MaxCandidates - candidatesAccepted;
+
+            bool TryInspectDeferredWholeBins(List<BuildProject> projects, LibraryMarker phase)
+            {
+                // Publish only the last fully rechecked cohort, never the mutable builder.
+                publishBeforeDeferred(completed);
+                try
+                {
+                    InspectOptionalWholeBins(projects, phase);
+                    return true;
+                }
+                catch (StopScan ex) when (ex.Reason == SkipReason.ElapsedLimit) { return false; }
+            }
+
+            void InspectOptionalWholeBins(List<BuildProject> projects, LibraryMarker phase)
+            {
+                if (!CanInspectOptionalWholeBins(projects))
+                    return;
+                var firstInPhase = projectFolders.Count;
+                InspectOptionalBuildProjects(projects, phase);
+                if (InspectWholeBins(projectFolders.Skip(firstInPhase), result,
+                    requireComplete: phase == LibraryMarker.ImplicitProfile) && result.Count > completed.Length)
+                    completed = result.ToImmutable();
             }
         }
         catch (StopScan) { return []; }
+    }
+
+    private bool InspectWholeBins(IEnumerable<ProjectFolderEvidence> buildSources,
+        ImmutableArray<DotnetCleanupFolderEvidence>.Builder result, bool requireComplete = false)
+    {
+        var bins = new List<(ProjectFolderEvidence[] Sources, DotnetCleanupFolderEvidence Manifest)>();
+        foreach (var project in buildSources.GroupBy(source => (source.Root, source.ParentPath)))
+        {
+            Checkpoint();
+            if (result.Count + bins.Count >= request.Limits.MaxCandidates - candidatesAccepted)
+            {
+                // The final optional cohort must not publish just its first few bins.
+                if (requireComplete)
+                    return false;
+                break;
+            }
+            var sources = project.ToArray();
+            try { bins.Add((sources, ReadWholeBinFolder(sources))); }
+            catch (ScanIoException ex) { Record(ex.Reason); }
+        }
+
+        foreach (var (sources, manifest) in bins)
+        {
+            Checkpoint();
+            try
+            {
+                var refreshed = ReadWholeBinFolder(sources);
+                if (!refreshed.Matches(manifest))
+                    throw new ScanIoException(SkipReason.ObjectChanged);
+                result.Add(refreshed);
+            }
+            catch (ScanIoException ex) { Record(ex.Reason); }
+        }
+        Checkpoint();
+        return true;
     }
 
     internal DotnetCleanupFolderEvidence? ReadSelectedDotnetFolder(DotnetCleanupFolderEvidence finding,
@@ -206,7 +268,12 @@ internal sealed partial class ScanOperation
         var markerDigest = SHA256.HashData(markerBytes);
         if (marker.Initial != evidence.MarkerStamp || !markerDigest.AsSpan().SequenceEqual(evidence.MarkerDigest))
             throw new ScanIoException(SkipReason.ObjectChanged);
-        RequireLayout(Path.GetExtension(marker.Name) == ".csproj" && IsDefaultLibrary(markerBytes));
+        RequireLayout(Path.GetExtension(marker.Name) == ".csproj");
+        var profile = ReadLibraryMarker(markerBytes);
+        RequireLayout(profile == LibraryMarker.Minimal ||
+            build && binSources is not null &&
+            profile is LibraryMarker.CompilerProfile or LibraryMarker.DefaultProfile or LibraryMarker.NullableProfile
+                or LibraryMarker.ImplicitProfile);
 
         using var first = OpenDirectory(parent, evidence.Directories[0]);
         var candidate = first;

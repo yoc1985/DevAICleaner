@@ -22,6 +22,10 @@ internal static class InspectionText
         _ => "Desconocido"
     };
 
+    internal static string ResultsStatus(int visible, int total) => total == 0 ? ""
+        : visible == 0 ? "Ningún resultado coincide con los filtros"
+        : $"Resultados visibles: {visible:N0} de {total:N0}";
+
     internal static string For(SkipReason reason) => reason switch
     {
         SkipReason.InvalidRoot => "Raíz no válida",

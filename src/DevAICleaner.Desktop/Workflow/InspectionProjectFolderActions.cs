@@ -20,7 +20,12 @@ internal sealed partial class InspectionViewModel
     private long projectFolderGeneration;
     private CancellationToken publishingProjectFolders;
     private bool projectFolderViewAttached;
-    private string? projectFolderActionReport;
+    internal sealed record ProjectFolderReport(string Text, long? ScopeGeneration)
+    {
+        public bool IsFromPriorScope => ScopeGeneration is null;
+    }
+
+    private ProjectFolderReport? projectFolderOutcome;
 
     // Shares the existing slot for folder opening; file review and simulation already
     // require that slot to be free. Keep it until native completion, even after revocation.
@@ -31,7 +36,8 @@ internal sealed partial class InspectionViewModel
     public AsyncRelayCommand ReviewProjectFolderRecycleCommand { get; }
     public RelayCommand StopProjectFolderCommand { get; }
     public bool HasProjectFolderPanel => !projectFolderRows.IsEmpty || ProjectFolderActionReport is not null;
-    public string? ProjectFolderActionReport => projectFolderActionReport;
+    public string? ProjectFolderActionReport => projectFolderOutcome?.Text;
+    public ProjectFolderReport? ProjectFolderOutcome => projectFolderOutcome;
     public bool IsProjectFolderActionRunning => ActiveProjectFolder is not null;
 
     internal void SetProjectFolderViewAttached(bool attached)
@@ -84,16 +90,19 @@ internal sealed partial class InspectionViewModel
     private bool CanReviewProjectFolderPermanent() => CanStartProjectFolderAction() &&
         projectFolderPreview is { Findings.IsEmpty: false };
 
-    // The qualified Windows adapter accepts the entire marked set only if it
-    // contains exactly one root. Never partition it or silently pick a subset.
     private bool CanReviewProjectFolderRecycle() => CanStartProjectFolderAction() &&
-        projectFolderServices!.Review.CanRecycle && projectFolderPreview is { Paths.Length: 1, Findings.Length: 1 };
+        projectFolderServices!.Review.CanRecycle && projectFolderPreview is { } preview &&
+        (preview.Findings.Length == 1 || Roots.Length == 1 && preview.Findings is
+            [{ Kind: DotnetCleanupFolderKind.Bin }, { Kind: DotnetCleanupFolderKind.RestoreObj }]) &&
+        preview.Paths.Length == preview.Findings.Length &&
+        preview.Findings.All(finding => preview.Paths.Contains(finding.FullPath, StringComparer.Ordinal));
 
     private async Task ReviewProjectFolderRecycleAsync()
     {
-        if (!CanReviewProjectFolderRecycle() || projectFolderPreview is not { } preview ||
-            preview.Paths is not [var path] || preview.Findings is not [var finding] || finding.FullPath != path)
+        if (!CanReviewProjectFolderRecycle() || projectFolderPreview is not { } preview)
             return;
+        var paths = preview.Findings.Select(finding => finding.FullPath).ToArray();
+        var path = string.Join('\n', paths);
 
         using var run = new ProjectFolderRun();
         folderRun = run;
@@ -104,51 +113,71 @@ internal sealed partial class InspectionViewModel
         var token = run.Token;
         var declined = false;
         var confirmed = false;
-        ProjectFolderRecycleResult result = new(ProjectFolderRecycleStatus.NotHandedOff);
+        var results = new ProjectFolderRecycleResult?[paths.Length];
         try
         {
-            PublishProjectFolderReport($"{path}\nVerificando la carpeta para su traslado a la Papelera…");
+            PublishProjectFolderReport($"{path}\nVerificando la carpeta para su traslado a la Papelera…", current);
             NotifyProjectFolderRun();
             if (!await CheckCurrentAsync())
                 return;
+            if (paths.Length > 1)
+            {
+                results = await workflow.RecyclePairAsync(plan, preview.Findings, token,
+                    async presentation => await CheckCurrentAsync() && Confirm(presentation), CheckCurrentAsync);
+                return;
+            }
             var review = await workflow.PrepareRecycleAsync(plan, preview.Findings, token);
             if (review is null || !await CheckCurrentAsync())
                 return;
-            result = await workflow.ConfirmRecycleAsync(review, path, presentation =>
-            {
-                if (!OwnsReview() || presentation.Action != CleanupAction.Recycle)
-                    return false;
-                declined = !presentProjectFolder!(presentation);
-                if (declined || !OwnsReview())
-                    return false;
-                PublishProjectFolderReport($"{path}\nTraslado a la Papelera en curso. Se espera el resultado de la operación.");
-                return confirmed = OwnsReview();
-            });
+            results[0] = await workflow.ConfirmRecycleAsync(review, path, Confirm);
         }
         catch (Exception)
         {
-            // An error after authorization is not proof that the original is intact.
             if (confirmed)
-                result = new(ProjectFolderRecycleStatus.Indeterminate);
+                results[0] = new(ProjectFolderRecycleStatus.Indeterminate);
         }
         finally
         {
+            Finish();
+        }
+
+        bool Confirm(ProjectFolderConfirmation presentation)
+        {
+            if (!OwnsReview() || presentation.Action != CleanupAction.Recycle || presentation.FullPath != path)
+                return false;
+            declined = !presentProjectFolder!(presentation);
+            if (declined || !OwnsReview())
+                return false;
+            PublishProjectFolderReport($"{path}\nTraslado a la Papelera en curso. Se espera el resultado de la operación.", current);
+            return confirmed = OwnsReview();
+        }
+
+        string Describe(ProjectFolderRecycleResult? outcome)
+        {
+            if (outcome is null && paths.Length > 1 && !declined)
+                return "No se procesó la carpeta. No se reintentará automáticamente.";
+            var result = outcome ?? new ProjectFolderRecycleResult(ProjectFolderRecycleStatus.NotHandedOff);
+            var status = result.Status switch
+            {
+                ProjectFolderRecycleStatus.Recycled => "Carpeta movida a la Papelera.",
+                ProjectFolderRecycleStatus.RefusedOriginalVerified => "Traslado a la Papelera rechazado. Se verificó que la carpeta original está intacta.",
+                ProjectFolderRecycleStatus.NotHandedOff when declined => "No se confirmó el traslado a la Papelera. No se envió la carpeta a Windows.",
+                ProjectFolderRecycleStatus.NotHandedOff => "Solicitud revocada o no validada. No se envió la carpeta a la Papelera.",
+                _ => "Resultado indeterminado. No se pudo comprobar el resultado del traslado a la Papelera."
+            };
+            return status + (result.PreflightDetail is { } detail ? $"\n{detail}" : "") +
+                (result.Status is ProjectFolderRecycleStatus.Recycled ? "" : "\nNo se reintentará automáticamente.");
+        }
+
+        void Finish()
+        {
             try
             {
-                var status = result.Status switch
-                {
-                    ProjectFolderRecycleStatus.Recycled => "Carpeta movida a la Papelera.",
-                    ProjectFolderRecycleStatus.RefusedOriginalVerified => "Traslado a la Papelera rechazado. Se verificó que la carpeta original está intacta.",
-                    ProjectFolderRecycleStatus.NotHandedOff when declined => "No se confirmó el traslado a la Papelera. No se envió la carpeta a Windows.",
-                    ProjectFolderRecycleStatus.NotHandedOff => "Solicitud revocada o no validada. No se envió la carpeta a la Papelera.",
-                    _ => "Resultado indeterminado. No se pudo comprobar el resultado del traslado a la Papelera."
-                };
-                PublishProjectFolderReport($"{path}\n{status}" +
-                    (result.PreflightDetail is { } detail ? $"\n{detail}" : "") +
-                    (result.Status is ProjectFolderRecycleStatus.Recycled ? "" : "\nNo se reintentará automáticamente."));
+                PublishProjectFolderReport(string.Join("\n\n", paths.Select((item, index) =>
+                    item + "\n" + Describe(results[index]))), current);
                 if (!disposed && generation == current)
                 {
-                    if (result.Status is not (ProjectFolderRecycleStatus.NotHandedOff or ProjectFolderRecycleStatus.RefusedOriginalVerified))
+                    if (results.Any(result => result?.Status is ProjectFolderRecycleStatus.Recycled or ProjectFolderRecycleStatus.Indeterminate))
                         ResetScope("El estado del contenido puede haber cambiado. Revise el alcance y vuelva a analizar.");
                     else if (confirmed)
                         SetProjectFolders([]);
@@ -312,7 +341,7 @@ internal sealed partial class InspectionViewModel
         void Publish(string? summary = null)
         {
             PublishProjectFolderReport(string.Join("\n\n", findings.Select((finding, i) => $"{finding.FullPath}\n{statuses[i]}"))
-                + (summary is null ? "" : $"\n\n{summary}"));
+                + (summary is null ? "" : $"\n\n{summary}"), current);
         }
 
         async Task<ProjectFolderPermanentResult> DeleteReviewedRootAsync(ValidatedProjectFolderRequest approved)
@@ -373,11 +402,21 @@ internal sealed partial class InspectionViewModel
         }
     }
 
-    private void PublishProjectFolderReport(string report)
+    private void PublishProjectFolderReport(string report, long sourceGeneration)
     {
-        projectFolderActionReport = report;
-        OnPropertyChanged(nameof(ProjectFolderActionReport));
+        projectFolderOutcome = new(report, sourceGeneration == generation ? sourceGeneration : null);
+        OnPropertyChanged(nameof(ProjectFolderOutcome));
         OnPropertyChanged(nameof(HasProjectFolderPanel));
+    }
+
+    private void RetireProjectFolderReport()
+    {
+        if (projectFolderOutcome is not { ScopeGeneration: { } source } report || source == generation)
+            return;
+
+        // Keep the receipt verbatim; only its association with the current snapshot expires.
+        projectFolderOutcome = report with { ScopeGeneration = null };
+        OnPropertyChanged(nameof(ProjectFolderOutcome));
     }
 
     private void NotifyProjectFolderRun()

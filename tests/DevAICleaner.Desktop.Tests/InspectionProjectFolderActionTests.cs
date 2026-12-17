@@ -1,4 +1,5 @@
 using System.Collections.Immutable;
+using System.Diagnostics;
 using System.IO;
 using System.Windows;
 using System.Windows.Automation;
@@ -6,6 +7,7 @@ using System.Windows.Automation.Peers;
 using System.Windows.Automation.Provider;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Threading;
 using CommunityToolkit.Mvvm.Input;
@@ -22,6 +24,213 @@ namespace DevAICleaner.Desktop.Tests;
 [Collection("Closeout WPF")]
 public sealed class InspectionProjectFolderActionTests
 {
+    [Theory]
+    [InlineData("compiler", "Recycle")]
+    [InlineData("compiler", "PermanentDelete")]
+    [InlineData("minimal", "Recycle")]
+    [InlineData("minimal", "PermanentDelete")]
+    [InlineData("default", "Recycle")]
+    [InlineData("default", "PermanentDelete")]
+    public Task MR08CompilerProfile_ReviewsOnlyWholeBinAndDeclineNeverDispatches_MR45DefaultProfile(string profile, string actionName) =>
+        ReviewsOnlyWholeBinAndDeclineNeverDispatches(profile, actionName);
+
+    [Theory]
+    [InlineData("Recycle")]
+    [InlineData("PermanentDelete")]
+    public Task MR68NullableProfile_ReviewsOnlyWholeBinAndDeclineNeverDispatches(string actionName) =>
+        ReviewsOnlyWholeBinAndDeclineNeverDispatches("nullable", actionName);
+
+    [Theory]
+    [InlineData("Recycle")]
+    [InlineData("PermanentDelete")]
+    public Task MR72ImplicitProfile_ReviewsOnlyWholeBinAndDeclineNeverDispatches(string actionName) =>
+        ReviewsOnlyWholeBinAndDeclineNeverDispatches("implicit", actionName);
+
+    private static async Task ReviewsOnlyWholeBinAndDeclineNeverDispatches(string profile, string actionName)
+    {
+        var action = Enum.Parse<CleanupAction>(actionName);
+        var (root, project, temp) = await InspectionProjectFolderCleanupTests.CreateOwnedProject(build: profile == "minimal");
+        var paired = profile is "default" or "nullable" or "implicit";
+        if (profile != "minimal")
+            await BuildOptionalProfile(root, project, profile);
+
+        await OnSta(async () =>
+        {
+            var settings = Path.Combine(root, "settings.json");
+            File.WriteAllText(settings, """{"schemaVersion":1,"disabledRuleIds":[],"protectedPaths":[]}""");
+            var store = new DetectionCatalogStore(root);
+            var preferences = new InspectionPreferences(() => store);
+            preferences.Update(new(RuleEditorChange.Refreshed, CatalogStatus.Ready, null,
+                Assert.IsType<CatalogSnapshot>(store.Open().Snapshot)));
+            var scanner = WindowsScanner.CreateIsolatedPermanentScanner(
+                new ScanProtectionContext(temp, [], settings), TimeProvider.System);
+            var target = Path.Combine(project, "bin");
+            var before = Snapshot();
+            List<ProjectFolderConfirmation> presentations = [];
+            var handoffs = 0;
+            using var view = new InspectionView(scanner, null, null, null, projectFolders: new(
+                scanner.InspectDotnetCleanupFoldersAsync, new InspectionProjectFolderCleanup(scanner, (_, _, _) =>
+                {
+                    handoffs++;
+                    throw new InvalidOperationException("Decline must not invoke even the fake transport.");
+                }), (_, _, _, _, _) =>
+                {
+                    handoffs++;
+                    throw new InvalidOperationException("Decline must not invoke even the fake disposition port.");
+                }), testProjectFolderPresenter: confirmation =>
+                {
+                    presentations.Add(confirmation);
+                    return false;
+                });
+            using var source = paired ? new HwndSource(new HwndSourceParameters("Unshown whole-bin review")
+            {
+                WindowStyle = 0, Width = 880, Height = 690
+            }) : null;
+            if (source is not null)
+            {
+                source.RootVisual = view;
+                var viewport = new Rect(0, 0, 880, 690);
+                view.Measure(viewport.Size);
+                view.Arrange(viewport);
+                view.UpdateLayout();
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            }
+            var model = Assert.IsType<InspectionViewModel>(view.DataContext);
+            model.BindPreferences(preferences);
+            model.SetProjectFolderViewAttached(true); // After Loaded settles; no owner window or foreground UI.
+            Assert.True(model.AddRoots([project]));
+            await model.PrepareScopeCommand.ExecuteAsync(null);
+            await model.AnalyzeCommand.ExecuteAsync(null);
+
+            var row = Assert.Single(model.ProjectFolderGroups.SelectMany(group => group.Folders));
+            Assert.Equal(target, row.FullPath);
+            Assert.True(row.IsChecked);
+            var finding = Assert.IsType<DotnetCleanupFolderEvidence>(row.Finding);
+            Assert.Equal(DotnetCleanupFolderKind.Bin, finding.Kind);
+            var diagnosis = Assert.IsType<InspectionDiagnosis>(model.Diagnostics);
+            Assert.Contains(diagnosis.Lines, line =>
+                line.Contains(Path.Combine(target, "Debug", "net10.0"), StringComparison.Ordinal));
+            if (paired)
+            {
+                Assert.Equal(11, finding.Entries.Length);
+                Assert.Contains(diagnosis.Lines, line =>
+                    line.Contains(Path.Combine(target, "Release", "net10.0"), StringComparison.Ordinal));
+            }
+            if (profile is "nullable" or "implicit")
+            {
+                var diagnostics = diagnosis.ProjectFolders;
+                Assert.Equal(new[] { "Debug", "Release" }.Select(config => Path.Combine(target, config, "net10.0")),
+                    diagnostics.Select(folder => folder.FullPath).Order(StringComparer.Ordinal));
+                Assert.All(diagnostics, folder => Assert.True(folder.IsBuildOutput));
+            }
+            Assert.Empty(model.ActionRows);
+            var review = Find<Button>(view, action == CleanupAction.Recycle
+                ? "InspectionReviewProjectFolderRecycle" : "InspectionReviewProjectFolderPermanent");
+            var command = Assert.IsType<AsyncRelayCommand>(review.Command);
+            Assert.False(review.IsDefault);
+            Assert.False(review.IsEnabled);
+            await command.ExecuteAsync(null);
+            Assert.Empty(presentations);
+            Find<Button>(view, "InspectionReviewMarkedProjectFolders").Command.Execute(null);
+            Assert.Equal(target, Find<TextBox>(view, "InspectionMarkedProjectFolderPaths").Text);
+            Assert.True(review.IsEnabled);
+            await command.ExecuteAsync(null);
+
+            var seen = Assert.Single(presentations);
+            Assert.Equal(action, seen.Action);
+            Assert.Equal(target, seen.FullPath);
+            Assert.Contains(action == CleanupAction.Recycle ? "Papelera" : "permanentemente", seen.ActionText);
+            Assert.Contains(action == CleanupAction.Recycle ? "después de la última comprobación" : "No se puede deshacer", seen.WholeFolderText);
+            var result = Find<TextBox>(view, "InspectionProjectFolderOutcome").Text;
+            Assert.StartsWith(target + "\n", result);
+            Assert.Contains("No se confirmó", result);
+            Assert.False(model.IsProjectFolderActionRunning);
+            Assert.Equal(0, handoffs);
+            // Recycle retires the preview; a fresh permanent review may be requested,
+            // but must solicit a new action-specific decision instead of reusing the decline.
+            Assert.Equal(action == CleanupAction.PermanentDelete, command.CanExecute(null));
+            await command.ExecuteAsync(null);
+            if (action == CleanupAction.PermanentDelete)
+            {
+                Assert.Equal(2, presentations.Count);
+                Assert.Equal(seen, presentations[1]);
+                Assert.NotSame(seen, presentations[1]);
+            }
+            else
+                Assert.Single(presentations);
+            Assert.Equal(0, handoffs);
+            Assert.Equal(before, Snapshot());
+
+            (string Path, string Base64)[] Snapshot() => Directory.EnumerateFiles(project, "*", SearchOption.AllDirectories)
+                .Order(StringComparer.Ordinal).Select(path => (path, Convert.ToBase64String(File.ReadAllBytes(path)))).ToArray();
+        });
+    }
+
+    private static async Task BuildOptionalProfile(string root, string project, string profile)
+    {
+        var marker = Path.Combine(project, "Sample.csproj");
+        const string explicitProfile = """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup>
+                <TargetFramework>net10.0</TargetFramework>
+                <LangVersion>14.0</LangVersion>
+                <ImplicitUsings>enable</ImplicitUsings>
+                <Nullable>enable</Nullable>
+              </PropertyGroup>
+            </Project>
+            """;
+        var ownedMarker = profile is "default" or "nullable" or "implicit"
+            ? explicitProfile.Replace("<LangVersion>14.0</LangVersion>", "", StringComparison.Ordinal)
+            : explicitProfile;
+        if (profile == "nullable")
+            ownedMarker = ownedMarker.Replace("<ImplicitUsings>enable</ImplicitUsings>", "", StringComparison.Ordinal);
+        if (profile == "implicit")
+            ownedMarker = ownedMarker.Replace("<Nullable>enable</Nullable>", "", StringComparison.Ordinal);
+        File.WriteAllText(marker, ownedMarker);
+        File.WriteAllText(Path.Combine(project, "Library.cs"), profile switch
+        {
+            "implicit" => "public static class Library { public static List<string> Values => new(); }",
+            "nullable" => "public static class Library { public static System.Collections.Generic.List<string>? Values => null; }",
+            _ => "public static class Library { public static List<string>? Values => null; }"
+        });
+        // Reuse the SDK pin, empty feed, NuGet config and synthetic Git repo from CreateOwnedProject.
+        string[] protections = ["--disable-build-servers", "-p:ImportDirectoryBuildProps=false",
+            "-p:ImportDirectoryBuildTargets=false", "-p:ImportDirectoryPackagesProps=false"];
+        await Run(["restore", marker, "--configfile", Path.Combine(root, "NuGet.Config"), "--source", Path.Combine(root, "feed"),
+            "--packages", Path.Combine(root, "packages"), "-p:NuGetAudit=false", .. protections]);
+        await Run(["build", marker, "--configuration", "Debug", "--no-restore", .. protections]);
+        if (profile is "default" or "nullable" or "implicit")
+            await Run(["build", marker, "--configuration", "Release", "--no-restore", .. protections]);
+
+        async Task Run(string[] args)
+        {
+            var start = new ProcessStartInfo(Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") ?? "dotnet.exe")
+            {
+                WorkingDirectory = project, UseShellExecute = false, CreateNoWindow = true,
+                RedirectStandardOutput = true, RedirectStandardError = true
+            };
+            foreach (var arg in args)
+                start.ArgumentList.Add(arg);
+            using var process = Process.Start(start)!;
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            var output = process.StandardOutput.ReadToEndAsync(timeout.Token);
+            var errors = process.StandardError.ReadToEndAsync(timeout.Token);
+            try
+            {
+                await process.WaitForExitAsync(timeout.Token);
+                Assert.True(process.ExitCode == 0, $"Offline SDK fixture generation failed: {await output}{await errors}");
+            }
+            finally
+            {
+                if (!process.HasExited)
+                {
+                    process.Kill(entireProcessTree: true);
+                    Assert.True(process.WaitForExit(5_000), "Owned fixture dotnet did not stop.");
+                }
+            }
+        }
+    }
+
     [Fact]
     public Task FolderControlsAreSeparateAndIdleBeforeAnAnalysis() => OnSta(async () =>
     {
@@ -50,7 +259,11 @@ public sealed class InspectionProjectFolderActionTests
     [InlineData("obj", "preferences-changed", "Solicitud revocada o no validada", 0)]
     [InlineData("obj", "cancelled-in-transport", "Se verificó que la carpeta original está intacta", 1)]
     [InlineData("obj", "indeterminate", "Resultado indeterminado", 1)]
-    public Task FolderRecycleReviewRequiresOneExactMarkAndReportsTheOwnedDialogOutcome(
+    [InlineData("bin", "batch-success", "Carpeta movida a la Papelera", 2)]
+    [InlineData("bin", "batch-locked", "uso compartido", 0)]
+    [InlineData("bin", "batch-uncertain", "Resultado indeterminado", 1)]
+    [InlineData("bin", "batch-declined", "No se confirmó", 0)]
+    public Task FolderRecycleReviewRequiresExactMarksAndReportsTheOwnedDialogOutcome(
         string kind, string scenario, string expected, int expectedDispatches) => OnSta(async () =>
     {
         var (root, project, temp, neighbor) = await InspectionProjectFolderCleanupTests.CreateMarkedProject();
@@ -111,14 +324,18 @@ public sealed class InspectionProjectFolderActionTests
             await recycleCommand.ExecuteAsync(null);
             Toggle(uncheckedNeighbor);
             marks.Command.Execute(null);
-            Assert.False(recycle.IsEnabled);
+            Assert.True(recycle.IsEnabled);
             Assert.True(permanent.IsEnabled);
-            Assert.Contains("una sola carpeta", guidance.Text);
-            Toggle(otherBox);
-            Assert.False(recycle.IsEnabled); // Changing a mark retires the exact preview.
-            Assert.Empty(paths.Text);
-            marks.Command.Execute(null);
-            Assert.Equal(target, paths.Text);
+            Assert.Contains("todas las carpetas", guidance.Text);
+            var batch = scenario.StartsWith("batch-", StringComparison.Ordinal);
+            if (!batch)
+            {
+                Toggle(otherBox);
+                Assert.False(recycle.IsEnabled); // Changing a mark retires the exact preview.
+                Assert.Empty(paths.Text);
+                marks.Command.Execute(null);
+                Assert.Equal(target, paths.Text);
+            }
             Assert.True(recycle.IsEnabled);
             Assert.True(permanent.IsEnabled);
             Assert.False(recycle.IsDefault);
@@ -126,7 +343,7 @@ public sealed class InspectionProjectFolderActionTests
             Assert.Empty(owner.OwnedWindows.Cast<Window>());
             Assert.Equal(0, dispatches);
             var before = SnapshotProject();
-            using var held = scenario == "locked" ? File.Open(Path.Combine(target, "project.assets.json"),
+            using var held = scenario is "locked" or "batch-locked" ? File.Open(Path.Combine(batch ? otherEligible : target, "project.assets.json"),
                 FileMode.Open, FileAccess.Read, FileShare.Read) : null;
             Exception? dialogFailure = null;
             ProjectFolderConfirmationDialog? seen = null;
@@ -156,12 +373,21 @@ public sealed class InspectionProjectFolderActionTests
             if (scenario == "locked")
                 Assert.Contains("uso compartido", report);
             Assert.DoesNotContain(neighbor, report);
-            Assert.DoesNotContain(otherEligible, report);
+            if (batch)
+            {
+                Assert.Contains(otherEligible + "\n", report);
+                if (scenario == "batch-success")
+                    Assert.Contains(otherEligible + "\nCarpeta movida a la Papelera", report);
+                if (scenario == "batch-uncertain")
+                    Assert.Contains(otherEligible + "\nNo se procesó", report);
+            }
+            else
+                Assert.DoesNotContain(otherEligible, report);
             Assert.False(recycle.IsEnabled);
             Assert.False(model.IsProjectFolderActionRunning);
             await recycleCommand.ExecuteAsync(null); // The settled offer is not reusable.
             Assert.Equal(expectedDispatches, dispatches);
-            Assert.Equal(scenario is "recycled" or "indeterminate" ? 1 : 0, admissions);
+            Assert.Equal(scenario == "cancelled-in-transport" ? 0 : expectedDispatches, admissions);
             Assert.Equal(0, permanentCalls);
             Assert.Equal(before, SnapshotProject());
             if (scenario == "identity-changed")
@@ -183,7 +409,7 @@ public sealed class InspectionProjectFolderActionTests
                     var exact = Find<TextBox>(dialog, "ProjectFolderConfirmationPath");
                     var cancel = Find<Button>(dialog, "ProjectFolderCancel");
                     var confirm = Find<Button>(dialog, "ProjectFolderConfirmRecycle");
-                    Assert.Equal(target, exact.Text);
+                    Assert.Equal(batch ? target + "\n" + otherEligible : target, exact.Text.ReplaceLineEndings("\n"));
                     Assert.True(exact.IsReadOnly);
                     Assert.Same(cancel, FocusManager.GetFocusedElement(dialog));
                     Assert.False(confirm.IsDefault);
@@ -194,7 +420,7 @@ public sealed class InspectionProjectFolderActionTests
                         AutomationProperties.GetAutomationId(button) == "ProjectFolderConfirmPermanent");
                     Assert.Equal(before, SnapshotProject());
                     Assert.Equal(0, dispatches);
-                    if (scenario == "declined")
+                    if (scenario is "declined" or "batch-declined")
                         return;
                     if (scenario == "marks-changed")
                         Assert.IsType<InspectionProjectFolderRow>(checkedTarget.DataContext).IsChecked = false;
@@ -220,7 +446,7 @@ public sealed class InspectionProjectFolderActionTests
             dispatches++;
             try
             {
-                Assert.Equal(target, request.Path);
+                Assert.Equal(dispatches == 1 ? target : otherEligible, request.Path);
                 Assert.False(token.IsCancellationRequested);
                 if (scenario == "cancelled-in-transport")
                 {
@@ -229,11 +455,11 @@ public sealed class InspectionProjectFolderActionTests
                     Assert.False(approve());
                     return new(RecycleStatus.Cancelled, "Synthetic cancellation");
                 }
-                Assert.Contains(scenario, new[] { "recycled", "indeterminate" });
+                Assert.Contains(scenario, new[] { "recycled", "indeterminate", "batch-success", "batch-uncertain" });
                 Assert.True(approve()); // Exercise live scanner validation; no real Shell call in these tests.
                 admissions++;
                 Assert.False(approve()); // The live handoff cannot be used twice.
-                return new(scenario == "recycled" ? RecycleStatus.Recycled : RecycleStatus.Uncertain, "Synthetic result");
+                return new(scenario is "recycled" or "batch-success" ? RecycleStatus.Recycled : RecycleStatus.Uncertain, "Synthetic result");
             }
             catch (Exception error)
             {
@@ -248,6 +474,307 @@ public sealed class InspectionProjectFolderActionTests
             Directory.EnumerateFiles(directory, "*", SearchOption.AllDirectories)
                 .Order(StringComparer.Ordinal).Select(path => (path, Convert.ToBase64String(File.ReadAllBytes(path)))).ToArray();
     });
+
+    [Fact]
+    public async Task DeclinedFolderRecyclePairOutcomeHasDirectKeyboardAccess()
+    {
+        var (root, project, temp, neighbor) = await InspectionProjectFolderCleanupTests.CreateMarkedProject();
+        string[] targets = [Path.Combine(project, "bin"), Path.Combine(project, "obj")];
+        var settings = Path.Combine(root, "settings.json");
+        File.WriteAllText(settings, """{"schemaVersion":1,"disabledRuleIds":[],"protectedPaths":[]}""");
+        var store = new DetectionCatalogStore(root);
+        var preferences = new InspectionPreferences(() => store);
+        preferences.Update(new(RuleEditorChange.Refreshed, CatalogStatus.Ready, null,
+            Assert.IsType<CatalogSnapshot>(store.Open().Snapshot)));
+        var scanner = WindowsScanner.CreateIsolatedPermanentScanner(
+            new ScanProtectionContext(temp, [], settings), TimeProvider.System);
+        var before = SnapshotProject();
+
+        await InspectionPathReviewTests.OnSta(async () =>
+        {
+            List<ProjectFolderConfirmation> presentations = [];
+            var recycleCalls = 0;
+            var permanentCalls = 0;
+            using var view = new InspectionView(scanner, null, null, null, projectFolders: new(
+                scanner.InspectDotnetCleanupFoldersAsync, new InspectionProjectFolderCleanup(scanner, (_, _, _) =>
+                {
+                    recycleCalls++;
+                    throw new InvalidOperationException("Decline must not invoke the Recycle port.");
+                }), (_, _, _, _, _) =>
+                {
+                    permanentCalls++;
+                    throw new InvalidOperationException("Decline must not invoke the permanent disposition port.");
+                }), testProjectFolderPresenter: confirmation =>
+                {
+                    presentations.Add(confirmation);
+                    return false;
+                });
+            var viewport = new Rect(0, 0, 858, 623);
+            using var source = InspectionPathReviewTests.HostUnshown(view, viewport);
+            await Dispatcher.Yield(DispatcherPriority.Loaded);
+            var model = Assert.IsType<InspectionViewModel>(view.DataContext);
+            model.BindPreferences(preferences);
+            model.SetProjectFolderViewAttached(true); // The unshown source deliberately has no owner window.
+            Assert.True(model.AddRoots([project]));
+            await model.PrepareScopeCommand.ExecuteAsync(null);
+            await model.AnalyzeCommand.ExecuteAsync(null);
+            view.Measure(viewport.Size);
+            view.Arrange(viewport);
+            view.UpdateLayout();
+
+            var checklist = Find<ItemsControl>(view, "InspectionProjectFolderChecklist");
+            var marks = Find<Button>(view, "InspectionReviewMarkedProjectFolders");
+            var recycle = Find<Button>(view, "InspectionReviewProjectFolderRecycle");
+            var report = Find<TextBox>(view, "InspectionProjectFolderOutcome");
+            var command = Assert.IsType<AsyncRelayCommand>(recycle.Command);
+            marks.Command.Execute(null);
+            Assert.False(recycle.IsEnabled);
+            Assert.Contains(neighbor, Find<TextBox>(view, "InspectionMarkedProjectFolderPaths").Text);
+            Toggle(Assert.Single(VisualElements(checklist).OfType<CheckBox>(),
+                box => AutomationProperties.GetName(box) == neighbor));
+            marks.Command.Execute(null);
+            Assert.True(recycle.IsEnabled);
+            Assert.False(recycle.IsDefault);
+            var paths = string.Join('\n', targets);
+            Assert.Equal(paths, Find<TextBox>(view, "InspectionMarkedProjectFolderPaths").Text.ReplaceLineEndings("\n"));
+
+            var scope = FocusManager.GetFocusScope(report);
+            // The folder review buttons temporarily disable while the command settles.
+            var search = Find<TextBox>(view, "InspectionSearch");
+            Assert.Same(scope, FocusManager.GetFocusScope(search));
+            FocusManager.SetFocusedElement(scope, search);
+            Assert.Same(search, FocusManager.GetFocusedElement(scope));
+            Assert.Empty(report.Text);
+            var headingBefore = Descendants(view).OfType<Label>().SingleOrDefault(label => ReferenceEquals(label.Target, report));
+            var emptyHeadingVisibility = headingBefore?.Visibility;
+            var emptyReportVisibility = report.Visibility;
+            Assert.False(AccessKeyManager.ProcessKey(source, "Y", isMultiple: false));
+            Assert.Same(search, FocusManager.GetFocusedElement(scope));
+
+            await command.ExecuteAsync(null);
+            view.UpdateLayout();
+            var confirmation = Assert.Single(presentations);
+            Assert.Equal(CleanupAction.Recycle, confirmation.Action);
+            Assert.Equal(paths, confirmation.FullPath);
+            Assert.False(model.IsProjectFolderActionRunning);
+            Assert.False(recycle.IsEnabled);
+            Assert.Equal(0, recycleCalls);
+            Assert.Equal(0, permanentCalls);
+            Assert.Equal(before, SnapshotProject());
+            const string decline = "No se confirmó el traslado a la Papelera. No se envió la carpeta a Windows.\nNo se reintentará automáticamente.";
+            Assert.Equal(string.Join("\n\n", targets.Select(target => $"{target}\n{decline}")), report.Text.ReplaceLineEndings("\n"));
+            Assert.Same(search, FocusManager.GetFocusedElement(scope));
+
+            Assert.False(AccessKeyManager.ProcessKey(source, "Y", isMultiple: false)); // No second matching target.
+            Assert.Same(report, FocusManager.GetFocusedElement(scope));
+            var heading = Assert.Single(Descendants(view).OfType<Label>(), label => ReferenceEquals(label.Target, report));
+            Assert.Equal("Resultado de carpetas de pro_yecto:", heading.Content);
+            Assert.True(heading.IsVisible);
+            Assert.False(heading.Focusable);
+            Assert.Same(headingBefore, heading);
+            Assert.Equal(Visibility.Collapsed, emptyHeadingVisibility);
+            Assert.Equal(Visibility.Collapsed, emptyReportVisibility);
+            Assert.True(report.IsVisible && report.Focusable && report.IsTabStop && report.IsReadOnly);
+            Assert.Equal(TextWrapping.Wrap, report.TextWrapping);
+            Assert.Equal(ScrollBarVisibility.Auto, report.VerticalScrollBarVisibility);
+            Assert.Equal(110, report.MaxHeight);
+            Assert.Equal("Rutas exactas y resultados de las carpetas", AutomationProperties.GetName(report));
+
+            var simulate = Find<Button>(view, "InspectionSimulateMarkedProjectFolders");
+            report.MoveFocus(new TraversalRequest(FocusNavigationDirection.Next));
+            Assert.Same(simulate, FocusManager.GetFocusedElement(scope));
+            simulate.MoveFocus(new TraversalRequest(FocusNavigationDirection.Previous));
+            Assert.Same(report, FocusManager.GetFocusedElement(scope));
+        });
+
+        (string Path, string Base64)[] SnapshotProject() => Directory.EnumerateFiles(project, "*", SearchOption.AllDirectories)
+            .Order(StringComparer.Ordinal).Select(path => (path, Convert.ToBase64String(File.ReadAllBytes(path)))).ToArray();
+    }
+
+    [Fact]
+    public async Task MR50PriorScopeKeepsTheExactReceiptUntilTheReplacementPublishesItsOwn()
+    {
+        var (root, project, temp, neighbor) = await InspectionProjectFolderCleanupTests.CreateMarkedProject();
+        var (nextRoot, next, _) = await InspectionProjectFolderCleanupTests.CreateOwnedProject(build: false);
+        string[] targets = [Path.Combine(project, "bin"), Path.Combine(project, "obj")];
+        var nextTarget = Path.Combine(next, "obj");
+        var settings = Path.Combine(root, "settings.json");
+        File.WriteAllText(settings, """{"schemaVersion":1,"disabledRuleIds":[],"protectedPaths":[]}""");
+        var store = new DetectionCatalogStore(root);
+        var preferences = new InspectionPreferences(() => store);
+        preferences.Update(new(RuleEditorChange.Refreshed, CatalogStatus.Ready, null,
+            Assert.IsType<CatalogSnapshot>(store.Open().Snapshot)));
+        var scanner = WindowsScanner.CreateIsolatedPermanentScanner(
+            new ScanProtectionContext(temp, [], settings), TimeProvider.System);
+        var before = SnapshotFiles();
+
+        await InspectionPathReviewTests.OnSta(async () =>
+        {
+            List<ProjectFolderConfirmation> presentations = [];
+            var handoffs = 0;
+            Action? duringConfirmation = null;
+            using var view = new InspectionView(scanner, null, null, null, projectFolders: new(
+                scanner.InspectDotnetCleanupFoldersAsync, new InspectionProjectFolderCleanup(scanner, (_, _, _) =>
+                {
+                    handoffs++;
+                    throw new InvalidOperationException("Recycle handoff is forbidden.");
+                }), (_, _, _, _, _) =>
+                {
+                    handoffs++;
+                    throw new InvalidOperationException("Permanent handoff is forbidden.");
+                }), testProjectFolderPresenter: confirmation =>
+                {
+                    presentations.Add(confirmation);
+                    duringConfirmation?.Invoke();
+                    return false;
+                });
+            var viewport = new Rect(0, 0, 858, 623);
+            using var source = InspectionPathReviewTests.HostUnshown(view, viewport);
+            await Dispatcher.Yield(DispatcherPriority.Loaded);
+            var model = Assert.IsType<InspectionViewModel>(view.DataContext);
+            model.BindPreferences(preferences);
+            model.SetProjectFolderViewAttached(true);
+            var roots = Find<ListBox>(view, "InspectionRoots");
+            var focus = Find<Button>(view, "InspectionFocusProject");
+            var prepare = Find<Button>(view, "InspectionPreviewScope");
+            var analyze = Find<Button>(view, "InspectionAnalyze");
+            var checklist = Find<ItemsControl>(view, "InspectionProjectFolderChecklist");
+            var marks = Find<Button>(view, "InspectionReviewMarkedProjectFolders");
+            var recycle = Find<Button>(view, "InspectionReviewProjectFolderRecycle");
+            var report = Find<TextBox>(view, "InspectionProjectFolderOutcome");
+            var heading = Assert.Single(Descendants(view).OfType<Label>(), label => ReferenceEquals(label.Target, report));
+            const string currentHeading = "Resultado de carpetas de pro_yecto:";
+            const string priorHeading = "Resultado de carpetas de pro_yecto de un alcance anterior:";
+            const string decline = "No se confirmó el traslado a la Papelera. No se envió la carpeta a Windows.\nNo se reintentará automáticamente.";
+
+            try
+            {
+                Assert.True(model.AddRoots([project]));
+                await Execute(prepare);
+                await Execute(analyze);
+                await Layout();
+                Assert.Equal(Visibility.Collapsed, heading.Visibility);
+                Assert.Empty(report.Text);
+                marks.Command.Execute(null);
+                Assert.False(recycle.IsEnabled);
+                Toggle(Assert.Single(VisualElements(checklist).OfType<CheckBox>(),
+                    box => AutomationProperties.GetName(box) == neighbor));
+                marks.Command.Execute(null);
+                await Execute(recycle);
+                await Layout();
+                Assert.Equal(string.Join("\n\n", targets.Select(target => $"{target}\n{decline}")), report.Text.ReplaceLineEndings("\n"));
+                Assert.Equal(currentHeading, heading.Content);
+                var prior = report.Text;
+
+                // Revisiting the marks without invalidating the scope keeps the receipt current.
+                marks.Command.Execute(null);
+                Assert.True(recycle.IsEnabled);
+                Assert.Equal(currentHeading, heading.Content);
+                Assert.Equal(prior, report.Text);
+
+                // Substitute the successful picker callback; focus, scope review and scan use the real view.
+                Assert.True(model.AddRoots([next]));
+                await Layout();
+                Assert.Equal(2, roots.Items.Count);
+                var afterAdd = CapturePrior();
+                roots.SelectedItem = next;
+                Assert.Equal(next, model.SelectedProjectRoot);
+                Assert.True(focus.IsEnabled);
+                focus.Command.Execute(null);
+                await Layout();
+                Assert.Equal(next, Assert.IsType<string>(Assert.Single(roots.Items.Cast<object>())));
+                Assert.Empty(model.EffectiveScope);
+                Assert.False(analyze.IsEnabled);
+                Assert.Empty(checklist.Items.Cast<object>());
+                var afterFocus = CapturePrior();
+                await Execute(prepare);
+                Assert.Equal(next, Assert.Single(model.EffectiveScope));
+                await Layout();
+                var afterReview = CapturePrior();
+                await Execute(analyze);
+                await Layout();
+                Assert.StartsWith("Análisis completo.", model.StatusText);
+                Assert.Equal(nextTarget, Assert.Single(VisualElements(checklist).OfType<CheckBox>()
+                    .Select(AutomationProperties.GetName)));
+                Assert.Equal(priorHeading, CapturePrior());
+                Assert.Equal(priorHeading, afterAdd);
+                Assert.Equal(priorHeading, afterFocus);
+                Assert.Equal(priorHeading, afterReview);
+                Assert.Same(heading, AutomationProperties.GetLabeledBy(report));
+                var peer = Assert.IsType<LabelAutomationPeer>(UIElementAutomationPeer.CreatePeerForElement(heading));
+                Assert.Equal("Resultado de carpetas de proyecto de un alcance anterior:", peer.GetName());
+                Assert.Equal(AutomationHeadingLevel.Level2, peer.GetHeadingLevel());
+                var search = Find<TextBox>(view, "InspectionSearch");
+                var scope = FocusManager.GetFocusScope(report);
+                FocusManager.SetFocusedElement(scope, search);
+                Assert.False(AccessKeyManager.ProcessKey(source, "Y", isMultiple: false));
+                Assert.Same(report, FocusManager.GetFocusedElement(scope));
+
+                marks.Command.Execute(null);
+                Assert.Equal(priorHeading, CapturePrior());
+                await Execute(recycle);
+                await Layout();
+                Assert.Equal(currentHeading, heading.Content);
+                Assert.Equal($"{nextTarget}\n{decline}", report.Text.ReplaceLineEndings("\n"));
+                var nextReceipt = report.Text;
+
+                // A decline that settles after invalidation still belongs to the initiating scope.
+                duringConfirmation = () => model.RemoveRoot(next);
+                marks.Command.Execute(null);
+                await Execute(recycle);
+                await Layout();
+                Assert.Empty(model.Roots);
+                Assert.Empty(model.EffectiveScope);
+                Assert.False(model.IsProjectFolderActionRunning);
+                Assert.True(report.IsVisible && heading.IsVisible);
+                Assert.Equal(priorHeading, heading.Content);
+                Assert.Equal(nextReceipt, report.Text);
+                Assert.Collection(presentations,
+                    first => AssertPresentation(first, string.Join('\n', targets)),
+                    second => AssertPresentation(second, nextTarget),
+                    third => AssertPresentation(third, nextTarget));
+
+                string CapturePrior()
+                {
+                    Assert.True(report.IsVisible && heading.IsVisible);
+                    Assert.Equal(prior, report.Text);
+                    Assert.Equal(prior, model.ProjectFolderActionReport);
+                    return Assert.IsType<string>(heading.Content);
+                }
+            }
+            finally
+            {
+                Assert.Equal(0, handoffs);
+                Assert.Equal(before, SnapshotFiles());
+            }
+
+            async Task Layout()
+            {
+                view.Measure(viewport.Size);
+                view.Arrange(viewport);
+                view.UpdateLayout();
+                await Dispatcher.Yield(DispatcherPriority.Loaded);
+                view.UpdateLayout();
+            }
+
+            static Task Execute(Button button)
+            {
+                var command = Assert.IsType<AsyncRelayCommand>(button.Command);
+                Assert.True(command.CanExecute(null), $"Command disabled: {AutomationProperties.GetAutomationId(button)}");
+                return command.ExecuteAsync(null);
+            }
+
+            static void AssertPresentation(ProjectFolderConfirmation confirmation, string paths)
+            {
+                Assert.Equal(CleanupAction.Recycle, confirmation.Action);
+                Assert.Equal(paths, confirmation.FullPath);
+            }
+        });
+
+        (string Path, string Base64)[] SnapshotFiles() => new[] { root, nextRoot }
+            .SelectMany(folder => Directory.EnumerateFiles(folder, "*", SearchOption.AllDirectories))
+            .Order(StringComparer.Ordinal).Select(path => (path, Convert.ToBase64String(File.ReadAllBytes(path)))).ToArray();
+    }
 
     private static void Toggle(CheckBox box)
     {

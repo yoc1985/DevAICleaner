@@ -10,6 +10,7 @@ using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Threading;
+using CommunityToolkit.Mvvm.Input;
 using DevAICleaner.Desktop.RuleEditor;
 using DevAICleaner.Desktop.Workflow;
 using DevAICleaner.Windows.RuleEditing;
@@ -153,6 +154,11 @@ public sealed class InspectionProjectFolderChecklistTests
                 Assert.Contains("papelera", availability.Text, StringComparison.OrdinalIgnoreCase);
                 Assert.False(permanent.IsEnabled);
                 Execute(permanent);
+                var simulate = Find<Button>("InspectionSimulateMarkedProjectFolders");
+                Assert.False(simulate.IsEnabled);
+                Assert.Contains("solo proyecto", AutomationProperties.GetHelpText(simulate));
+                await Assert.IsType<AsyncRelayCommand>(simulate.Command).ExecuteAsync(null);
+                Assert.Empty(Find<TextBox>("InspectionProjectFolderSimulationResults").Text);
                 break;
         }
         Assert.Equal(0, confirmations);
@@ -231,6 +237,11 @@ public sealed class InspectionProjectFolderChecklistTests
             Assert.False(permanent.IsEnabled);
             Assert.False(model.SimulateCommand.CanExecute(null));
             Assert.Empty(model.ActionRows);
+            var simulate = Find<Button>("InspectionSimulateMarkedProjectFolders");
+            Assert.False(simulate.IsEnabled);
+            Assert.Contains("solo inspección", AutomationProperties.GetHelpText(simulate));
+            await Assert.IsType<AsyncRelayCommand>(simulate.Command).ExecuteAsync(null);
+            Assert.Empty(Find<TextBox>("InspectionProjectFolderSimulationResults").Text);
 
             Execute(review);
             Assert.True(paths.IsReadOnly);
@@ -254,6 +265,7 @@ public sealed class InspectionProjectFolderChecklistTests
             {
                 Assert.True(Box(obj).IsChecked);
                 Assert.True(review.IsEnabled);
+                Assert.True(simulate.IsEnabled);
                 Execute(review);
                 Assert.Equal(obj, paths.Text);
                 Assert.True(permanent.IsEnabled);
@@ -629,28 +641,28 @@ public sealed class InspectionProjectFolderChecklistTests
         return (new(new ScanProtectionContext(temp, [], settings)), preferences);
     }
 
-    private static string[] SealFiles(string project, params string[] neighbors) =>
+    internal static string[] SealFiles(string project, params string[] neighbors) =>
         Directory.GetFiles(project, "*", SearchOption.AllDirectories).Concat(neighbors)
             .Order(StringComparer.Ordinal)
             .Select(path => $"{path}={Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path)))}").ToArray();
 
-    private static T FindControl<T>(DependencyObject root, string id) where T : FrameworkElement =>
+    internal static T FindControl<T>(DependencyObject root, string id) where T : FrameworkElement =>
         Assert.Single(Elements(root).OfType<T>(), item => AutomationProperties.GetAutomationId(item) == id);
 
     private static void Execute(Button button) => Assert.IsAssignableFrom<ICommand>(button.Command).Execute(null);
 
-    private static void Toggle(CheckBox box)
+    internal static void Toggle(CheckBox box)
     {
         var peer = Assert.IsType<CheckBoxAutomationPeer>(UIElementAutomationPeer.CreatePeerForElement(box));
         Assert.IsAssignableFrom<IToggleProvider>(peer.GetPattern(PatternInterface.Toggle)).Toggle();
     }
 
-    private static IEnumerable<DependencyObject> Elements(DependencyObject root) =>
+    internal static IEnumerable<DependencyObject> Elements(DependencyObject root) =>
         Enumerable.Range(0, VisualTreeHelper.GetChildrenCount(root))
             .Select(index => VisualTreeHelper.GetChild(root, index))
             .SelectMany(child => Elements(child).Prepend(child));
 
-    private static async Task OnSta(Func<Task> check)
+    internal static async Task OnSta(Func<Task> check)
     {
         var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var thread = new Thread(() =>

@@ -301,6 +301,19 @@ public sealed class ManualSelectionTests : Fixture
         }
     }
 
+    [Fact]
+    public async Task LegacyPickerRefusesAncestorGitMarker()
+    {
+        var scanner = Picker();
+        var scope = await ApproveAsync(scanner, Folder());
+        var file = Path.Combine(scope.Selection.Path, "novel.data");
+        Write(file, "synthetic");
+        var scan = await scope.ScanAsync();
+        Directory.CreateDirectory(Path.Combine(Path.GetDirectoryName(scope.Selection.Path)!, ".GIT"));
+        Refused(await Check(scanner, scan, file), SkipReason.GitMetadata);
+        Assert.Equal("synthetic", File.ReadAllText(file));
+    }
+
     [Theory]
     [InlineData("directory", false, SkipReason.GitMetadata)]
     [InlineData("pointer", true, SkipReason.GitMetadata)]

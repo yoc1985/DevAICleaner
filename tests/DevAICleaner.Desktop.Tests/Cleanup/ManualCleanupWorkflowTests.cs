@@ -384,6 +384,39 @@ public sealed class ManualCleanupWorkflowTests
         fixture.AssertIntact();
     });
 
+    [Fact]
+    public Task NotProcessedWithoutStopFlagPreservesTheRemainingSelection() => OnSta(async () =>
+    {
+        using var fixture = new Fixture("a.tmp", "b.tmp");
+        const string reason = "No se pudo iniciar la operación.";
+        var op = new Operation
+        {
+            Execute = (index, _, _, admission) => index == 0
+                ? Task.FromResult(new CleanupFileResult(CleanupFileState.NotProcessed, reason))
+                : Complete(admission)
+        };
+        using var view = fixture.CreateView(op, presenter: _ => true);
+        var model = Assert.IsType<InspectionViewModel>(view.DataContext);
+        await fixture.ScanAsync(model);
+        model.SelectVisibleCommand.Execute(null);
+        var expected = model.ActionRows.Select(row => row.Observation.Original!.FullPath).ToArray();
+
+        await ClickAsync(Find<Button>(view, "InspectionRecycle"));
+
+        var report = Assert.IsType<CleanupBatchReport>(model.LastCleanup);
+        Assert.Equal(2, expected.Length);
+        Assert.Single(op.Calls);
+        Assert.Equal(expected, report.Entries.Select(entry => entry.FullPath));
+        Assert.All(report.Entries, entry => Assert.Equal(CleanupFileState.NotProcessed, entry.Result.State));
+        Assert.Equal(reason, report.Entries[0].Reason);
+        Assert.Contains(reason, report.Entries[1].Reason);
+        Assert.Equal(2, model.SelectionCount);
+        Assert.False(model.RecycleCommand!.CanExecute(null));
+        await model.RecycleCommand.ExecuteAsync(null);
+        Assert.Single(op.Calls);
+        fixture.AssertIntact();
+    });
+
     private static Task<CleanupFileResult> Complete(CleanupItemAdmission admission) =>
         Task.FromResult(ResultAfterCommit(admission, new(CleanupFileState.Completed, "Confirmado por la prueba.")));
 
